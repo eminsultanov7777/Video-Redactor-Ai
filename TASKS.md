@@ -147,11 +147,11 @@ Every task in this register adheres to a standardized hierarchy:
 * **Subtasks:**
   - `TSK-P2-MED-04.1`: Create `media_rights_registry` database table schema (`media_id`, `job_id`, `source_url`, `creator`, `timestamps`, `rights_basis`, `permission_evidence`, `allowed_platforms`, `expiry`).
   - `TSK-P2-MED-04.2`: Implement media intake pipeline prioritizing user-owned original gameplay recordings and licensed/permitted material. (Explicitly prohibit any reliance on clip length <4s, zoom, overlays, or subtitles as automated fair-use justifications).
-  - `TSK-P2-MED-04.3`: Configure pre-launch content strategy (curating official trailer clips and press assets) and post-launch workflow (ingesting user-owned gameplay recordings following the November 19, 2026 release).
+  - `TSK-P2-MED-04.3`: Configure pre-launch content strategy (curating official trailer/press assets, lore analysis, and hoax debunking); define launch-week coverage workflow for rapid intake; define post-launch workflow (ingesting user-owned original gameplay recordings following the November 19, 2026 release). **Launch readiness invariant:** the full automated production system is NOT guaranteed to be operational by November 19, 2026 — manual fallback workflows must be documented for each sub-pipeline.
   - `TSK-P2-MED-04.4`: Implement rights-validation gate ensuring no asset is passed to Remotion without an active, verified registry entry.
 * **Dependencies:** `TSK-P1-DB-02`, `TSK-P1-FS-03`.
 * **MVP vs Future:** **MVP Essential**.
-* **Acceptance Criteria:** Every media asset referenced in production has a verified rights record in `media_rights_registry`; unverified assets are rejected by the compositor.
+* **Acceptance Criteria:** Every media asset referenced in production has a verified rights record in `media_rights_registry`; unverified assets are rejected by the compositor. No reliance on clip length <4s, zoom, overlays, or subtitles as automatic fair-use justifications — all clips require verified registry entries regardless of transformation applied.
 * **Testing Requirements:** Rights enforcement unit test asserting that unverified or expired assets throw `UnauthorizedMediaException`.
 * **Estimated Cost Drivers:** Local storage only ($0.00).
 * **Unverified Assumptions (TBD):** Volume of user-owned gameplay recordings available at launch (TBD).

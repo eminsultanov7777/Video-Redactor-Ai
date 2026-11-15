@@ -76,7 +76,7 @@ graph TB
 
 #### 2.1. Central Backend (FastAPI + Asyncio)
 * **Framework:** FastAPI running on Uvicorn (single-process in MVP to simplify SQLite thread safety; multi-worker with PostgreSQL if upgraded).
-* **Role:** Serves REST administrative endpoints, hosts WebSocket event stream, and coordinates asynchronous worker coroutines.
+* **Role:** Serves REST administrative endpoints, hosts SSE event stream (Phase 5 only), and coordinates asynchronous worker coroutines.
 * **Separation of Concerns:** Zero direct AI prompt generation inside API routes. Endpoints simply mutate job state or trigger background task handles.
 * **Worker Lifecycle vs. Durable Persistence:** `asyncio.TaskGroup` manages the runtime concurrency, error propagation, and cancellation of in-flight worker coroutines during an active process session. It does **not** provide durable job persistence. Durable state is exclusively committed to the SQLite database.
 

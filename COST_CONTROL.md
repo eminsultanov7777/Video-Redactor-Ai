@@ -16,7 +16,7 @@ To prevent hidden financial overhead, costs are segregated into seven independen
 
 | # | Cost Category | Description & Scope | Target MVP Stack | Projected Unit Cost (USD) | Fallback / Scaled Stack |
 |---|---|---|---|---|---|
-| **C1** | **AI Inference** | LLM prompt & completion tokens (scripting, hook generation, tagging). | Groq Llama 3.3 70B / DeepSeek-V3 | **~$0.0008 – $0.0020** | OpenAI GPT-4o-mini / Poe Claude 3.5 Haiku (~$0.0060) |
+| **C1** | **AI Inference** | LLM prompt & completion tokens (scripting, hook generation, tagging). | Catalog Tier 1 & Tier 2 Models (verified in [config/model_catalog.yaml](config/model_catalog.yaml)) | **~$0.0008 – $0.0020** | Catalog Tier 3 / Flagship Models (~$0.0060) |
 | **C2** | **Subscriptions** | Third-party platform & software subscriptions. | None in initial dev; Remotion licensing review required (TBD). | **$0.00 (subject to review)** | Remotion for Automators / Commercial license ($TBD); Poe subscription |
 | **C3** | **Voiceover** | Audio speech synthesis and character narration. | Microsoft EdgeTTS Online Service (Free Tier) | **$0.0000** | ElevenLabs paid characters (~$0.0225); Local Piper TTS ($0.00 offline) |
 | **C4** | **Rendering Compute** | CPU/GPU cycles for headless Chromium Remotion compositing and FFmpeg. | Local Host Workstation (Clamped to N=1 render worker) | **$0.0000 (direct API)** | Cloud headless rendering service (~$0.1500) |
@@ -116,8 +116,8 @@ flowchart LR
     end
 
     subgraph LLM Scriptwriting
-        LLM_PRI[Groq Llama-3.3-70B] -->|Fallback on 429 Error| LLM_ALT1[DeepSeek-V3 API]
-        LLM_ALT1 -->|Fallback on Budget Cap| LLM_ALT2[Local Ollama / Llama-3.2-3B]
+        LLM_PRI["Tier 2 Catalog Model (Primary)<br/>verified in config/model_catalog.yaml"] -->|Fallback on 429 Error| LLM_ALT1["Tier 2 Catalog Model (Secondary)<br/>verified in config/model_catalog.yaml"]
+        LLM_ALT1 -->|Fallback on Budget Cap| LLM_ALT2[Local Ollama / Offline Fallback Model]
     end
 ```
 

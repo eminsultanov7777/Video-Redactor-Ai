@@ -78,7 +78,11 @@ graph TD
 * **Responsibilities:**
   - Packages completed video previews, scripts, tags, and cost tallies.
   - Dispatches interactive review cards to the administrator's Telegram client.
-  - Translates callback queries into canonical state transitions: `APPROVED` (with explicit privacy selection: `unlisted` default, `public`, `private`), `REVISION_REQUESTED`, or `REJECTED`.
+  - Translates Telegram callback buttons into canonical job state transitions:
+    - **[Approve & Publish]** → prompts for privacy selection (`unlisted` default, `public`, `private`) → job: `PENDING_REVIEW` → `APPROVED` → `PUBLISHING`
+    - **[Request Revision]** → job: `PENDING_REVIEW` → `REVISION_REQUESTED` (requeues at `SCRIPTING`)
+    - **[Reject & Archive]** → job: `PENDING_REVIEW` → `REJECTED`
+  - Explicit human Telegram click is required before any privacy selection or state transition; never auto-publishes.
 * **Tool & API Access:**
   - Telegram Bot API Client.
   - Local Filesystem Reader (`storage/workspaces/{job_id}/preview.mp4`).
