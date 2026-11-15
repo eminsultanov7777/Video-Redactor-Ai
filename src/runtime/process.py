@@ -4,14 +4,18 @@ from __future__ import annotations
 
 import asyncio
 import ctypes
+import json
 import math
 import os
+import re
+import stat
 import subprocess
 import threading
 import time
+from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Iterable, Mapping, TypeVar
+from typing import AsyncIterator, Iterable, Mapping, TypeVar
 
 if os.name == "nt":
     import msvcrt
@@ -73,6 +77,41 @@ def _validate_process_inputs(
     except ValueError as exc:
         raise ValueError("child cwd must remain inside its assigned workspace") from exc
     return exe.resolve(strict=True), [os.fspath(arg) for arg in args], resolved_cwd
+
+
+def _paths_overlap(left: Path, right: Path) -> bool:
+    return left == right or left in right.parents or right in left.parents
+
+
+def _reject_archived_workspace(root: Path) -> None:
+    """Honor persistent workspace lifecycle markers across supervisor restarts."""
+    manifests = [root / ".workspace.json"]
+    if root.parent.name.lower() == "deliverables":
+        manifests = [root.parent.parent / ".workspace.json", root / ".deliverable.json"]
+    infos = []
+    for path in manifests:
+        try:
+            infos.append(path.lstat())
+        except FileNotFoundError:
+            infos.append(None)
+    if not any(info is not None for info in infos):
+        if root.parent.name.lower() == "workspaces" and re.fullmatch(r"job_\d{8}_\d{3,}", root.name):
+            raise RuntimeError("workspace lifecycle manifest is missing")
+        return
+    if any(info is None for info in infos):
+        raise RuntimeError("workspace lifecycle manifest is incomplete")
+    for path, info in zip(manifests, infos, strict=True):
+        assert info is not None
+        if stat.S_ISLNK(info.st_mode) or getattr(info, "st_file_attributes", 0) & 0x400:
+            raise RuntimeError("workspace lifecycle manifest is a reparse point")
+        try:
+            value = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, UnicodeError, json.JSONDecodeError) as exc:
+            raise RuntimeError("workspace lifecycle manifest is unreadable") from exc
+        if not isinstance(value, dict) or value.get("lifecycle") not in {"ACTIVE", "ARCHIVED"}:
+            raise RuntimeError("workspace lifecycle manifest is invalid")
+        if value["lifecycle"] == "ARCHIVED":
+            raise RuntimeError("archived workspace cannot run child processes")
 
 
 class WindowsJobObject:
@@ -524,6 +563,10 @@ class ProcessSupervisor:
     def __init__(self) -> None:
         self._children: dict[int, _RunningChild] = {}
         self._run_tasks: dict[int, asyncio.Task[object]] = {}
+        self._workspace_roots: dict[int, Path] = {}
+        self._blocked_workspace_roots: set[Path] = set()
+        self._archived_workspace_roots: set[Path] = set()
+        self._workspace_cleanup_failures: dict[int, Path] = {}
         self._state_lock = asyncio.Lock()
         self._closed = False
 
@@ -542,38 +585,51 @@ class ProcessSupervisor:
         if not math.isfinite(timeout_seconds) or timeout_seconds <= 0:
             raise ValueError("timeout_seconds must be finite and positive")
         exe, argv, workdir = _validate_process_inputs(executable, args, cwd, workspace_root)
-        log_path.parent.mkdir(parents=True, exist_ok=True)
         child_env = child_environment() if environment is None else child_environment(environment)
+        resolved_workspace = workspace_root.resolve(strict=True)
+        _reject_archived_workspace(resolved_workspace)
+        resolved_log = log_path.resolve(strict=False)
+        if resolved_log != resolved_workspace and resolved_workspace not in resolved_log.parents:
+            raise ValueError("child log path must remain inside its assigned workspace")
         start = time.monotonic()
-        with log_path.open("ab") as output:
-            async with self._state_lock:
-                if self._closed:
-                    raise RuntimeError("process supervisor is closed")
+        async with self._state_lock:
+            if self._closed:
+                raise RuntimeError("process supervisor is closed")
+            if any(_paths_overlap(resolved_workspace, blocked) for blocked in self._blocked_workspace_roots | self._archived_workspace_roots):
+                raise RuntimeError("workspace is being cleaned or archived")
+            log_path.parent.mkdir(parents=True, exist_ok=True)
+            with log_path.open("ab") as output:
                 spawn_task = asyncio.create_task(
                     asyncio.to_thread(_spawn_child, exe, argv, workdir, child_env, output.fileno())
                 )
                 child, cancelled_during_spawn = await _collect_spawn_result(spawn_task)
                 self._children[child.pid] = child
+                self._workspace_roots[child.pid] = resolved_workspace
                 current_task = asyncio.current_task()
                 assert current_task is not None
                 self._run_tasks[child.pid] = current_task  # type: ignore[assignment]
-            if cancelled_during_spawn:
-                cleanup_error: BaseException | None = None
-                try:
-                    await _await_owned_task(asyncio.create_task(asyncio.to_thread(child.terminate_tree)))
-                except BaseException as exc:
-                    cleanup_error = exc
-                try:
-                    await _await_owned_task(asyncio.create_task(asyncio.to_thread(child.close)))
-                except BaseException as exc:
-                    cleanup_error = cleanup_error or exc
-                async with self._state_lock:
-                    self._children.pop(child.pid, None)
-                    self._run_tasks.pop(child.pid, None)
-                if cleanup_error is not None:
-                    raise asyncio.CancelledError from cleanup_error
-                raise asyncio.CancelledError
-            wait_task = asyncio.create_task(asyncio.to_thread(child.wait))
+        if cancelled_during_spawn:
+            termination_error: BaseException | None = None
+            try:
+                await _await_owned_task(asyncio.create_task(asyncio.to_thread(child.terminate_tree)))
+            except BaseException as exc:
+                termination_error = exc
+            close_error: BaseException | None = None
+            try:
+                await _await_owned_task(asyncio.create_task(asyncio.to_thread(child.close)))
+            except BaseException as exc:
+                close_error = exc
+            async with self._state_lock:
+                if close_error is not None:
+                    self._workspace_cleanup_failures[child.pid] = resolved_workspace
+                self._children.pop(child.pid, None)
+                self._run_tasks.pop(child.pid, None)
+                self._workspace_roots.pop(child.pid, None)
+            if close_error is not None or termination_error is not None:
+                raise asyncio.CancelledError from (close_error or termination_error)
+            raise asyncio.CancelledError
+        wait_task = asyncio.create_task(asyncio.to_thread(child.wait))
+        try:
             try:
                 done, _ = await asyncio.wait({wait_task}, timeout=timeout_seconds)
                 if not done:
@@ -587,15 +643,22 @@ class ProcessSupervisor:
                 await _await_owned_task(wait_task)
                 raise
             finally:
-                if not wait_task.done():
-                    await _await_owned_task(asyncio.create_task(asyncio.to_thread(child.terminate_tree)))
-                    await _await_owned_task(wait_task)
                 try:
-                    await _await_owned_task(asyncio.create_task(asyncio.to_thread(child.close)))
+                    if not wait_task.done():
+                        await _await_owned_task(asyncio.create_task(asyncio.to_thread(child.terminate_tree)))
+                        await _await_owned_task(wait_task)
                 finally:
-                    async with self._state_lock:
-                        self._children.pop(child.pid, None)
-                        self._run_tasks.pop(child.pid, None)
+                    try:
+                        await _await_owned_task(asyncio.create_task(asyncio.to_thread(child.close)))
+                    except BaseException:
+                        async with self._state_lock:
+                            self._workspace_cleanup_failures[child.pid] = resolved_workspace
+                        raise
+        finally:
+            async with self._state_lock:
+                self._children.pop(child.pid, None)
+                self._run_tasks.pop(child.pid, None)
+                self._workspace_roots.pop(child.pid, None)
         result = ProcessResult(child.pid, returncode, time.monotonic() - start, log_path)
         if check and returncode != 0:
             raise SubprocessFailure(exe, returncode, log_path)
@@ -622,6 +685,33 @@ class ProcessSupervisor:
         )
         if errors:
             raise RuntimeError(f"cleanup failed for {len(errors)} managed child operation(s)") from errors[0]
+
+    @asynccontextmanager
+    async def workspace_cleanup_guard(self, workspace_root: Path) -> AsyncIterator[None]:
+        """Prevent new managed processes and require existing ones to be gone."""
+        root = workspace_root.resolve(strict=True)
+        async with self._state_lock:
+            if any(_paths_overlap(root, active) for active in self._workspace_roots.values()):
+                raise RuntimeError("workspace cleanup refused while a managed child is active")
+            if any(_paths_overlap(root, failed) for failed in self._workspace_cleanup_failures.values()):
+                raise RuntimeError("workspace cleanup refused because prior child termination was not verified")
+            if any(_paths_overlap(root, blocked) for blocked in self._blocked_workspace_roots):
+                raise RuntimeError("workspace is already being cleaned or archived")
+            if any(_paths_overlap(root, archived) for archived in self._archived_workspace_roots):
+                raise RuntimeError("archived workspace cannot be cleaned or reused")
+            self._blocked_workspace_roots.add(root)
+        try:
+            yield
+        finally:
+            async with self._state_lock:
+                self._blocked_workspace_roots.discard(root)
+
+    async def mark_workspace_archived(self, workspace_root: Path) -> None:
+        root = workspace_root.resolve(strict=True)
+        async with self._state_lock:
+            if any(_paths_overlap(root, active) for active in self._workspace_roots.values()):
+                raise RuntimeError("workspace cannot be archived while a managed child is active")
+            self._archived_workspace_roots.add(root)
 
 
 async def _collect_spawn_result(spawn_task: asyncio.Task[_RunningChild]) -> tuple[_RunningChild, bool]:

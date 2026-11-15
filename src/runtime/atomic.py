@@ -20,6 +20,48 @@ def staged_path(target: Path) -> Path:
     return target.with_name(f"{target.stem}.tmp-{secrets.token_hex(6)}{target.suffix}")
 
 
+def atomic_promote_file(
+    temporary: Path,
+    target: Path,
+    *,
+    validator: Callable[[Path], None],
+    replace_attempts: int = 8,
+) -> Path:
+    """Fsync and validate an existing same-directory stage before promotion."""
+    if replace_attempts < 1:
+        raise ValueError("replace_attempts must be positive")
+    if temporary.parent.resolve(strict=True) != target.parent.resolve(strict=True):
+        raise ValueError("staged file and target must share a directory")
+    if temporary.is_symlink() or not temporary.is_file():
+        raise ValueError("staged output must be an ordinary file")
+    try:
+        with temporary.open("r+b") as handle:
+            handle.flush()
+            os.fsync(handle.fileno())
+        validator(temporary)
+        delay = 0.05
+        for attempt in range(replace_attempts):
+            try:
+                os.replace(temporary, target)
+                return target
+            except PermissionError as exc:
+                if attempt + 1 >= replace_attempts:
+                    raise AtomicReplaceError(
+                        f"target remained locked after {replace_attempts} replace attempts", temporary
+                    ) from exc
+                time.sleep(delay)
+                delay *= 2
+    except AtomicReplaceError:
+        raise
+    except BaseException:
+        try:
+            temporary.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+    raise AssertionError("unreachable")
+
+
 def atomic_write_bytes(
     target: Path,
     data: bytes,
