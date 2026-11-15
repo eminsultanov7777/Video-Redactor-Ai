@@ -18,6 +18,11 @@ This document formalizes every major architectural, technical, and operational d
 | **ADR-007** | Task Queue Architecture: Asyncio TaskGroup + SQLite FSM | **APPROVED** | Worker Concurrency |
 | **ADR-008** | Speech & Transcription: Local Whisper + EdgeTTS / ElevenLabs | **APPROVED** | Audio Pipeline |
 | **ADR-009** | Make.com Role: Auxiliary Webhook Sink, Never Main Orchestrator | **APPROVED** | Integration Boundary |
+| **ADR-010** | Windows 11 Host Runtime: DATA_ROOT, Single Instance, Process-Tree Containment | **APPROVED** | Host Reliability |
+| **ADR-011** | Publishing Idempotency: Resumable Uploads, Markers & Human Verification | **APPROVED** | Distribution |
+| **ADR-012** | Checkpoint Integrity: Input-Hashed Artifacts & Revision Invalidation | **APPROVED** | Recovery |
+
+> **Audit amendment (Windows Reliability Audit, Phase 0):** ADR-002, ADR-003, ADR-005, ADR-007 and ADR-008 carry *Reliability Amendment* bullets, and ADR-010 to ADR-012 are new. Implementation details live in [ARCHITECTURE.md](ARCHITECTURE.md) §2.1–§3.4, §4 and §7.
 
 ---
 
@@ -51,9 +56,19 @@ This document formalizes every major architectural, technical, and operational d
   3. *SQLite 3 in WAL Mode:* Zero-cost, zero-configuration, single-file embedded database supporting concurrent reads and serialized atomic writes with microsecond query latency.
 * **Decision:** Adopt **SQLite 3 configured with Write-Ahead Logging (WAL) and foreign keys enabled** for Phases 0 through 4, with strict single-host execution and serialized write transactions.
 * **Consequences:**
-  - *Positive:* $0.00 infrastructure cost; zero maintenance; atomic durability; effortless local backup (single `.db` file copy).
+  - *Positive:* $0.00 infrastructure cost; zero maintenance; atomic durability; simple local backup via the stdlib `sqlite3` online backup API (a plain copy of the `.db` file is **not** a valid backup under WAL; see Reliability Amendment).
   - *Negative:* Write concurrency is serialized (**strictly one writer at a time**); WAL relies on shared memory (`.shm`) and local OS file locks, meaning **all participating processes must reside on the same physical host** (cannot be shared over network filesystems like NFS or SMB).
   - *Mitigation & Durable Recovery:* Configure `PRAGMA busy_timeout = 10000` and keep write transactions ultra-short (<5ms). On application restart, an automated recovery sweep queries SQLite for unfinished in-flight jobs (`RESEARCHING`, `SCRIPTING`, `VOICING`, `RENDERING`), transitions them to `RECOVERING`, and requeues them from their last valid disk checkpoint. Use SQLAlchemy 2.0 ORM to preserve a frictionless migration path to PostgreSQL if Phase 5 requires distributed multi-host clustering.
+  - *Reliability Amendment (Windows Audit):*
+    1. **`BEGIN IMMEDIATE`** for every write transaction. Deferred transactions that upgrade from read to write fail with `SQLITE_BUSY` immediately, ignoring `busy_timeout`.
+    2. **One serialized writer connection** behind an `asyncio.Lock`.
+    3. **Compare-and-set FSM transitions** (`WHERE current_state = :from AND state_version = :v`, proceed only if `rowcount == 1`).
+    4. **`synchronous = FULL`**. *Trade-off:* one extra fsync per commit, negligible at tens of writes per job, in exchange for committed state transitions surviving power loss. `NORMAL` could silently roll a `PUBLISHED` job back to `PUBLISHING`. The decision is revisited only if a Phase 1 benchmark shows measurable cost.
+    5. **Location:** the database lives at `%DATA_ROOT%\db\` outside OneDrive-synced folders (ADR-010).
+    6. **Backups** use `Connection.backup()`, then `PRAGMA integrity_check` and `foreign_key_check`, then atomic rename. Rotation is 7 daily / 4 weekly / 6 monthly, plus an off-device copy.
+    7. **Recovery** is bounded by `recovery_attempts` (ADR-007).
+
+    *Alembic note:* SQLite migrations require `render_as_batch=True`, and every migration is preceded by a verified backup. `alembic check` detects model/migration drift; it is **not** an integrity check.
 
 ---
 
@@ -71,6 +86,11 @@ This document formalizes every major architectural, technical, and operational d
   - *Negative:* Chromium headless instances consume ~1.5GB RAM per render; rendering is slower than native Rust/Canvas compositing (~1.2x real-time).
   - *Licensing Verification Requirement:* Remotion's public terms grant a **Free License** to eligible individuals and small organizations of up to 3 people, explicitly permitting automated video generation. "Remotion for Automators" is a feature tier for Company License holders (organizations with >3 people) with a $100/month minimum. Our small project does not assume a $100/mo fee automatically; an eligibility check will be conducted prior to production deployment to confirm team size ($\le 3$) and non-competing terms.
   - *Mitigation:* Restrict video rendering concurrency to $N=1$ simultaneous worker on the host machine; abstract the rendering interface (`IVideoRenderer`) so HyperFrames can be introduced seamlessly in future phases if scaling demands higher throughput or licensing terms require it.
+  - *Reliability Amendment (Windows Audit):*
+    - **Invocation:** The backend never invokes `npx`/`npx.cmd`, because Windows routes `.cmd` shims through `cmd.exe` quoting. It runs `node.exe renderers\remotion\render.mjs <render_request.json>`, a project-owned entry script around `@remotion/renderer`, and passes **all props through a JSON file**.
+    - **Concurrency:** Bounded at two levels: one render job at a time through a shared "heavy-media slot" that also excludes Whisper and FFmpeg mastering, and an explicit Remotion frame `concurrency` (default 2, range 1–4) instead of the CPU-based default.
+    - **Memory:** 4K sources are proxied to 1080p at intake and rendered with `<OffthreadVideo>`. A `GlobalMemoryStatusEx` memory guard kills the render tree under pressure.
+    - **Trade-off:** Lower peak throughput, but 2–10 videos/day needs well under one render-hour per day.
 
 ---
 
@@ -104,6 +124,11 @@ This document formalizes every major architectural, technical, and operational d
   - *Canonical State Integration:* `[ Approve & Publish ]` prompts the admin for an explicit target privacy choice (`unlisted` default, `public`, `private`), transitioning Job status from `PENDING_REVIEW` to `APPROVED` -> `PUBLISHING`. `[ Request Revision ]` transitions to `REVISION_REQUESTED`. `[ Reject & Archive ]` transitions to `REJECTED`.
   - *Negative:* Telegram limits bot video uploads to 50MB per file; review cards must fit within Telegram message formatting limits.
   - *Mitigation:* Backend compresses preview video clips to <15MB (480p) for Telegram dispatch while storing full-resolution 1080p master files locally.
+  - *Reliability Amendment (Windows Audit):*
+    - **Duplicate delivery:** Telegram can deliver the same callback more than once (double tap, or re-delivery after a bot restart).
+    - **Approval flow:** `[ Approve & Publish ]` changes no state. The privacy click performs one compare-and-set transition `PENDING_REVIEW → APPROVED` keyed on `state_version` carried in `callback_data`. Duplicate or stale callbacks get `rowcount == 0` and are answered "already processed" with no side effects.
+    - **Publishing trigger:** Publishing is started only by a supervisor observing the committed `APPROVED` state.
+    - **Authorization:** Every update, including callback queries, is checked against `ADMIN_TELEGRAM_USER_ID`.
 
 ---
 
@@ -138,6 +163,11 @@ This document formalizes every major architectural, technical, and operational d
   - *Durable Restart Recovery:* If the application crashes or restarts, the in-flight `TaskGroup` coroutines die cleanly. On reboot, a startup reconciliation sweep queries SQLite for unfinished jobs and resumes them from their last durable disk checkpoint.
   - *Negative:* Not distributed across multiple physical machines without refactoring.
   - *Mitigation:* The system is partitioned so that worker interfaces can easily plug into Celery or Redis queues in the future if workload exceeds single-machine capacity.
+  - *Reliability Amendment (Windows Audit):*
+    1. **Exception isolation:** `TaskGroup` cancels all siblings when one child raises. It therefore hosts only long-lived supervisors. Each job runs inside a `try/except Exception` boundary that marks the task `FAILED`, and supervisors restart with backoff.
+    2. **Bounded recovery:** The startup sweep increments `jobs.recovery_attempts` in the same transaction that moves a job to `RECOVERING`, *before* resuming work. If `MAX_RECOVERY_ATTEMPTS` (default 2) is exceeded, the job goes to `FAILED` and is never requeued automatically. This stops poison jobs, such as one that OOMs the host, from crash-looping on every restart.
+    3. **Interrupted publishing:** `PUBLISHING` is never auto-retried (ADR-011).
+    4. **Cancellation:** Cancellation always kills child process trees (ADR-010).
 
 ---
 
@@ -155,6 +185,10 @@ This document formalizes every major architectural, technical, and operational d
   - *Clarification on EdgeTTS:* EdgeTTS is an **online Microsoft cloud service**, not a local engine. It requires active internet connectivity.
   - *Negative:* EdgeTTS is an undocumented Microsoft online service that could change; local Whisper requires CPU/GPU resources on host.
   - *Mitigation:* Encapsulate TTS in an adapter pattern supporting OpenAI TTS, ElevenLabs, and Piper (100% local and offline) as instant drop-in fallbacks.
+  - *Reliability Amendment (Windows Audit):*
+    - **Process isolation:** `faster-whisper` runs in a **separate Python child process** (`python -X utf8 -I -m src.media.whisper_worker`), not inside the FastAPI process. CTranslate2 inference blocks for seconds, and a native crash (for example a missing CUDA/cuDNN DLL on Windows) must not take down the backend and the review gateway.
+    - **Models:** Pre-provisioned to `%DATA_ROOT%\models` and loaded offline. The default is CPU `int8`; CUDA is opt-in after a smoke test.
+    - **Trade-off:** About 1–3s of model-load overhead per job, acceptable at the target volume.
 
 ---
 
@@ -171,3 +205,66 @@ This document formalizes every major architectural, technical, and operational d
   - *Positive:* Zero dependencies on third-party no-code runtimes for core production; zero chance of pipeline stoppage from Make operation quota exhaustion.
   - *Negative:* Social syndication to non-standard platforms requires custom Python connectors if Make is not utilized.
   - *Mitigation:* Implement native YouTube and TikTok publishing connectors in Python (Phase 4).
+
+---
+
+#### ADR-010: Windows 11 Host Runtime — DATA_ROOT, Single Instance, Process-Tree Containment
+
+* **Status:** **APPROVED**
+* **Context:** The MVP runs on a Windows 11 workstation. Several Unix-centric assumptions in Phase 0 fail there:
+  - there is no `SIGKILL`, and child processes do not die with their parent;
+  - `npx` is a `.cmd` shim;
+  - `os.rename` refuses to overwrite;
+  - `Documents` is commonly synchronized by OneDrive;
+  - Python 3.11 defaults to the ANSI code page for text I/O;
+  - `taskkill /IM python.exe` kills unrelated processes.
+* **Considered Alternatives:**
+  1. *WSL2 / Docker Desktop:* Restores POSIX semantics but adds a VM, a second file system boundary (slow `/mnt/c` I/O for multi-GB media), GPU passthrough complexity, and more moving parts for a solo operator.
+  2. *Native Windows with ad-hoc fixes per tool:* Minimal effort now, but inconsistent behavior that is easy to regress.
+  3. *Native Windows with one explicit host-runtime contract:* A small set of stdlib-based rules applied uniformly.
+* **Decision:** Adopt **native Windows 11 with an explicit host-runtime contract** ([ARCHITECTURE.md](ARCHITECTURE.md) §2.1, §3.1–§3.4):
+  1. All mutable runtime state lives under a validated, configurable `DATA_ROOT` (default `C:\GTA6CF\`): local NTFS, ASCII path, ≤60 characters, and outside OneDrive and the repository.
+  2. A single-instance `filelock` on `%DATA_ROOT%\run\backend.lock`, plus a PID file. Exactly one Uvicorn worker, and no `--reload` in production.
+  3. The backend assigns itself to a Job Object with `KILL_ON_JOB_CLOSE` (`ctypes`), so every descendant dies with it. Per-task termination uses `taskkill /PID <pid> /T /F`. Processes are never killed by image name.
+  4. One subprocess helper: absolute executables, `shell=False`, no `.cmd` shims, arguments carry file paths only, stdout/stderr go to log files, `stdin=DEVNULL`, and it is event-loop independent (`Popen` + `asyncio.to_thread`).
+  5. Staged writes use `<stem>.tmp-<hex><ext>` in the same directory, then fsync, verify, and `os.replace` with a bounded `PermissionError` retry.
+  6. UTF-8 everywhere (`-X utf8`, explicit `encoding="utf-8"`).
+  7. Secrets live in `%DATA_ROOT%\secrets\`, use `SecretStr`, are redacted from logs, and are not inherited by child processes.
+* **Consequences:**
+  - *Positive:* Uses only the standard library (`ctypes`, `subprocess`, `os`, `stat`, `shutil`, `sqlite3`) plus the already-planned `filelock`. Crash-safe cleanup of Chromium/FFmpeg trees. No OneDrive interference with live data.
+  - *Negative:* About 100 lines of Windows-specific `ctypes` code (Job Object, `GlobalMemoryStatusEx`, `SetThreadExecutionState`, volume check) that needs its own tests. POSIX portability needs a small platform shim.
+  - *Trade-off accepted:* The Job Object kills children when the backend exits, which means a deliberate restart also aborts an in-flight render. This is intended: recovery resumes from the last valid checkpoint (ADR-012).
+
+---
+
+#### ADR-011: Publishing Idempotency — Resumable Uploads, Markers & Human Verification
+
+* **Status:** **APPROVED**
+* **Context:** `videos.insert` is not idempotent. Retrying after a crash or an ambiguous network failure can create a duplicate public video and consumes the 100/day upload bucket. Job state alone cannot tell whether YouTube received the file.
+* **Considered Alternatives:**
+  1. *Blind retry on failure:* Simple, but creates duplicate public videos. Rejected.
+  2. *Never retry; always ask the human:* Safe, but noisy for routine transient failures.
+  3. *Persisted resumable session + marker-based detection + human escalation on uncertainty.*
+* **Decision:** Adopt alternative 3 ([ARCHITECTURE.md](ARCHITECTURE.md) §2.2.2):
+  1. Generate a `publish_marker` in the `APPROVED → PUBLISHING` transition and embed it in the description and a tag.
+  2. Use resumable uploads only, and persist the session URI before sending bytes.
+  3. On ambiguity, query the session status and resume. If the session is gone, look up the marker in the uploads playlist (1 unit, default pool).
+  4. If there is no single confirmed match, go to the new state `PUBLISH_VERIFICATION_REQUIRED` and ask the human.
+  5. A fresh `videos.insert` happens only after a human click, and always with a new marker.
+* **Consequences:**
+  - *Positive:* No automatic duplicate uploads. Transient failures still self-heal by resuming.
+  - *Negative:* Adds one canonical job state and four `jobs` columns. A small number of uncertain cases need a human tap.
+  - *Trade-off:* A video that uploaded successfully but is not yet listed (listing delay) is escalated instead of auto-confirmed. We accept the occasional extra tap in exchange for zero duplicate publishes.
+
+---
+
+#### ADR-012: Checkpoint Integrity — Input-Hashed Artifacts & Revision Invalidation
+
+* **Status:** **APPROVED**
+* **Context:** Phase 0 resumed jobs whenever a checkpoint file "exists and is intact". After `REVISION_REQUESTED`, the old `voice.mp3` and `captions.json` still exist, so recovery could pair new visuals with audio from a previous script.
+* **Decision** ([ARCHITECTURE.md](ARCHITECTURE.md) §2.2.3):
+  - **Validity rule:** A checkpoint is valid only if its `assets` row has `is_valid = 1` for the current `revision`, the file's SHA-256 and size match, its `input_sha256` matches the freshly computed hash of its upstream inputs, and (for media) it passes `ffprobe`.
+  - **Revisions:** A revision increments `jobs.revision` and invalidates every downstream asset in the same transaction. The files are moved to `superseded\r{n}\` instead of being deleted.
+* **Consequences:**
+  - *Positive:* Correct audio/video pairing after revisions and crashes. No regeneration of valid work, preserving the cost-saving goal in [COST_CONTROL.md](COST_CONTROL.md) §5.4.
+  - *Negative:* Hashing a large media file takes about 0.1–0.5s per checkpoint, which is negligible. Superseded folders use disk space until archival.
