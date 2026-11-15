@@ -11,12 +11,12 @@ This document formalizes every major architectural, technical, and operational d
 |---|---|---|---|
 | **ADR-001** | Core Backend Framework: Python 3.11+ & FastAPI | **APPROVED** | Central Backend |
 | **ADR-002** | Primary Database: SQLite in WAL Mode for MVP | **APPROVED** | Persistence Layer |
-| **ADR-003** | Video Rendering Engine: Remotion over HyperFrames for MVP | **APPROVED** | Media Pipeline |
-| **ADR-004** | AI Routing Strategy: Multi-Tier Abstracted Model Router | **APPROVED** | AI Strategy |
+| **ADR-003** | FFmpeg-first rendering; advanced renderer deferred pending benchmark | **REVISED** | Media Pipeline |
+| **ADR-004** | Single configured production AI provider/model behind AIModelRouter | **REVISED** | AI Strategy |
 | **ADR-005** | Human Review Gateway: Telegram Bot API over Custom Web UI | **APPROVED** | Operations & Review |
 | **ADR-006** | Visualization Timing: Defer Babylon.js 3D City to Phase 5 | **APPROVED** | Frontend & UI |
 | **ADR-007** | Task Queue Architecture: Asyncio TaskGroup + SQLite FSM | **APPROVED** | Worker Concurrency |
-| **ADR-008** | Speech & Transcription: Local Whisper + EdgeTTS / ElevenLabs | **APPROVED** | Audio Pipeline |
+| **ADR-008** | One verified TTS and one benchmarked STT path for MVP | **REVISED** | Audio Pipeline |
 | **ADR-009** | Make.com Role: Auxiliary Webhook Sink, Never Main Orchestrator | **APPROVED** | Integration Boundary |
 | **ADR-010** | Windows 11 Host Runtime: DATA_ROOT, Single Instance, Process-Tree Containment | **APPROVED** | Host Reliability |
 | **ADR-011** | Publishing Idempotency: Resumable Uploads, Markers & Human Verification | **APPROVED** | Distribution |
@@ -72,43 +72,19 @@ This document formalizes every major architectural, technical, and operational d
 
 ---
 
-#### ADR-003: Video Rendering Engine — Remotion Selected over HyperFrames for MVP
+#### ADR-003: FFmpeg-first Rendering; Advanced Renderer Deferred
 
-* **Status:** **APPROVED**
-* **Context:** Automated video creation requires programmatic assembly of dynamic typography (bouncy subtitles), animated progress bars, background gameplay B-roll switching, sound effect triggers, and motion overlays.
-* **Considered Alternatives:**
-  1. *Raw FFmpeg Complex Filtergraphs:* Zero memory overhead and native speed, but designing responsive, modern kinetic typography, smooth easing curves, and animated graphics in FFmpeg filter syntax is fragile, difficult to maintain, and slow to iterate.
-  2. *HyperFrames:* Rust/Canvas-based headless video renderer; very fast rendering and lower RAM usage; however, ecosystem is young with limited pre-built subtitle packages and a smaller community.
-  3. *Remotion (React 18 + Node.js + Chromium):* Industry standard for programmatic video; massive component ecosystem; native `@remotion/captions` for word-by-word highlighted text; interactive local preview in browser via Remotion Studio.
-* **Decision:** Select **Remotion** as the primary rendering engine for MVP, subject to license eligibility verification.
-* **Consequences:**
-  - *Positive:* Rapid development of gorgeous, high-retention video templates using standard React, CSS, and Tailwind; instant visual debugging via Remotion Studio (`npx remotion preview`).
-  - *Negative:* Chromium headless instances consume ~1.5GB RAM per render; rendering is slower than native Rust/Canvas compositing (~1.2x real-time).
-  - *Licensing Verification Requirement:* Remotion's public terms grant a **Free License** to eligible individuals and small organizations of up to 3 people, explicitly permitting automated video generation. "Remotion for Automators" is a feature tier for Company License holders (organizations with >3 people) with a $100/month minimum. Our small project does not assume a $100/mo fee automatically; an eligibility check will be conducted prior to production deployment to confirm team size ($\le 3$) and non-competing terms.
-  - *Mitigation:* Restrict video rendering concurrency to $N=1$ simultaneous worker on the host machine; abstract the rendering interface (`IVideoRenderer`) so HyperFrames can be introduced seamlessly in future phases if scaling demands higher throughput or licensing terms require it.
-  - *Reliability Amendment (Windows Audit):*
-    - **Invocation:** The backend never invokes `npx`/`npx.cmd`, because Windows routes `.cmd` shims through `cmd.exe` quoting. It runs `node.exe renderers\remotion\render.mjs <render_request.json>`, a project-owned entry script around `@remotion/renderer`, and passes **all props through a JSON file**.
-    - **Concurrency:** Bounded at two levels: one render job at a time through a shared "heavy-media slot" that also excludes Whisper and FFmpeg mastering, and an explicit Remotion frame `concurrency` (default 2, range 1–4) instead of the CPU-based default.
-    - **Memory:** 4K sources are proxied to 1080p at intake and rendered with `<OffthreadVideo>`. A `GlobalMemoryStatusEx` memory guard kills the render tree under pressure.
-    - **Trade-off:** Lower peak throughput, but 2–10 videos/day needs well under one render-hour per day.
+* **Status:** **REVISED — MVP baseline**
+* **Decision:** Use FFmpeg with simple reusable templates as the sole MVP rendering path. FFmpeg handles cutting/concatenation, scaling/cropping, audio mixing, subtitles, overlays, transitions, encoding and MP4 output. Benchmark on the Windows 11 host before setting throughput or memory targets.
+* **Deferred comparison:** If measured requirements show advanced HTML/CSS motion is necessary, compare either Remotion or HyperFrames and select at most one. HyperFrames canonical project is `heygen-com/hyperframes`, currently Apache-2.0; verify package identity, license and maintenance again at selection. Remotion Free License covers eligible individuals and organizations of up to three people, including commercial/automated use under its current terms; $100/month Automators minimum does not apply universally. Both remain deferred.
+* **Compliance:** Verify the exact FFmpeg build configuration and linked components. FFmpeg's base license is LGPL; enabling optional GPL components changes the applicable obligations. Record binary provenance and configuration.
+* **Consequences:** Remove the MVP Remotion/Node/Chromium dependency and renderer performance assumptions. Preserve an interface boundary so one advanced renderer can be added later.
 
----
+#### ADR-004: Production AI Provider Boundary
 
-#### ADR-004: AI Routing Strategy — Configurable Multi-Tier Model Router
-
-* **Status:** **APPROVED**
-* **Context:** Relying on a single proprietary AI provider creates severe single-point-of-failure risks, vulnerability to price hikes, and unnecessary token costs for low-complexity tasks. Hardcoding model IDs leads to rapid deprecation failures.
-* **Considered Alternatives:**
-  1. *Single Provider Direct Integration (e.g., OpenAI API only):* Simple implementation, but high token costs and zero resilience during outages.
-  2. *Heavy Orchestration Frameworks (LangChain / CrewAI / AutoGen):* Over-engineered abstraction layers with massive dependency trees, frequent breaking changes, and high hidden token overhead (excessive chat history reflection).
-  3. *Custom Lightweight AIModelRouter with Declarative Catalog:* Direct HTTP client implementing OpenAI-compatible specs across Groq, Poe, DeepSeek, and OpenRouter, driven by `config/model_catalog.yaml` with explicit tiering (Tier 0 to Tier 3) and automatic circuit breakers.
-* **Decision:** Implement a **custom, lightweight `AIModelRouter`** with a configurable model catalog and versioned YAML skills.
-* **Consequences:**
-  - *Positive:* Script generation costs minimized (target < $0.02 using verified Tier 2 catalog models); automatic failover in <1.5s; full token transparency; zero hardcoded unverified model IDs.
-  - *Negative:* Requires maintaining provider adapter configs and API key credentials across multiple services.
-  - *Mitigation:* Centralize all provider configurations in `config/model_catalog.yaml`, require model availability and pricing verification during Phase 3, and enforce strict Pydantic output validation.
-
----
+* **Status:** **REVISED — MVP baseline**
+* **Decision:** Development assistants (Codex, Claude Code, Gemini, Antigravity if available) are independent authoring/review tools; their subscriptions are not production API access. Production uses one configured provider and one selected model behind `AIModelRouter`. Provider/model IDs and verified prices live in configuration. No mandatory runtime fallback, multi-tier routing, cascade, or framework in MVP. A provider adapter keeps replacement possible without rewriting business logic.
+* **Consequences:** Unknown model, price, terms, or availability blocks paid calls. Future multi-provider fallback requires a later ADR and compatibility/cost tests. Poe offers an official external OpenAI-compatible API, uses points, and has documented limitations; this is a candidate only, not a selected provider or assumed price.
 
 #### ADR-005: Human Review Gateway — Telegram Bot API over Custom Web UI
 
@@ -117,11 +93,11 @@ This document formalizes every major architectural, technical, and operational d
 * **Considered Alternatives:**
   1. *Custom Next.js / React Admin Web Dashboard:* Fully customizable, but requires frontend hosting, mobile optimization, authentication security, and continuous maintenance.
   2. *Email Notifications with Webhook Links:* Asynchronous, but slow mobile review experience and lacks instant interactive action buttons.
-  3. *Telegram Bot API:* 100% free; instant mobile push notifications; native video streaming and playback right in the mobile app; interactive inline keyboard buttons (`Approve`, `Revise`, `Reject`).
+  3. *Telegram Bot API:* available within documented platform limits and terms; interactive inline keyboard buttons (`Approve`, `Revise`, `Reject`).
 * **Decision:** Adopt **Telegram Bot API** as the primary human-in-the-loop terminal for MVP, enforcing canonical state machine transitions.
 * **Consequences:**
-  - *Positive:* Zero frontend development time; instant mobile approvals anywhere; built-in security via Telegram user ID whitelisting; free video file delivery.
-  - *Canonical State Integration:* `[ Approve & Publish ]` prompts the admin for an explicit target privacy choice (`unlisted` default, `public`, `private`), transitioning Job status from `PENDING_REVIEW` to `APPROVED` -> `PUBLISHING`. `[ Request Revision ]` transitions to `REVISION_REQUESTED`. `[ Reject & Archive ]` transitions to `REJECTED`.
+  - *Positive:* Avoids a custom frontend; requires authorized-user checks on every update and verification of current media delivery limits/terms.
+  - *Canonical State Integration:* `[ Approve & Publish ]` prompts the admin for an explicit target privacy choice (`unlisted` default, `public`, `private`), transitioning Job status from `PENDING_REVIEW` to `APPROVED`; Publisher later enters `PUBLISHING`. `[ Request Revision ]` transitions to `REVISION_REQUESTED`. `[ Reject & Archive ]` transitions to `REJECTED`.
   - *Negative:* Telegram limits bot video uploads to 50MB per file; review cards must fit within Telegram message formatting limits.
   - *Mitigation:* Backend compresses preview video clips to <15MB (480p) for Telegram dispatch while storing full-resolution 1080p master files locally.
   - *Reliability Amendment (Windows Audit):*
@@ -154,7 +130,7 @@ This document formalizes every major architectural, technical, and operational d
 * **Context:** Parallel tasks (scraping, scripting, rendering, uploading) require background execution, state tracking, and retry management without incurring dedicated message broker overhead.
 * **Considered Alternatives:**
   1. *Celery + RabbitMQ / Redis:* Robust distributed task queue, but requires multiple persistent daemon processes, high memory footprint, and separate deployment management.
-  2. *Temporal / Airflow:* Heavy enterprise workflow engines; massive overkill for an MVP with 2–10 videos per day.
+  2. *Temporal / Airflow:* Heavy enterprise workflow engines; massive overkill for an MVP with two quality videos per day as an empirical benchmark, not a guarantee.
   3. *Python 3.11 `asyncio.TaskGroup` + SQLite Persistent State Machine:* Built directly into the FastAPI backend; tasks pull jobs from the SQLite `jobs` table; state transitions are ACID-backed.
 * **Decision:** Implement **SQLite-backed Finite State Machine (FSM) driven by Python `asyncio` task pools**, clearly separating runtime concurrency from durable persistence.
 * **Consequences:**
@@ -171,26 +147,15 @@ This document formalizes every major architectural, technical, and operational d
 
 ---
 
-#### ADR-008: Speech & Transcription — Local Whisper + Online EdgeTTS / Premium ElevenLabs / Offline Piper
+#### ADR-008: One TTS and One STT Path in MVP
 
-* **Status:** **APPROVED**
-* **Context:** The audio pipeline requires fast, natural-sounding voiceover synthesis and accurate word-level subtitle alignment.
-* **Considered Alternatives:**
-  1. *100% Cloud APIs (ElevenLabs + OpenAI Whisper API):* High quality, but burns ~$0.05–$0.20 per video, raising monthly bills unnecessarily.
-  2. *Open-Source Offline Only (Piper TTS + Local Whisper):* Zero cost, but some open-source TTS voices sound robotic and reduce viewer retention.
-  3. *Hybrid Model (Online EdgeTTS / Local faster-whisper default; ElevenLabs premium; Piper offline):* EdgeTTS provides free, high-naturalness online neural voices; local Whisper extracts millisecond word timestamps at $0.00; ElevenLabs is reserved for premium releases; Piper provides genuine offline speech synthesis.
-* **Decision:** Adopt the **Hybrid Audio Pipeline: Online EdgeTTS + local `faster-whisper` as default, ElevenLabs as premium tier, and Piper TTS as genuinely local offline fallback**.
-* **Consequences:**
-  - *Positive:* Standard video audio costs are **$0.0000**; latency is minimized; offline resilience is high.
-  - *Clarification on EdgeTTS:* EdgeTTS is an **online Microsoft cloud service**, not a local engine. It requires active internet connectivity.
-  - *Negative:* EdgeTTS is an undocumented Microsoft online service that could change; local Whisper requires CPU/GPU resources on host.
-  - *Mitigation:* Encapsulate TTS in an adapter pattern supporting OpenAI TTS, ElevenLabs, and Piper (100% local and offline) as instant drop-in fallbacks.
-  - *Reliability Amendment (Windows Audit):*
-    - **Process isolation:** `faster-whisper` runs in a **separate Python child process** (`python -X utf8 -I -m src.media.whisper_worker`), not inside the FastAPI process. CTranslate2 inference blocks for seconds, and a native crash (for example a missing CUDA/cuDNN DLL on Windows) must not take down the backend and the review gateway.
-    - **Models:** Pre-provisioned to `%DATA_ROOT%\models` and loaded offline. The default is CPU `int8`; CUDA is opt-in after a smoke test.
-    - **Trade-off:** About 1–3s of model-load overhead per job, acceptable at the target volume.
-
----
+* **Status:** **REVISED — selection gated**
+* **Decision:** Select exactly one documented TTS path after verifying terms, price, Windows operation and a measurable voice-quality check; select exactly one STT path after comparison and measurement. No several-engine fallback is maintained.
+* **Piper:** Active OHF-Voice engine is GPL-3.0-or-later; each voice has separate license and model-card/training-lineage conditions. Use only after GPL obligations and the selected voice's commercial-use permission are confirmed.
+* **EdgeTTS:** Wrapper license does not grant rights to Microsoft's consumer Edge Read Aloud endpoint. Commercial rights and service reliability remain unconfirmed; excluded from default MVP.
+* **Fallback selection:** If Piper or another local voice is unsuitable or legally unconfirmed, choose one documented commercial TTS provider and verify current price and terms before use. TTS provider remains TBD.
+* **STT:** Compare local faster-whisper with Groq-hosted Whisper. Use faster-whisper only after Windows CPU/GPU/RAM, accuracy, word-timestamp and speed benchmark. Otherwise select the hosted path only after current price, privacy, retention and reliability review. No caption scraping; transcribe only permitted material. STT provider remains TBD.
+* **Acceptance evidence:** Blind human voice-quality rubric and minimum score are set before comparison, with at least three representative scripts; record intelligibility, pronunciation errors, pacing, artifacting and listener preference. Score threshold remains TBD until reviewers approve it.
 
 #### ADR-009: Make.com Role — Auxiliary Webhook Sink, Never Main Orchestrator
 
@@ -204,7 +169,7 @@ This document formalizes every major architectural, technical, and operational d
 * **Consequences:**
   - *Positive:* Zero dependencies on third-party no-code runtimes for core production; zero chance of pipeline stoppage from Make operation quota exhaustion.
   - *Negative:* Social syndication to non-standard platforms requires custom Python connectors if Make is not utilized.
-  - *Mitigation:* Implement native YouTube and TikTok publishing connectors in Python (Phase 4).
+  - *Mitigation:* Implement the YouTube connector only after access and quota verification; other-platform publishing is deferred.
 
 ---
 
@@ -223,7 +188,7 @@ This document formalizes every major architectural, technical, and operational d
   2. *Native Windows with ad-hoc fixes per tool:* Minimal effort now, but inconsistent behavior that is easy to regress.
   3. *Native Windows with one explicit host-runtime contract:* A small set of stdlib-based rules applied uniformly.
 * **Decision:** Adopt **native Windows 11 with an explicit host-runtime contract** ([ARCHITECTURE.md](ARCHITECTURE.md) §2.1, §3.1–§3.4):
-  1. All mutable runtime state lives under a validated, configurable `DATA_ROOT` (default `C:\GTA6CF\`): local NTFS, ASCII path, ≤60 characters, and outside OneDrive and the repository.
+  1. All mutable runtime state lives under a validated, configurable `DATA_ROOT` (default `C:\GTA6CF\`): local NTFS path outside OneDrive and the repository. Do not impose non-ASCII or fixed length restrictions without a demonstrated tool/Windows constraint.
   2. A single-instance `filelock` on `%DATA_ROOT%\run\backend.lock`, plus a PID file. Exactly one Uvicorn worker, and no `--reload` in production.
   3. The backend assigns itself to a Job Object with `KILL_ON_JOB_CLOSE` (`ctypes`), so every descendant dies with it. Per-task termination uses `taskkill /PID <pid> /T /F`. Processes are never killed by image name.
   4. One subprocess helper: absolute executables, `shell=False`, no `.cmd` shims, arguments carry file paths only, stdout/stderr go to log files, `stdin=DEVNULL`, and it is event-loop independent (`Popen` + `asyncio.to_thread`).
@@ -232,7 +197,7 @@ This document formalizes every major architectural, technical, and operational d
   7. Secrets live in `%DATA_ROOT%\secrets\`, use `SecretStr`, are redacted from logs, and are not inherited by child processes.
 * **Consequences:**
   - *Positive:* Uses only the standard library (`ctypes`, `subprocess`, `os`, `stat`, `shutil`, `sqlite3`) plus the already-planned `filelock`. Crash-safe cleanup of Chromium/FFmpeg trees. No OneDrive interference with live data.
-  - *Negative:* About 100 lines of Windows-specific `ctypes` code (Job Object, `GlobalMemoryStatusEx`, `SetThreadExecutionState`, volume check) that needs its own tests. POSIX portability needs a small platform shim.
+  - *Negative:* About Windows-specific `ctypes` code (Job Object, `GlobalMemoryStatusEx`, `SetThreadExecutionState`, volume check) that needs its own tests. POSIX portability needs a small platform shim.
   - *Trade-off accepted:* The Job Object kills children when the backend exits, which means a deliberate restart also aborts an in-flight render. This is intended: recovery resumes from the last valid checkpoint (ADR-012).
 
 ---
@@ -240,7 +205,7 @@ This document formalizes every major architectural, technical, and operational d
 #### ADR-011: Publishing Idempotency — Resumable Uploads, Markers & Human Verification
 
 * **Status:** **APPROVED**
-* **Context:** `videos.insert` is not idempotent. Retrying after a crash or an ambiguous network failure can create a duplicate public video and consumes the 100/day upload bucket. Job state alone cannot tell whether YouTube received the file.
+* **Context:** `videos.insert` is not idempotent. Retrying after a crash or an ambiguous network failure can create a duplicate public video and consumes the separate upload-call bucket (check its current limit before publishing). Job state alone cannot tell whether YouTube received the file.
 * **Considered Alternatives:**
   1. *Blind retry on failure:* Simple, but creates duplicate public videos. Rejected.
   2. *Never retry; always ask the human:* Safe, but noisy for routine transient failures.
@@ -249,7 +214,7 @@ This document formalizes every major architectural, technical, and operational d
   1. Generate a `publish_marker` in the `APPROVED → PUBLISHING` transition and embed it in the description and a tag.
   2. Use resumable uploads only, and persist the session URI before sending bytes.
   3. On ambiguity, query the session status and resume. If the session is gone, look up the marker in the uploads playlist (1 unit, default pool).
-  4. If there is no single confirmed match, go to the new state `PUBLISH_VERIFICATION_REQUIRED` and ask the human.
+  4. If there is no single confirmed match, go to the new state `PUBLISH_VERIFICATION_REQUIRED` and ask the human. Record `PUBLISHED` only after remote status and URL verification.
   5. A fresh `videos.insert` happens only after a human click, and always with a new marker.
 * **Consequences:**
   - *Positive:* No automatic duplicate uploads. Transient failures still self-heal by resuming.

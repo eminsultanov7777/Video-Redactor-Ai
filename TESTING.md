@@ -34,9 +34,9 @@ graph BT
 | Level | Target Scope | Execution Environment | Target Duration | Cost |
 |---|---|---|---|---|
 | **Unit Tests** | Pydantic models, viral scoring heuristics, script word counters, file sanitizers, FTS5 BM25 query formatters (dense vector search deferred). | `pytest` local / GitHub Actions | $< 5\text{ seconds}$ | **$0.00** |
-| **Contract Tests** | Mock AI Router schemas, Mock TTS audio generator (simulating online EdgeTTS and offline Piper), Mock Whisper aligner, Telegram payload builders. | `pytest` + `pytest-mock` | $< 10\text{ seconds}$ | **$0.00** |
+| **Contract Tests** | Mock AI Router schemas, Mock single selected TTS contract, Mock Whisper aligner, Telegram payload builders. | `pytest` + `pytest-mock` | $< 10\text{ seconds}$ | **$0.00** |
 | **Integration Tests** | SQLite WAL concurrency under load (verifying serialized single-writer queue on same host), atomic file renaming, workspace sandbox directory boundaries, FFmpeg audio normalization. | `pytest` with local filesystem & temporary SQLite DB | $< 30\text{ seconds}$ | **$0.00** |
-| **E2E Smoke Tests** | End-to-end job execution from synthetic topic injection to final mastered preview MP4 using canned assets. | Full local backend + headless Remotion | $< 90\text{ seconds}$ | **$0.00** |
+| **E2E Smoke Tests** | End-to-end job execution from synthetic topic injection to final mastered preview MP4 using canned assets. | Full local backend + FFmpeg renderer | $< 90\text{ seconds}$ | **$0.00** |
 | **Windows Reliability Tests** | Process-tree kill, Job Object containment, locked-file replace, UTF-8 round-trip, Windows path validation, single-instance lock, crash/restart recovery, publish reconciliation, backup/restore (§6.5–§6.16). | `pytest -m windows` on the Windows 11 host (primary) + GitHub Actions `windows-latest` | $< 120\text{ seconds}$ | **$0.00** (see CI note) |
 
 #### 2.2. Target Platform & CI Matrix
@@ -94,7 +94,7 @@ classDiagram
 * **Mock AI Router:** Returns pre-recorded, valid JSON script payloads matching `skills/v1/script_short.yaml`. Includes error simulation flags (`trigger_429=True`, `trigger_malformed=True`).
 * **Mock TTS Engine:** Uses Python's built-in `wave` module to generate a lightweight 45-second PCM RIFF/WAV audio file with valid headers; for MP3 test paths, mounts a verified static synthetic test MP3 fixture without calling cloud TTS.
 * **Mock Whisper Engine:** Generates deterministic linear word timestamps based on script word count (e.g. assigning each word ~0.35 seconds).
-* **Mock Telegram Client:** Simulates incoming webhook button presses (`[Approve]` with target privacy selection `unlisted`/`public`, `[Request Revision]`, `[Reject]`) and asserts canonical state transitions (`APPROVED` -> `PUBLISHING`, `REVISION_REQUESTED`, `REJECTED`).
+* **Mock Telegram Client:** Simulates incoming webhook button presses (`[Approve]` with target privacy selection `unlisted`/`public`, `[Request Revision]`, `[Reject]`) and asserts canonical transitions (`PENDING_REVIEW` -> `APPROVED`, `REVISION_REQUESTED`, `REJECTED`); a separate Phase 4 Publisher claims `APPROVED` and enters `PUBLISHING`.
 
 ---
 
@@ -156,7 +156,7 @@ Every generated media artifact is inspected using automated FFprobe analysis:
 Automated test scenarios simulate catastrophic operational failures:
 
 #### 6.1. Worker Crash Recovery Test
-* **Scenario:** Hard-kill the render child process tree halfway through a Remotion render. Windows has no `SIGKILL` (`signal.SIGKILL` raises `AttributeError`); use `taskkill /PID <child_pid> /T /F` or `Popen.kill()` (`TerminateProcess`). A fake renderer fixture (`python -c` that spawns two grandchildren and writes a partial `raw_render.tmp-*.mp4`) is used in Phase 1, and real Remotion in Phase 3.
+* **Scenario:** Hard-kill the media-renderer child process tree halfway through an FFmpeg render. Windows has no `SIGKILL` (`signal.SIGKILL` raises `AttributeError`); use `taskkill /PID <child_pid> /T /F` or `Popen.kill()` (`TerminateProcess`). A fake renderer fixture (`python -c` that spawns two grandchildren and writes a partial `raw_render.tmp-*.mp4`) is used in Phase 1, and the selected FFmpeg path in Phase 3.
 * **Verification:**
   1. The backend watchdog detects the dead task within 15 seconds.
   2. The job state is updated from `RENDERING` to `RECOVERING` (`recovery_attempts` incremented) and requeued.
@@ -204,9 +204,9 @@ Automated test scenarios simulate catastrophic operational failures:
 Each scenario asserts the **exact number of `videos.insert` calls**.
 | Scenario | Expected Result | `videos.insert` calls |
 |---|---|---|
-| Crash after session URI persisted, before any bytes | Resume the same session, then `PUBLISHED` | 1 |
-| Crash after the final chunk; session status returns 200/201 | Record `video_id`, then `PUBLISHED` | 1 |
-| Session returns 404; uploads playlist contains the marker once | Record `video_id`, then `PUBLISHED` | 1 |
+| Crash after session URI persisted, before any bytes | Resume the same session, verify remote status/URL, then `PUBLISHED` | 1 |
+| Crash after the final chunk; session status returns 200/201 | Verify remote status/URL, record `video_id`, then `PUBLISHED` | 1 |
+| Session returns 404; uploads playlist contains the marker once | Verify remote status/URL, record `video_id`, then `PUBLISHED` | 1 |
 | Session returns 404; marker not found | `PUBLISH_VERIFICATION_REQUIRED` + Telegram card | 1 |
 | Marker found twice | `PUBLISH_VERIFICATION_REQUIRED` (duplicate alert) | as mocked |
 | Human clicks "Not uploaded: retry upload" | New marker, new upload | 2 total |
@@ -220,7 +220,7 @@ Additionally: `upload_session_uri` never appears in logs or `event_outbox`.
   - (c) `Approve` and `Reject` race.
   - (d) A callback arrives from a non-admin user ID.
 * **Verification:**
-  - (a) exactly one `PENDING_REVIEW → APPROVED` transition, one outbox event, and one publish enqueue; the duplicate is answered "Already processed".
+  - (a) exactly one `PENDING_REVIEW → APPROVED` transition and one outbox event; Publisher separately claims approved work when Phase 4 begins; the duplicate is answered "Already processed".
   - (b) no state change.
   - (c) exactly one winner.
   - (d) no response and no state change.
@@ -271,14 +271,14 @@ Additionally: `upload_session_uri` never appears in logs or `event_outbox`.
   - **(i) Whisper isolation:** A fake whisper worker that calls `os.abort()` fails only its task; the backend stays up.
 
 #### 6.13. Workspace Isolation & Path Validation Test
-* **Scenario:** Feed the validator this corpus: `..\x`, `../x`, `C:x`, `C:\Windows\x`, `\\?\C:\x`, `\\server\share\x`, `clip.mp4:ads`, `CON`, `nul.txt`, `COM1.mp4`, `x.`, `x ` (trailing space), `JOB_20261115_001` vs `job_20261115_001` (case), a junction inside the workspace pointing to `storage\shared`, and a 300-character name.
-* **Verification:** Every entry is rejected with `SecurityException`. The junction is not followed by cleanup. Cleanup of a workspace containing a hard link to a shared clip removes the link while the shared file still exists, is unchanged (checksum), and is still read-only. Cleanup refuses to run on a job in `PENDING_REVIEW` or `PUBLISHING`.
+* **Scenario:** Feed the validator this corpus: `..\x`, `../x`, `C:x`, `C:\Windows\x`, `\\?\C:\x`, `\\server\share\x`, `clip.mp4:ads`, `CON`, `nul.txt`, `COM1.mp4`, `x.`, `x ` (trailing space), `JOB_20261115_001` vs `job_20261115_001` (case), a junction inside the workspace pointing to `storage\shared`, and a long name where the host/toolchain actually rejects it (record measured boundary; do not impose an arbitrary limit).
+* **Verification:** Every entry is rejected with `SecurityException`. The junction is not followed by cleanup. Cleanup of a workspace containing a hard link to a shared clip removes the link while the shared file still exists, is unchanged (checksum), and is still read-only. Cleanup refuses to run on jobs with retained user-review or active publishing artifacts; terminal/review states follow explicit retention rules.
 
 #### 6.14. Single-Instance & DATA_ROOT Validation Test
 * **Scenario & Verification:**
   - **(a) Second instance:** A second backend instance exits non-zero within 2s with a "lock held" message, and the first keeps running.
   - **(b) Stale lock after kill:** After the first instance is hard-killed, a new one starts (the OS released the lock).
-  - **(c) Invalid DATA_ROOT:** A `DATA_ROOT` that is inside the directory pointed to by `%OneDrive%`, a UNC path, a non-ASCII path, longer than 60 characters, or inside the repo makes startup refuse with a specific error.
+  - **(c) Invalid DATA_ROOT:** A `DATA_ROOT` inside OneDrive, a UNC/network path when unsupported, or inside the repo makes startup refuse with a specific error. Non-ASCII paths and length limits are accepted unless an observed Windows/tool constraint justifies a specific limit.
 
 #### 6.15. UTF-8 Round-Trip Test
 * **Scenario:** Run a script containing curly quotes, an em dash, emoji and `é` through script JSON, the props file, the mock TTS/Whisper captions, and the subprocess log decode, with the process started **without** `PYTHONUTF8`.
@@ -310,3 +310,14 @@ The following must pass on the Windows 11 host before Phase 1 is accepted. Phase
 | 12 | UTF-8 round-trip | §6.15 | `TSK-P1-ENG-01` |
 | 13 | Secrets redaction & atomic token write | §6.16 | `TSK-P1-ENG-01` |
 | 14 | Publish reconciliation (mock YouTube; harness built in P1, wired in P4) | §6.7 | `TSK-P4-PUB-01` |
+
+
+### 8. Reconciliation verification gates
+
+- **Research:** Feed endpoint contract fixture, duplicate handling, manual Rockstar URL intake, evidence URL/timestamp traceability, claim uncertainty and rights gate; no website scraping, caption downloading, Reddit or undocumented endpoints.
+- **AI/cost:** One configured provider/model only; missing/stale model price blocks request. Integer micro-dollar reservation checks include outstanding reservations under concurrent calls; all-in report separates developer subscriptions.
+- **TTS quality:** At least three representative scripts, blinded outputs, human rubric set before review, results recorded for intelligibility, pronunciation, pacing, artifacting and preference. Test only one selected TTS candidate at MVP acceptance.
+- **STT:** Labeled audio fixture reports word timestamp/accuracy metrics, time, RAM and CPU/GPU configuration; compare local faster-whisper and Groq only during selection, then retain one production path.
+- **Rendering:** FFmpeg template outputs validated by ffprobe; benchmark repeated runs on named Windows host; no hard-coded timing pass threshold until measurements exist. Verify exact binary/build licensing record.
+- **Publishing:** `APPROVED` is distinct from `PUBLISHING`; test `videos.insert` ambiguous outcomes with exactly no blind second insert; all test uploads use explicit non-public privacy. `PUBLISHED` follows verified remote URL/status.
+- **State register:** Exercise every allowed and forbidden transition in `ARCHITECTURE.md`, including terminal `REJECTED`/`CANCELLED`, version races, `PUBLISH_VERIFICATION_REQUIRED`, bounded recovery, and task lifecycle.

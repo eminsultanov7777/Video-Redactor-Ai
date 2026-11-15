@@ -40,10 +40,10 @@ graph TB
 
     subgraph External Service Gateways
         ROUTER[Configurable AI Model Router]
-        TTS[TTS Engine: Online EdgeTTS / ElevenLabs / Offline Piper]
-        RENDER[Remotion Video Renderer]
+        TTS[One verified TTS path (selection gated)]
+        RENDER[FFmpeg MVP Renderer]
         FFMPEG[FFmpeg & Whisper Subsystem]
-        SOCIAL[YouTube Data API v3 - Quota Bucketed / TikTok]
+        SOCIAL[YouTube Data API v3 (gated)]
     end
 
     TG <-->|Commands & Approval Callbacks| API
@@ -63,7 +63,7 @@ graph TB
     W2 <--> ROUTER
     W2 <--> TTS
     W2 <--> FFMPEG
-    W3 <--> RENDER
+    W3 <--> FFMPEG
     W3 <--> FFMPEG
     W4 <--> SOCIAL
 
@@ -110,7 +110,7 @@ To avoid the operational cost and memory footprint of running PostgreSQL and Red
 * **Migration Safeguard:** All schema definitions utilize SQLAlchemy 2.0 / Alembic models (SQLite migrations use `render_as_batch=True` and are preceded by a verified backup, §2.2.4). If write throughput or multi-host distribution requires it in Phase 5+, the data layer switches to PostgreSQL by updating the connection string without rewriting business logic.
 
 ##### 2.2.1. Durable Job Recovery After Restarts
-Job persistence is decoupled from in-memory task runners. With `synchronous = FULL`, committed transitions survive crashes and power loss. However, **work in progress at crash time is uncertain**, so recovery must be conservative. On startup, after acquiring the single-instance lock and before any supervisor starts, the backend runs a recovery reconciliation sweep:
+Job persistence is decoupled from in-memory task runners. With `synchronous = FULL`, SQLite requests its strongest WAL durability behavior for committed transitions; actual power-loss guarantees still depend on the Windows host and storage device. However, **work in progress at crash time is uncertain**, so recovery must be conservative. On startup, after acquiring the single-instance lock and before any supervisor starts, the backend runs a recovery reconciliation sweep:
 1. **Orphaned processes:** Reads `tasks.child_pid` / `tasks.child_started_at` for tasks in `RUNNING`. If a live process with that PID *and* matching creation time exists, it terminates that process tree (§3.3). PID matching alone is insufficient because Windows reuses PIDs.
 2. **Orphaned temp files:** Deletes `*.tmp-*` files inside `%DATA_ROOT%\storage\workspaces\*\` (only ones matching the staging naming pattern from §3.2).
 3. **Interrupted tasks:** Marks `RUNNING` tasks `FAILED` with `error_message = 'interrupted_by_restart'`.
@@ -120,26 +120,26 @@ Job persistence is decoupled from in-memory task runners. With `synchronous = FU
    |---|---|
    | `DRAFT_QUEUED`, `HOLD_BUDGET_EXCEEDED`, `PENDING_REVIEW`, `PUBLISH_VERIFICATION_REQUIRED` | Left in place. `PENDING_REVIEW` re-sends the review card only if `review_message_id` is NULL. `PUBLISH_VERIFICATION_REQUIRED` re-sends its alert. |
    | `RESEARCHING`, `SCRIPTING`, `VOICING`, `RENDERING`, `RECOVERING` | Counts as a recovery attempt (step 5), then resumes from the last **valid** checkpoint (§2.2.3). |
-   | `APPROVED` | No upload has started (the upload marker is written in the `APPROVED → PUBLISHING` transition, §2.2.2). Safe to requeue for publishing. |
-   | `PUBLISHING` | **Never** retried automatically. Goes to upload reconciliation (§2.2.2). |
+   | `APPROVED` | No upload has started. Safe to remain eligible for Publisher claim; only Publisher transitions it to `PUBLISHING`. |
+   | `PUBLISHING` | **Never** retried automatically. Compare-and-set to `PUBLISH_VERIFICATION_REQUIRED`, then reconcile (§2.2.2). |
    | Terminal (`PUBLISHED`, `REJECTED`, `FAILED`) | No action. |
 5. **Bounded recovery attempts (poison-job protection):** In the same `BEGIN IMMEDIATE` transaction that moves a job to `RECOVERING`, the sweep increments `jobs.recovery_attempts`. Because the counter is committed *before* any resumed work starts, a job that crashes the whole host (OOM, native crash) still consumes an attempt each time. If `recovery_attempts` exceeds `MAX_RECOVERY_ATTEMPTS` (default 2), the job goes to `FAILED` with reason `recovery_limit_exceeded` and a Telegram alert, and it is never requeued automatically. Watchdog retries (task-level `retry_count`) and restart recoveries share this ceiling: a job gets at most 3 total execution attempts per stage.
 6. **Checkpoint preservation:** Recovery never deletes valid checkpoints. Only artifacts that fail validation (§2.2.3) are moved to `superseded/` (not deleted) before resuming.
 
 ##### 2.2.2. Publishing Idempotency & Upload Reconciliation
-`videos.insert` is **not idempotent**: repeating it creates a second YouTube video and consumes another call from the 100/day bucket. The publishing protocol is therefore:
-1. **Marker before bytes.** The `APPROVED → PUBLISHING` transition generates `publish_marker = "cf:{job_id}:{uuid4}"` and stores it in `jobs` in the same transaction. The marker is embedded in the video description (final line) and as a private tag, so the upload can be found later.
+`videos.insert` is **not idempotent**: repeating it creates a second YouTube video and consumes another call from the separate current upload-call bucket; verify its live limit before operation. The publishing protocol is therefore:
+1. **Marker before bytes.** The Publisher claim transition `APPROVED → PUBLISHING` generates `publish_marker = "cf:{job_id}:{uuid4}"` and stores it in `jobs` in the same transaction. The marker is embedded in the video description (final line) and as a private tag, so the upload can be found later.
 2. **Resumable upload only.** Uploads use the YouTube resumable upload protocol. The session URI is persisted to `jobs.upload_session_uri` (treated as a secret; never logged) **before** the first byte is sent, and `upload_bytes_confirmed` is updated as chunks are acknowledged.
-3. **On success,** the response `video_id` is committed with `PUBLISHING → PUBLISHED` in one transaction, then the URL is verified.
+3. **On success,** the response `video_id` is recorded, remote status/URL is verified, and then `PUBLISHING → PUBLISHED` is committed.
 4. **On crash or ambiguous failure** (timeout, connection reset, 5xx after the final chunk), the job is **not** re-uploaded. Reconciliation runs:
-   - a. If `upload_session_uri` exists, query its status (`PUT` with `Content-Range: bytes */{size}`). `200/201` → upload completed: record the `video_id` and go to `PUBLISHED`. `308` → resume from the confirmed byte offset with the same session. `404/410` → session expired or unknown: continue to (b).
+   - a. If `upload_session_uri` exists, query its status (`PUT` with `Content-Range: bytes */{size}`). `200/201` → upload completed: record `video_id`, verify status/URL, then commit `PUBLISHED`. `308` → resume from the confirmed byte offset with the same session. `404/410` → session expired or unknown: continue to (b).
    - b. Search the channel's uploads playlist (`playlistItems.list`, 1 unit from the default pool, not the `search.list` bucket) for the `publish_marker` in recent items.
-   - c. Exactly one match → record its `video_id` and go to `PUBLISHED`. Multiple matches → go to `PUBLISH_VERIFICATION_REQUIRED` (a duplicate exists; the human deletes the extra one).
+   - c. Exactly one match → verify remote status/URL, record its `video_id`, then commit `PUBLISHED`. Multiple matches → go to `PUBLISH_VERIFICATION_REQUIRED` (a duplicate exists; the human deletes the extra one).
    - d. No match → **still uncertain**, because newly uploaded videos can take minutes to show up in listings. Go to `PUBLISH_VERIFICATION_REQUIRED` and send a Telegram card with buttons `[ Video is live: enter URL ]`, `[ Not uploaded: retry upload ]`, `[ Abandon ]`.
 5. **A new `videos.insert` is only issued after an explicit human click** confirming no upload exists, and it always uses a new `publish_marker`. Automatic retries are limited to resuming an existing session.
 
 ##### 2.2.3. Checkpoint Integrity & Revision Invalidation
-A checkpoint is valid only if **all** of the following hold. "The file exists" is never sufficient.
+A checkpoint manifest records input hash, output checksum, revision, artifact location, completion state and UTC creation timestamp. A checkpoint is valid only if **all** of the following hold. "The file exists" is never sufficient.
 1. An `assets` row exists with `is_valid = 1` for `(job_id, asset_type, revision)`.
 2. The file's SHA-256 matches `assets.checksum_sha256` and its size matches `file_size_bytes`.
 3. `assets.input_sha256` equals the hash of the upstream inputs that produced it, recomputed now. Examples: `voice.mp3` stores the SHA-256 of the exact voiceover text plus the TTS provider/voice ID; `captions.json` stores `voice.mp3`'s checksum; `raw_render.mp4` stores the hash of `script.json` + `captions.json` + `b_roll_manifest.json` + the template version.
@@ -230,7 +230,9 @@ erDiagram
         string model
         int tokens_input
         int tokens_output
-        float cost_usd
+        int estimated_microusd
+        int settled_microusd
+        int outstanding_microusd
         datetime logged_at
     }
 
@@ -238,12 +240,15 @@ erDiagram
         string media_id PK
         string job_id FK
         string source_url
-        string creator
+        string creator_or_rights_holder
         string timestamps
+        string asset_owner
         string rights_basis
         string permission_evidence
         string allowed_platforms
-        datetime expiry
+        string commercial_use_status
+        string expiry_or_restrictions
+        string review_status
         datetime created_at
     }
 
@@ -280,42 +285,39 @@ erDiagram
     }
 ```
 
-##### Canonical Job Status Register
-The system enforces one authoritative list of Job states:
-* `DRAFT_QUEUED`: Topic approved, awaiting worker pick-up.
-* `RESEARCHING`: Harvesting claims and verifying lore.
-* `SCRIPTING`: Synthesizing script and timing visual cues.
-* `VOICING`: Synthesizing audio and extracting Whisper timestamps.
-* `RENDERING`: Remotion video composition underway.
-* `PENDING_REVIEW`: Master preview ready; dispatched to Telegram Bot for human review.
-* `APPROVED`: Human admin approved video and selected target privacy.
-* `PUBLISHING`: Video being transmitted via YouTube Data API v3.
-* `PUBLISHED`: Successfully uploaded, URL verified, metrics initialized.
-* `REVISION_REQUESTED`: Human requested script/edit changes; returns to `SCRIPTING`.
-* `REJECTED`: Human discarded topic/render; workspace marked for archiving.
-* `FAILED`: Terminal error after retries exhausted; requires developer inspection.
-* `RECOVERING`: Process restart reconciliation in progress; recovering checkpoint.
-* `HOLD_BUDGET_EXCEEDED`: Daily or monthly spend cap reached; job queued on financial hold.
-* `PUBLISH_VERIFICATION_REQUIRED`: Upload outcome is uncertain (crash or ambiguous failure during `PUBLISHING`, or duplicate markers found). Automatic uploads are blocked until a human confirms the outcome via Telegram (§2.2.2).
+##### Canonical Job Status Register (authoritative)
 
-**Schema field notes (Phase 1 additions):**
-* `jobs.state_version`: compare-and-set counter for conditional transitions (§2.2).
-* `jobs.revision`: incremented on each `REVISION_REQUESTED`; scopes asset validity (§2.2.3).
-* `jobs.recovery_attempts`: poison-job ceiling (§2.2.1).
-* `jobs.review_message_id`: Telegram message of the active review card; prevents duplicate cards after restart.
-* `jobs.publish_marker`, `upload_session_uri`, `upload_bytes_confirmed`, `youtube_video_id`: upload reconciliation (§2.2.2). `upload_session_uri` is sensitive and is excluded from logs and events.
-* `tasks.child_pid` + `child_started_at`: identify orphaned child processes safely despite Windows PID reuse.
-* `assets.input_sha256`, `assets.revision`, `assets.is_valid`: checkpoint integrity (§2.2.3).
-* Timestamps are stored in UTC (ISO-8601 `Z`) everywhere, so SQL windows such as `datetime('now','-24 hours')` match application-written values.
+| Status | Meaning / setter | Allowed incoming transitions | Allowed outgoing transitions | Failure / recovery |
+|---|---|---|---|---|
+| `DRAFT_QUEUED` | Intake service creates; Governor/Dispatcher queues and claims | new intake, released budget hold | `RESEARCHING`, `HOLD_BUDGET_EXCEEDED`, `CANCELLED` | Durable queue; no duplicate claim |
+| `RESEARCHING` | Dispatcher sets; Research worker executes | `DRAFT_QUEUED`, `RECOVERING` | `SCRIPTING`, `FAILED`, `RECOVERING`, `HOLD_BUDGET_EXCEEDED`, `CANCELLED` | Resume valid checkpoint, bounded attempts |
+| `SCRIPTING` | Dispatcher sets; Production worker executes | `RESEARCHING`, `RECOVERING`, `REVISION_REQUESTED` | `VOICING`, `FAILED`, `RECOVERING`, `HOLD_BUDGET_EXCEEDED`, `CANCELLED` | Resume or fail after limit |
+| `VOICING` | Dispatcher sets; Audio worker executes | `SCRIPTING`, `RECOVERING` | `RENDERING`, `FAILED`, `RECOVERING`, `HOLD_BUDGET_EXCEEDED`, `CANCELLED` | Resume only hash-valid artifacts |
+| `RENDERING` | Dispatcher sets; Video worker executes | `VOICING`, `RECOVERING` | `PENDING_REVIEW`, `FAILED`, `RECOVERING`, `HOLD_BUDGET_EXCEEDED`, `CANCELLED` | Resume last valid checkpoint |
+| `PENDING_REVIEW` | QC worker sets; Review Gate presents | `RENDERING` | `APPROVED`, `REVISION_REQUESTED`, `REJECTED`, `CANCELLED` | Re-send only if no stored review message |
+| `APPROVED` | Authorized admin callback via Review Gate sets | `PENDING_REVIEW` | `PUBLISHING`, `CANCELLED` | No upload until Publisher claims |
+| `PUBLISHING` | Publisher sets when it starts one resumable upload attempt | `APPROVED` | `PUBLISHED`, `PUBLISH_VERIFICATION_REQUIRED`, `FAILED` only if failure is proven before upload | Never auto-retry insert; any ambiguous result requires reconciliation |
+| `PUBLISH_VERIFICATION_REQUIRED` | Publisher/recovery sets; Review Gate requests human resolution | `PUBLISHING` | `PUBLISHED`, `APPROVED`, `REJECTED`, `CANCELLED` | Human confirms URL, confirms no upload then re-approves retry, or abandons |
+| `PUBLISHED` | Publisher sets only after remote verification | `PUBLISHING`, `PUBLISH_VERIFICATION_REQUIRED` | terminal | Immutable terminal record |
+| `REVISION_REQUESTED` | Authorized admin callback via Review Gate sets | `PENDING_REVIEW` | `SCRIPTING` | Revisions invalidate downstream artifacts; historical checkpoints retained |
+| `REJECTED` | Authorized admin callback via Review Gate sets | `PENDING_REVIEW`, `PUBLISH_VERIFICATION_REQUIRED` | terminal | Never silently queued |
+| `CANCELLED` | Authorized administrator sets via cancellation command | any nonterminal state except ambiguous publish without reconciliation | terminal | Never silently queued |
+| `FAILED` | Worker/Dispatcher sets after nonrecoverable failure or exhausted retry limit | active stage, `RECOVERING` | terminal; explicit human repair may create a new job | No implicit retry |
+| `RECOVERING` | Governor sets during startup reconciliation only | interrupted active state | valid prior stage or `FAILED`; `PUBLISHING` resolves to verification state | Increment attempt before resume; never recover by pretending upload absent |
+| `HOLD_BUDGET_EXCEEDED` | Budget Governor sets when reservation cannot pass caps | queued/active pre-publication work | prior eligible stage after audited budget release, `CANCELLED`, `FAILED` | Preserve checkpoint; exclude elapsed holds from attempt count |
+
+Every transition is a `BEGIN IMMEDIATE` compare-and-set on `(current_state, state_version)` and appends one outbox event in the same transaction. Phase 1 approval ends at `APPROVED`; only the Phase 4 Publisher moves to `PUBLISHING`. `PUBLISHED` is written only after remote verification. `REJECTED` and `CANCELLED` are terminal.
 
 ##### Canonical Task Status Register
-* `PENDING`: Task queued, dependencies unresolved.
-* `RUNNING`: Actively processing inside worker sandbox.
-* `COMPLETED`: Successfully finished with verified output artifacts.
-* `FAILED`: Task raised exception or timed out.
-* `SKIPPED`: Task bypassed due to upstream condition.
 
----
+| Status | Meaning / setter | Allowed transitions | Failure/recovery |
+|---|---|---|---|
+| `PENDING` | Dispatcher creates/queues; ready or waiting for dependencies/capacity | `RUNNING`, `SKIPPED`, `CANCELLED` | Durable queue retains it |
+| `RUNNING` | Dispatcher claims for one worker | `COMPLETED`, `FAILED`, `CANCELLED` | Timeout/exception isolated to this task; startup marks interrupted run failed, then requeues only within attempt ceiling and from valid checkpoint |
+| `COMPLETED` | Owning worker records after output validation/checkpoint | terminal for this revision | Upstream input change invalidates downstream artifact and creates a new revision attempt |
+| `FAILED` | Owning worker/Dispatcher records attempt failure | `PENDING` only through bounded retry policy | Exhausted ceiling requires human intervention |
+| `SKIPPED` | Dispatcher records explicit inapplicability | terminal | Reason persisted |
+| `CANCELLED` | Dispatcher records authorized cancellation | terminal | No implicit requeue |
 
 ### 3. Concurrency, Storage & Isolation Model
 
@@ -352,9 +354,9 @@ To guarantee zero accidental file collisions across parallel workers, the storag
     │       ├── script.json     # Generated script and scene timings
     │       ├── voice.mp3       # Synthesized voiceover
     │       ├── captions.json   # Whisper word-level timestamps (canonical caption format)
-    │       ├── render_request.json  # Props file passed to Remotion (§3.3)
+    │       ├── render_request.json  # Structured FFmpeg render manifest
     │       ├── render_public\  # Hard links to the approved shared clips for this job only
-    │       ├── raw_render.mp4  # Remotion output
+    │       ├── raw_render.mp4  # Staged FFmpeg output
     │       ├── master.mp4      # Final mastered video
     │       ├── preview.mp4     # 480p Telegram preview
     │       ├── logs\           # Per-task child-process stdout/stderr logs
@@ -363,7 +365,7 @@ To guarantee zero accidental file collisions across parallel workers, the storag
 ```
 
 **`DATA_ROOT` validation at startup** (stdlib only; the backend refuses to start on failure):
-* The path is absolute, local (not UNC `\\server\...`, not a mapped network drive), ASCII-only, and ≤ 60 characters, so the deepest workspace path stays well under the legacy 260-character `MAX_PATH`.
+* The path is absolute, local (not UNC `\\server\...`, not a mapped network drive), validated/resolved against the local `DATA_ROOT`. Do not impose a character-set or length limit unless a demonstrated Windows/tool constraint requires it; test long and non-ASCII paths on the actual host.
 * The path is not inside any of the `%OneDrive%`, `%OneDriveConsumer%` or `%OneDriveCommercial%` directories, and not inside the repository.
 * The volume is NTFS (needed for hard links and reliable locking), checked with `ctypes` `GetVolumeInformationW`.
 * At least `MIN_FREE_GB` (default 20) is free, checked with `shutil.disk_usage`.
@@ -380,9 +382,9 @@ Documents and tasks that refer to `storage/...` or `data/factory.db` mean the co
 3. **Read-Only Shared Assets:** Media in `storage\shared\` can only be read. Defense in depth:
    - (a) Only the media intake command (`TSK-P2-MED-04`) writes there; workers have no code path that writes to it.
    - (b) Intake sets the read-only attribute on every file (`os.chmod(path, stat.S_IREAD)`, which maps to `FILE_ATTRIBUTE_READONLY` on Windows).
-   - (c) Remotion receives clips through **hard links** (`os.link`, same NTFS volume) in the job's `render_public\` folder, created only for clips that pass the rights gate. Hard links share the file record, so the read-only attribute protects the original as well. Cleanup removes the link, never the shared file.
+   - (c) The FFmpeg renderer receives clips through **hard links** (`os.link`, same NTFS volume) in the job's `render_public\` folder, created only for clips that pass the rights gate. Hard links share the file record, so the read-only attribute protects the original as well. Cleanup removes the link, never the shared file.
 4. **Atomic Writes (Windows-safe staging):**
-   - **Same directory, correct extension.** Write to `<stem>.tmp-<8 hex><suffix>` in the *same directory* as the target, e.g. `master.tmp-3f2a9c1d.mp4`. A temp file on another volume would make the rename non-atomic. FFmpeg and Remotion choose the container and codec from the extension, so `master.mp4.tmp` would fail with "Unable to find a suitable output format".
+   - **Same directory, correct extension.** Write to `<stem>.tmp-<8 hex><suffix>` in the *same directory* as the target, e.g. `master.tmp-3f2a9c1d.mp4`. A temp file on another volume would make the rename non-atomic. FFmpeg chooses the container and codec from the extension, so `master.mp4.tmp` would fail with "Unable to find a suitable output format".
    - **Durability:** For Python-written files: `f.flush()` then `os.fsync(f.fileno())` before closing. For files written by a child process: after it exits, open the file `r+b` and `os.fsync` it. (Windows cannot `fsync` a directory; NTFS journaling covers the rename metadata.)
    - **Verify, then replace:** Check the checksum and/or `ffprobe` first, then call `os.replace(tmp, target)`. **Never `os.rename`**, which raises `FileExistsError` on Windows when the target exists.
    - **Locked-target retry:** If `os.replace` raises `PermissionError` (WinError 5, 32, or 33: target opened by Defender, the Search indexer, the Telegram uploader, or a media player), retry with backoff (50ms doubling, at most 8 attempts, about 6s total). If it still fails, leave the verified temp file in place, mark the task `FAILED` with `target_locked`, and let the normal retry policy handle it. A verified output is never deleted because of a lock.
@@ -396,7 +398,7 @@ Documents and tasks that refer to `storage/...` or `data/factory.db` mean the co
 7. **Antivirus Interaction:** Windows Defender real-time scanning can briefly lock new media files; this is handled by the retry in rule 4. Adding Defender exclusions is a **user decision** with a security trade-off. If the operator chooses to, exclude only `%DATA_ROOT%\db\` (recommended by SQLite performance practice), never `storage\shared\` or intake folders that receive third-party media.
 
 #### 3.3. Child Process Execution Model (Windows 11)
-All external tools (Node/Remotion and its Chromium, FFmpeg/FFprobe, the Whisper worker, Piper) run through **one** subprocess helper. This fixes how processes start, how output is captured, how timeouts work, and how processes are killed.
+External tools (FFmpeg/FFprobe and whichever one selected STT/TTS path requires a subprocess) run through **one** subprocess helper. This fixes how processes start, how output is captured, how timeouts work, and how processes are killed.
 
 1. **No shell and no `.cmd` shims.** Always use `subprocess.Popen([absolute_exe, *args], shell=False)`. Executables are resolved once at startup with `shutil.which` or configuration, and the absolute paths are logged. `npx`, `npm` and other `.cmd`/`.bat` shims are never executed, because Windows runs them through `cmd.exe`, whose quoting rules differ from `CreateProcess` and allow argument injection or mangling of user-derived text.
 2. **Arguments carry paths, never content.** Topic text, script text and props are written to UTF-8 JSON files in the workspace, and only the file path is passed. This also avoids the 32,767-character command-line limit.
@@ -405,8 +407,8 @@ All external tools (Node/Remotion and its Chromium, FFmpeg/FFprobe, the Whisper 
 5. **Per-task kill (watchdog, timeout, cancellation).** The helper records `child_pid` and `child_started_at` in `tasks`. To stop one task, it runs `taskkill /PID <pid> /T /F` (`/T` walks the tree) and then `proc.wait(10)`. `proc.kill()` alone terminates only the direct child and leaves its grandchildren running. The helper wraps the wait in `try/finally` so that `asyncio.CancelledError` (shutdown) or a timeout always kills the tree; cancelling the awaiting coroutine never leaves the process running.
 6. **Event-loop independence.** The helper uses `Popen` plus `await asyncio.to_thread(proc.wait, timeout)`, so it works under both the Proactor and Selector loops (§2.1).
 7. **Never kill by image name.** `taskkill /IM python.exe` (or `node.exe`) kills unrelated processes on the host, such as IDE language servers, other virtual environments and other Node apps. Operators stop the backend with the PID from `%DATA_ROOT%\run\backend.pid`; the Job Object then removes all descendants.
-8. **Heavy-media slot.** One `asyncio.Semaphore(1)` (the "heavy slot") serializes the memory-intensive stages: the Remotion render, Whisper transcription, and FFmpeg mastering. Lightweight calls (ffprobe, LLM, TTS HTTP) do not take it. This bounds peak RAM to a single heavy stage, which is adequate for the 2–10 videos/day target. Trade-off: VOICING of job B waits for RENDERING of job A.
-9. **Per-stage timeouts** (configurable): Whisper 180s, Remotion render 600s, FFmpeg master 300s, ffprobe 30s, Piper 120s. First-run downloads (Chrome Headless Shell, Whisper and Piper models) happen in a one-time provisioning command, not inside timed tasks.
+8. **Heavy-media slot.** One `asyncio.Semaphore(1)` (the "heavy slot") serializes the memory-intensive stages: FFmpeg rendering/mastering and local faster-whisper inference if selected. Lightweight calls (ffprobe, LLM, TTS HTTP) do not take it. This bounds peak RAM to a single heavy stage, capacity is measured in Phase 3; no daily throughput guarantee is assumed. Trade-off: VOICING of job B waits for RENDERING of job A.
+9. **Per-stage timeouts** (configurable): selected STT timeout, FFmpeg render/master timeouts, and ffprobe timeout are configurable and set from host measurements. First-run downloads (if any selected STT model) happen in a one-time provisioning command, not inside timed tasks.
 
 **Tool-specific rules:**
 * **FFmpeg / FFprobe:**
@@ -417,7 +419,7 @@ All external tools (Node/Remotion and its Chromium, FFmpeg/FFprobe, the Whisper 
   - Runs in a **separate Python child process** (`python -X utf8 -I -m src.media.whisper_worker --audio voice.mp3 --out captions.tmp-xxxx.json`) through the same helper. It does not run inside the backend process. Reasons: CTranslate2 inference blocks for seconds, and a native crash such as a missing CUDA/cuDNN DLL, which is common on Windows, would otherwise kill the FastAPI backend and the review gateway with it.
   - Models load from `%DATA_ROOT%\models` (`download_root`), with `HF_HUB_OFFLINE=1` after provisioning and `HF_HUB_DISABLE_SYMLINKS_WARNING=1`.
   - The default device is `cpu` with `compute_type=int8`; CUDA is opt-in after a provisioning smoke test.
-* **Remotion:** See §4 (bounded concurrency, Node entry script, props file).
+* **FFmpeg:** Use argument arrays, explicit input/stream indexes, staged output with correct extension, `-y -nostdin`, and no Windows file paths inside filtergraphs.
 * **Environment for all children:** `PYTHONUTF8=1` and `PYTHONIOENCODING=utf-8` for Python children. An explicit allowlisted `env` is passed, so secrets such as the Telegram token and API keys are **not** inherited by FFmpeg, Node or Whisper.
 
 #### 3.4. Secrets & Credential Handling
@@ -433,40 +435,13 @@ All external tools (Node/Remotion and its Chromium, FFmpeg/FFprobe, the Whisper 
 
 ---
 
-### 4. Video Rendering Engine: Remotion vs HyperFrames
+### 4. Rendering and Speech Pipeline Decisions
 
-A critical architectural decision in the media pipeline is the selection of the video rendering engine. The two primary candidates have been comprehensively evaluated:
+FFmpeg is the only MVP media-rendering path, using simple reusable templates. It handles cutting/concatenation, scaling/cropping, audio mixing, subtitles, overlays, transitions, encoding and final MP4 generation. Benchmark repeat runs on the actual Windows 11 host; do not promise performance before evidence. Verify the exact FFmpeg build and optional linked components because license obligations depend on configuration.
 
-| Architectural Metric | Remotion | HyperFrames |
-|---|---|---|
-| **Underlying Technology** | React 18, TypeScript, Node.js, Chromium/Puppeteer | Modern Web Canvas / Rust / Headless Compositor |
-| **Rendering Mechanism** | Headless Chrome frames exported via Puppeteer to FFmpeg | Native canvas/WASM rendering piped directly to FFmpeg |
-| **System Resource Footprint** | **High** (~1.2GB–2.0GB RAM per headless Chromium instance at low concurrency. Remotion opens one browser tab per `concurrency` unit and **defaults to half the CPU cores**, so RAM scales with core count unless clamped. Decoding 4K sources raises it further; TBD, see ASM-01) | **Moderate to Low** (~300MB–600MB RAM) |
-| **Render Speed (1080x1920 Short)** | ~1.2x to 1.8x real-time (45s video renders in ~55–80s) | ~2.5x to 4.0x real-time (45s video renders in ~20–35s) |
-| **Ecosystem & Component Maturity** | **Extremely High** (Massive library, Tailwind, typography tools, community packages) | **Emerging** (Smaller community, fewer pre-built UI components) |
-| **Templating Flexibility** | Full React component ecosystem, JSX, SVG animations, CSS modules | Code-driven JSON/JS canvas templates |
-| **Licensing** | Public Pricing: **Free License** for eligible individuals and small entities of up to 3 people (including automation). "Remotion for Automators" applies to Company License users (>3 people) with a $100/mo minimum. | MIT / Open Source or specific vendor license |
-| **Deterministic Frame Rendering** | 100% deterministic (frame-by-frame clock control) | Highly deterministic |
-| **Installation & Maintenance** | Requires Node.js LTS, Chromium binary, npm packages | Lightweight binary or Node runner |
+If measured needs require advanced HTML/CSS motion, compare one of Remotion or HyperFrames and select no more than one in a later decision. HyperFrames is at `https://github.com/heygen-com/hyperframes` and currently declares Apache-2.0; package identity, license and maintenance are rechecked before adoption. Remotion Free License applies to eligible individuals and teams/organizations up to three people, including commercial and automated use subject to current terms; the Automators minimum does not apply to every user. Both are deferred from MVP.
 
-#### Decision & Recommendation for MVP:
-1. **MVP Engine Selection:** **Remotion**.
-   - *Rationale:* In Phase 0–3, rapid iteration of subtitle animations, visual effects, progress bars, sound effect syncing, and text callouts is paramount. Remotion's mature React-based ecosystem allows instantaneous template creation, robust subtitle formatting (`@remotion/captions`), and visual previewing via the Remotion Studio web UI (`npx remotion preview`).
-   - *Studio note:* `npx remotion preview`/`studio` is a **developer-time** command typed by a human in a terminal. The backend never calls `npx` (§3.3).
-2. **Performance Mitigation (bounded at two levels):**
-   - **Jobs:** At most $N=1$ simultaneous render, enforced by the heavy-media slot (§3.3 rule 8), which also excludes concurrent Whisper and FFmpeg mastering.
-   - **Inside one render:** Remotion's frame `concurrency` is set **explicitly** to `REMOTION_CONCURRENCY` (default 2, allowed range 1–4) and never left at its CPU-based default. The Phase 3 benchmark (ASM-01) picks the final value by measuring peak working set.
-   - **Source media:** 4K sources are pre-transcoded at intake into 1080x1920-compatible proxies, and templates use `<OffthreadVideo>` so that frames are extracted by Remotion's FFmpeg-based compositor instead of decoded inside Chromium.
-   - **Memory guard:** A watchdog samples available physical memory every 2s via `ctypes` `GlobalMemoryStatusEx` (stdlib only; `psutil` is not required). If available memory falls below 15% for 10s, it kills the render tree (§3.3 rule 5) and fails the task with `memory_pressure`. The retry then uses `concurrency=1`. Note that Node's `--max-old-space-size` limits only the Node heap, not Chromium's renderer processes, so it is not a memory guard.
-3. **Windows Invocation Contract:** The backend runs `"<abs path>\node.exe" renderers\remotion\render.mjs "<workspace>\render_request.json"`. `render.mjs` is a small project-owned entry script that calls `@remotion/renderer` (`selectComposition` / `renderMedia`) with the props, `concurrency`, `publicDir = <workspace>\render_public`, and an output path of `raw_render.tmp-xxxx.mp4`. It writes a result JSON and exits non-zero on failure.
-   - **Why not `npx remotion render`:** `npx` is `npx.cmd` on Windows. It cannot be launched without a shell, and through `cmd.exe` it re-parses arguments.
-   - **Why a props file:** Inline `--props='{...}'` JSON breaks under Windows quoting rules.
-   - **Fallback:** If the entry script is not yet available, invoke the CLI's JavaScript entry directly with `node.exe` (its path is resolved from `node_modules/@remotion/cli/package.json` → `bin`) and pass `--props=<path to render_request.json> --concurrency=<n>`.
-   - **Provisioning:** Chrome Headless Shell is downloaded during provisioning (`TSK-P3-VID-04.1`), not during the first timed render.
-4. **Licensing Eligibility Check:** Remotion's public terms allow eligible individuals and small organizations of up to 3 people to use the Free License, including automated video generation. "Remotion for Automators" is a feature tier for Company License holders with a $100/month minimum. Our small project does not assume a $100/month fee automatically; an eligibility check will be conducted prior to production deployment to confirm team size ($\le 3$) and non-competing terms.
-5. **Future Migration Path (Phase 4+):** If monthly volume scales beyond 10 videos/day, entity size exceeds 3 people, or server compute costs become a bottleneck, the rendering layer is abstracted behind a standard interface (`IVideoRenderer`), enabling a zero-downtime swap to HyperFrames.
-
----
+Use one TTS and one STT path. TTS selection and a measurable voice-quality result are prerequisites to Phase 3 completion. Piper engine is GPL-3.0-or-later and each voice needs its own license/model-card and lineage review. EdgeTTS is excluded pending endpoint commercial-rights and reliability verification. Compare faster-whisper against Groq-hosted Whisper; local faster-whisper is selected only after Windows hardware, RAM, accuracy, word timestamp and speed benchmarking. Transcribe only material the project may process; no third-party caption scraping.
 
 ### 5. Asynchronous Media Pipeline Flow
 
@@ -480,7 +455,7 @@ sequenceDiagram
     participant MR as AI Model Router
     participant TTS as TTS Engine
     participant WH as Whisper Engine
-    participant REN as Remotion Engine
+    participant REN as FFmpeg Renderer
     participant FF as FFmpeg
     participant TG as Telegram Bot
     participant YT as YouTube Data API
@@ -551,7 +526,7 @@ Real-time streaming to the Babylon.js client is **implemented in Phase 5 only**:
 Human review is enforced at the distribution boundary. The Telegram Bot provides:
 * **Interactive Approvals:** Each completed video sends a compressed preview clip (<50MB Telegram limit) accompanied by title, description, tags, viral score, and production cost.
 * **Inline Keyboards & Canonical State Transitions:**
-  - `[ Approve & Publish ]` -> Prompts for explicit privacy status (`[ Unlisted (Default) ]`, `[ Public ]`, `[ Private ]`) -> Transitions Job state from `PENDING_REVIEW` to `APPROVED` -> `PUBLISHING`.
+  - `[ Approve & Publish ]` -> Prompts for explicit privacy status (`[ Unlisted (Default) ]`, `[ Public ]`, `[ Private ]`) -> Transitions Job state from `PENDING_REVIEW` to `APPROVED`. Phase 4 Publisher separately claims `APPROVED` and begins `PUBLISHING`.
   - `[ Request Script Revision ]` -> Prompts admin for feedback notes -> Transitions Job state from `PENDING_REVIEW` to `REVISION_REQUESTED` (requeues at `SCRIPTING`).
   - `[ Reject & Archive ]` -> Transitions Job state from `PENDING_REVIEW` to `REJECTED`, logs reason, and flags workspace for archiving.
 * **Atomic, Idempotent Callback Handling (prevents double approval and duplicate uploads):**

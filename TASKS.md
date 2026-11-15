@@ -30,7 +30,7 @@ Every task in this register adheres to a standardized hierarchy:
 * **Scope:** Author the foundational architecture and planning documentation suite (Master Plan, Architecture, Tasks, AI Strategy, Cost Control, Testing, Decisions, Agents, Risks).
 * **Dependencies:** None.
 * **MVP vs Future:** **MVP Essential**.
-* **Acceptance Criteria:** All 9 core Markdown documents authored, cross-linked with valid relative Markdown links (`[DOCUMENT.md](DOCUMENT.md)`), checked for internal consistency, and adhering to all project constraints.
+* **Acceptance Criteria:** All 9 core Markdown documents authored, cross-linked with valid relative Markdown links, checked for internal consistency, and adhering to all project constraints. Cross-document links are relative links to `MASTER_PLAN.md`, `ARCHITECTURE.md`, `TASKS.md`, `AI_STRATEGY.md`, `COST_CONTROL.md`, `TESTING.md`, `DECISIONS.md`, `AGENTS.md`, and `RISKS_AND_ASSUMPTIONS.md`.
 * **Testing Requirements:** Documentation review for circular dependencies, missing constraints, and contradiction checks.
 * **Estimated Cost Drivers:** $0.00 (Zero API cost).
 * **Unverified Assumptions (TBD):** Assumption that SQLite WAL mode will sustain concurrent writes of 4 workers without thread lock bottlenecks (TBD — benchmark in P1).
@@ -38,7 +38,7 @@ Every task in this register adheres to a standardized hierarchy:
 
 #### `TSK-P0-GATE-02`: Phase 0 Blueprint Gate
 * **Dependencies:** `TSK-P0-ARCH-01`.
-* **Acceptance Criteria:** All nine blueprint documents exist; task IDs are unique; every dependency resolves; graph is acyclic; each phase has a measurable gate; ownership boundaries are documented.
+* **Acceptance Criteria:** All nine blueprint documents exist; task IDs are unique; every dependency resolves; graph is acyclic; each phase has measurable entry/exit criteria; ownership boundaries are documented; external facts carry source/date/status/consequence; no critical blocker is hidden.
 
 ---
 
@@ -61,7 +61,7 @@ Every task in this register adheres to a standardized hierarchy:
 * **Subtasks:**
   - `TSK-P1-DB-02.1`: Define SQLAlchemy 2.0 schema for `topics`, `jobs`, `tasks`, `cost_ledger` (with `cost_category`), `assets`, `claims`, `media_rights_registry`, and `event_outbox`.
   - `TSK-P1-DB-02.2`: Configure SQLite connection factory with WAL mode (strictly enforcing single-writer serialization and same-host local execution), foreign keys, and 10-second busy timeout pragmas.
-  - `TSK-P1-DB-02.3`: Implement canonical finite state machine (FSM) transitions for jobs (`DRAFT_QUEUED`, `RESEARCHING`, `SCRIPTING`, `VOICING`, `RENDERING`, `PENDING_REVIEW`, `APPROVED`, `PUBLISHING`, `PUBLISHED`, `REVISION_REQUESTED`, `REJECTED`, `FAILED`, `RECOVERING`, `HOLD_BUDGET_EXCEEDED`); `APPROVED` does not imply publishing and only Phase 4 publisher may enter `PUBLISHING`. Define task states (`PENDING`, `RUNNING`, `COMPLETED`, `FAILED`, `SKIPPED`).
+  - `TSK-P1-DB-02.3`: Implement canonical finite state machine (FSM) transitions for jobs (`DRAFT_QUEUED`, `RESEARCHING`, `SCRIPTING`, `VOICING`, `RENDERING`, `PENDING_REVIEW`, `APPROVED`, `PUBLISHING`, `PUBLISHED`, `PUBLISH_VERIFICATION_REQUIRED`, `REVISION_REQUESTED`, `REJECTED`, `CANCELLED`, `FAILED`, `RECOVERING`, `HOLD_BUDGET_EXCEEDED`); `APPROVED` does not imply publishing and only Phase 4 publisher may enter `PUBLISHING`. Define task states (`PENDING`, `RUNNING`, `COMPLETED`, `FAILED`, `SKIPPED`, `CANCELLED`).
   - `TSK-P1-DB-02.4`: Implement Alembic migration harness for forward and backward schema changes.
   - `TSK-P1-DB-02.5`: Implement durable startup recovery reconciliation sweep (scans for interrupted jobs on backend restart, verifies workspace checkpoints, and requeues them safely without data loss; noting that `asyncio.TaskGroup` governs coroutine lifecycles during active runtime, while SQLite ensures durable state persistence across restarts).
   - `TSK-P1-DB-02.6`: Implement Event Outbox writer persisting immutable `AgentCityEvent` records to SQLite `event_outbox` table for all state transitions (real-time SSE streaming deferred to Phase 5).
@@ -102,10 +102,10 @@ Every task in this register adheres to a standardized hierarchy:
 * **Rollback & Recovery:** Disable bot runner; fall back to local CLI review command (`python -m src.cli.review`).
 
 #### `TSK-P1-DSP-05`: Dispatcher & Worker Lifecycle
-* **Subtasks:** Claim eligible work atomically; create bounded worker tasks; enforce legal state transitions; persist attempts and outcomes; cancel and join subprocesses/workers during shutdown; recover abandoned claims at startup.
+* **Subtasks:** Receive ready jobs; check stage dependencies and worker capacity; select the registered execution path; claim eligible work atomically and prevent duplicate execution; create bounded worker tasks; enforce legal state transitions; persist attempts and outcomes; handle success, exceptions and timeouts per job; cancel/join workers and child processes on graceful shutdown; recover abandoned claims at startup.
 * **Dependencies:** `TSK-P1-DB-02`, `TSK-P1-FS-03`, `TSK-P1-CHK-07`.
 * **MVP vs Future:** **MVP Essential**.
-* **Acceptance Criteria:** Deterministic mock job traverses each permitted task state once; duplicate claims are prevented; shutdown leaves no orphan child processes; restart safely requeues only checkpoint-valid work.
+* **Acceptance Criteria:** Deterministic mock jobs prove dependency gating, capacity limits, path selection, single claims, success/failure/timeout isolation, graceful shutdown and restart recovery; one job exception does not cancel other workers or Telegram polling; no orphan child process remains; only checkpoint-valid work resumes.
 * **Testing Requirements:** Mock lifecycle tests for duplicate claims, cancellation, crash, and recovery.
 * **Estimated Cost Drivers:** Local compute only.
 * **Unverified Assumptions (TBD):** Worker concurrency and host resource limits.
@@ -122,7 +122,7 @@ Every task in this register adheres to a standardized hierarchy:
 * **Rollback & Recovery:** Freeze paid calls, reconcile reservations against provider usage, then resume only after ledger validation.
 
 #### `TSK-P1-CHK-07`: Checkpoint Manifests & Recovery Contract
-* **Subtasks:** Write versioned manifest atomically after each completed stage; include artifact paths, hashes, schema/version, stage status, and creation time; validate hashes and required outputs before resume; retain last known-good checkpoint and final outputs; prune only invalid temporary artifacts.
+* **Subtasks:** Write a versioned manifest atomically after each completed stage; for each artifact record input hash, output checksum, revision number, artifact location, completion state and UTC creation timestamp; include manifest/schema version and stage status; validate hashes and required outputs before resume; retain last known-good checkpoint and final outputs; prune only invalid temporary artifacts.
 * **Dependencies:** `TSK-P1-ENG-01`.
 * **MVP vs Future:** **MVP Essential**.
 * **Acceptance Criteria:** Simulated interruption at each stage resumes from the last valid manifest; missing/corrupt artifact causes safe rerun of that stage; cleanup never deletes the last valid checkpoint; Windows atomic replace behavior is verified.
@@ -135,10 +135,10 @@ Every task in this register adheres to a standardized hierarchy:
 * **Subtasks:** Define backup artifact format and destination; create consistent SQLite backups without copying an unsafe live database state; retain dated backups per configurable policy; validate integrity and rehearse restore to a separate database; reconcile jobs, cost ledger, and outstanding reservations before service resumes.
 * **Dependencies:** `TSK-P1-DB-02`, `TSK-P1-CHK-07`.
 * **MVP vs Future:** **MVP Essential**.
-* **Acceptance Criteria:** A backup is restored to a separate Windows-host database; SQLite integrity and schema checks pass; sample jobs, manifests, settled costs, and reservations reconcile. Cadence/retention remain configurable TBD, not hardcoded.
+* **Acceptance Criteria:** A backup is restored to a separate Windows-host database; SQLite integrity and schema checks pass; sample jobs, manifests, settled costs, and reservations reconcile. Use the canonical configurable rotation policy: 7 daily, 4 weekly and 6 monthly verified backups, plus off-device copy; cadence/recovery-point objective is configured before production and restore is rehearsed monthly.
 * **Testing Requirements:** Backup/restore rehearsal with active and settled fixture records; corrupted backup rejection.
 * **Estimated Cost Drivers:** Local storage; capacity TBD.
-* **Unverified Assumptions (TBD):** Backup cadence, retention, and storage destination.
+* **Unverified Assumptions (TBD):** Off-device destination and recovery-point/time objective; set before production. Retention policy is 7 daily, 4 weekly and 6 monthly.
 * **Rollback & Recovery:** Keep source database and prior backup immutable until restored copy is validated.
 
 #### `TSK-P1-GATE-08`: Phase 1 Exit Gate
@@ -166,16 +166,16 @@ Every task in this register adheres to a standardized hierarchy:
 
 #### `TSK-P2-SCR-02`: Permitted Research Ingestion Connectors
 * **Subtasks:**
-  - `TSK-P2-SCR-02.1`: Implement one connector for official Rockstar Newswire RSS after confirming feed URL, terms, and availability.
+  - `TSK-P2-SCR-02.1`: Implement the official YouTube channel Atom feed as the first connector after endpoint behavior verification; accept manually supplied Rockstar Newswire URLs.
   - `TSK-P2-SCR-02.2`: Normalize source records into the common lead contract and persist source URL, retrieval time, and content hash.
-  - `TSK-P2-SCR-02.3`: Implement the official Rockstar Newswire RSS parser as the single MVP connector, after verifying endpoint availability and terms.
-  - `TSK-P2-SCR-02.4`: Keep Reddit, YouTube, Twitch, TikTok, X, and forum connectors deferred pending compliant access, terms, quota, and cost verification.
+  - `TSK-P2-SCR-02.3`: Implement YouTube channel Atom feed parser as the single MVP connector; no Newswire feed/API assumption.
+  - `TSK-P2-SCR-02.4`: Keep Reddit (OAuth and commercial terms), Twitch, TikTok, Instagram, X and forum connectors deferred pending compliant access, terms, quota and cost verification. YouTube Data API metadata is a separately gated permitted source.
 * **Dependencies:** `TSK-P1-GATE-08`, `TSK-P1-DB-02`.
 * **MVP vs Future:** **MVP Essential**.
-* **Acceptance Criteria:** One selected compliant connector (official Rockstar Newswire RSS, subject to endpoint validation) ingests source records and persists them; other connectors are deferred. No scraping or block evasion.
+* **Acceptance Criteria:** The official YouTube channel Atom feed ingests fixture-backed records; manual URL intake handles Rockstar Newswire. YouTube Data API metadata is enabled only after current terms/quota review; other connectors are deferred. No scraping, undocumented Rockstar endpoints, or block evasion.
 * **Testing Requirements:** Fixture tests replaying a stored RSS response and malformed/unavailable feed cases.
 * **Estimated Cost Drivers:** Local processing; feed availability and terms are TBD.
-* **Unverified Assumptions (TBD):** Official RSS URL, terms, and availability.
+* **Unverified Assumptions (TBD):** Exact YouTube channel Atom endpoint behavior and applicable terms.
 * **Rollback & Recovery:** Temporarily disable individual failing connectors via config flags.
 
 #### `TSK-P2-DEDUP-03`: Deduplication, Deterministic Caching & Topic Scorer
@@ -194,13 +194,13 @@ Every task in this register adheres to a standardized hierarchy:
 
 #### `TSK-P2-MED-04`: Original Media Intake & Media Rights Registry
 * **Subtasks:**
-  - `TSK-P2-MED-04.1`: Create `media_rights_registry` database table schema (`media_id`, `job_id`, `source_url`, `creator`, `timestamps`, `rights_basis`, `permission_evidence`, `allowed_platforms`, `expiry`).
+  - `TSK-P2-MED-04.1`: Create `media_rights_registry` database table schema (`media_id`, `job_id`, `source_url`, `creator_or_rights_holder`, `timestamps`, `asset_owner`, `rights_basis`, `permission_evidence`, `allowed_platforms`, `commercial_use_status`, `expiry_or_restrictions`, `review_status`).
   - `TSK-P2-MED-04.2`: Implement media intake pipeline prioritizing user-owned original gameplay recordings and licensed/permitted material. (Explicitly prohibit any reliance on clip length <4s, zoom, overlays, or subtitles as automated fair-use justifications).
-  - `TSK-P2-MED-04.3`: Configure pre-launch content strategy (curating official trailer/press assets, lore analysis, and hoax debunking); define launch-week coverage workflow for rapid intake; define post-launch workflow (ingesting user-owned original gameplay recordings following the November 19, 2026 release). **Launch readiness invariant:** the full automated production system is NOT guaranteed to be operational by November 19, 2026 — manual fallback workflows must be documented for each sub-pipeline.
-  - `TSK-P2-MED-04.4`: Implement rights-validation gate ensuring no asset is passed to Remotion without an active, verified registry entry.
+  - `TSK-P2-MED-04.3`: Configure pre-launch content strategy (tracking official trailer/press announcements by source URL, lore analysis, and hoax debunking; media reuse remains gated by rights); define launch-week coverage workflow for rapid intake; define post-launch workflow (ingesting user-owned original gameplay recordings following the November 19, 2026 release). **Launch readiness invariant:** the full automated production system is NOT guaranteed to be operational by November 19, 2026 — manual fallback workflows must be documented for each sub-pipeline.
+  - `TSK-P2-MED-04.4`: Implement rights-validation gate ensuring no asset is passed to a renderer without an active, verified registry entry.
 * **Dependencies:** `TSK-P1-DB-02`, `TSK-P1-FS-03`, `TSK-P1-GATE-08`.
 * **MVP vs Future:** **MVP Essential**.
-* **Acceptance Criteria:** Every media asset referenced in production has a verified rights record in `media_rights_registry`; unverified assets are rejected by the compositor. No reliance on clip length <4s, zoom, overlays, or subtitles as automatic fair-use justifications — all clips require verified registry entries regardless of transformation applied.
+* **Acceptance Criteria:** Every media asset referenced in production has a complete rights record including source URL, creator/rightsholder, source timestamp/range, asset owner, rights basis, permission evidence, allowed platforms, commercial-use status, expiry/license restrictions and review status. Unverified or commercially uncertain Rockstar/third-party assets receive `RIGHTS_REVIEW_REQUIRED` and are rejected by the renderer/publisher. No reliance on clip length <4s, zoom, overlays, or subtitles as automatic fair-use justifications — all clips require verified registry entries regardless of transformation applied.
 * **Testing Requirements:** Rights enforcement unit test asserting that unverified or expired assets throw `UnauthorizedMediaException`.
 * **Estimated Cost Drivers:** Local storage only ($0.00).
 * **Unverified Assumptions (TBD):** Volume of user-owned gameplay recordings available at launch (TBD).
@@ -220,7 +220,7 @@ Every task in this register adheres to a standardized hierarchy:
 * **Subtasks:** Build one pitch from deduplicated leads and verified claims; generate three distinct hook concepts using deterministic templates for MVP; validate required fields and evidence.
 * **Dependencies:** `TSK-P2-DEDUP-03`, `TSK-P2-VER-05`.
 * **MVP vs Future:** **MVP Essential**.
-* **Acceptance Criteria:** A valid pitch has a unique topic ID, concise title/summary, target angle, freshness/score inputs, at least one evidence-linked verified claim (or explicit speculation label), three distinct hooks, rights-cleared media tags or an explicit no-media requirement, and passes schema/dedup validation. Invalid or unsupported pitches cannot be approved for production.
+* **Acceptance Criteria:** A valid pitch has a unique topic ID, topic/title, target-audience relevance, why it is interesting, target angle, supporting evidence-linked sources and important timestamps where applicable, freshness/score inputs, at least one verified claim (or explicit speculation label), three distinct hooks, suggested video format, rights/source eligibility status, confidence/verification status, rights-cleared media tags or explicit no-media requirement, and passes schema/dedup validation. Invalid or unsupported pitches cannot be approved for production.
 * **Testing Requirements:** Valid/invalid pitch fixtures, duplicate rejection, evidence traceability.
 * **Estimated Cost Drivers:** $0 MVP deterministic templates.
 * **Unverified Assumptions (TBD):** Human usefulness threshold for pitch quality.
@@ -238,7 +238,7 @@ Every task in this register adheres to a standardized hierarchy:
 #### `TSK-P3-RTR-01`: Configurable Single-Provider AI Router & Model Catalog
 * **Subtasks:**
   - `TSK-P3-RTR-01.1`: Implement a minimal provider adapter for one selected provider using a stable request/response contract; additional providers are deferred.
-  - `TSK-P3-RTR-01.2`: Implement a configurable model catalog (`config/model_catalog.yaml`) with `provider`, `model_id`, `availability_status`, `tested_at`, `pricing_snapshot` (including source/date), and `fallback_priority`; `TBD` entries cannot execute.
+  - `TSK-P3-RTR-01.2`: Implement a configurable one-provider/one-model catalog with `provider`, `model_id`, `availability_status`, `tested_at`, and verified `pricing_snapshot` (source/date); `TBD` entries cannot execute.
   - `TSK-P3-RTR-01.3`: Implement bounded retry for transient errors and fail closed on exhausted retries; multi-provider cascade is deferred.
   - `TSK-P3-RTR-01.4`: Create a versioned script skill loader; separate hook-generator skill is deferred.
   - `TSK-P3-RTR-01.5`: Implement Phase 3 model availability and pricing verification check (verifies active endpoints and current per-token costs prior to live execution).
@@ -248,7 +248,7 @@ Every task in this register adheres to a standardized hierarchy:
 * **Testing Requirements:** Mock timeout/429/500 behavior, fail-closed behavior, and catalog schema validation; no live calls.
 * **Estimated Cost Drivers:** TBD until provider/model and current pricing are verified; every paid request is reserved and settled by `TSK-P1-BUD-06`.
 * **Unverified Assumptions (TBD):** Active endpoint availability and pricing at implementation time.
-* **Rollback & Recovery:** Switch default model provider via catalog fallback priority flag.
+* **Rollback & Recovery:** Pause paid dispatch and manually select a newly verified provider/model by configuration and adapter; no automatic fallback.
 
 #### `TSK-P3-SCR-02`: Scriptwriting & Scene Timing Synthesizer
 * **Subtasks:**
@@ -263,44 +263,44 @@ Every task in this register adheres to a standardized hierarchy:
 * **MVP vs Future:** **MVP Essential**.
 * **Acceptance Criteria:** Generated scripts fit strictly within target duration bounds; pass pacing validation without human edits.
 * **Testing Requirements:** Synthetic script generation test validating 50 generated scripts against pacing and schema rules.
-* **Estimated Cost Drivers:** ~$0.015 per generated script.
+* **Estimated Cost Drivers:** TBD until the selected model and current price are verified; paid calls are blocked until then.
 * **Unverified Assumptions (TBD):** Viewer retention impact of deterministic pacing rules (TBD).
 * **Rollback & Recovery:** Roll back skill definition YAML to previous version.
 
 #### `TSK-P3-AUD-03`: Voiceover Synthesis & Whisper Word Alignment
 * **Subtasks:**
-  - `TSK-P3-AUD-03.1`: Implement one selected TTS path behind a small interface; provider, terms, availability, and price must be verified before selection. Alternate cloud/local TTS integrations are deferred.
+  - `TSK-P3-AUD-03.1`: Select one TTS path after verifying current terms, availability, Windows behavior and price; no second engine or fallback is maintained.
   - `TSK-P3-AUD-03.2`: Implement audio cache keying on SHA-256 of voiceover text.
-  - `TSK-P3-AUD-03.3`: Use the selected local aligner to extract word-level start/end timestamps; cloud transcription is deferred.
+  - `TSK-P3-AUD-03.3`: Compare local faster-whisper with Groq-hosted Whisper on accuracy, word timestamps, speed, RAM/CPU/GPU, privacy, price and reliability. Select one; faster-whisper requires a local hardware benchmark.
   - `TSK-P3-AUD-03.4`: Output normalized `captions.json` containing word timestamps, capitalization, and punctuation.
 * **Dependencies:** `TSK-P1-FS-03`, `TSK-P3-SCR-02`, `TSK-P1-BUD-06`.
 * **MVP vs Future:** **MVP Essential**.
-* **Acceptance Criteria:** Audio passes deterministic decode/clipping checks; alignment error is measured against a fixture and reported. Do not claim an unmeasured 50ms tolerance or seamless fallback.
+* **Acceptance Criteria:** TTS voice passes a blind human rubric on at least three representative scripts, with intelligibility, pronunciation errors, pacing/artifacting and preference recorded; reviewers set pass threshold before scoring. STT timing/accuracy and resource use are benchmarked against labeled fixtures; no unmeasured tolerance is claimed.
 * **Testing Requirements:** Audio alignment test comparing Whisper output against known ground-truth audio clips; mock test using valid uncompressed RIFF/WAV encoder (`wave` module) and valid MP3 test fixture.
 * **Estimated Cost Drivers:** TTS path cost remains TBD until verified; local processing is measured as host resource use.
 * **Unverified Assumptions (TBD):** Host machine CPU/GPU capability for local `faster-whisper` inference speed (TBD).
 * **Rollback & Recovery:** Retry within configured bounds, then fail the stage and resume from last valid checkpoint; alternate TTS is deferred.
 
-#### `TSK-P3-VID-04`: Remotion Video Rendering & Licensing Check
+#### `TSK-P3-VID-04`: FFmpeg Template Rendering & Benchmark
 * **Subtasks:**
-  - `TSK-P3-VID-04.1`: Scaffold Node.js Remotion project in `renderers/remotion/`.
+  - `TSK-P3-VID-04.1`: Implement the MVP FFmpeg renderer interface and simple reusable template; no Remotion/HyperFrames dependency.
   - `TSK-P3-VID-04.2`: Create one minimal vertical-video template with captions and rights-cleared background media; optional motion effects are deferred.
-  - `TSK-P3-VID-04.3`: Build Python-to-Remotion CLI bridge passing job parameters (`script.json`, `voice.mp3`, `captions.json`, `b_roll_manifest.json`).
-  - `TSK-P3-VID-04.4`: Implement concurrency lock limiting simultaneous Remotion renders to 1 job.
-  - `TSK-P3-VID-04.5`: Verify the selected renderer license and use eligibility from current official terms before production use; record the source and verification date. No price or free tier is presumed.
+  - `TSK-P3-VID-04.3`: Pass structured file manifests to FFmpeg using safe argument arrays and no shell; subtitle/overlay inputs remain staged files.
+  - `TSK-P3-VID-04.4`: Serialize memory-intensive media work through the shared heavy-media slot.
+  - `TSK-P3-VID-04.5`: Verify the chosen FFmpeg binary build, version, configuration flags and linked components; record provenance and licensing review.
 * **Dependencies:** `TSK-P1-FS-03`, `TSK-P2-MED-04`, `TSK-P3-AUD-03`.
 * **MVP vs Future:** **MVP Essential**.
 * **Acceptance Criteria:** On the named implementation host, a repeatable benchmark records configuration, render duration, output integrity and resource use. Performance threshold is set only after measurement; no unmeasured speed guarantee. Licensing eligibility is documented before production use.
 * **Testing Requirements:** Headless render test executing mock job in CI environment, checking output video resolution and audio track.
 * **Estimated Cost Drivers:** Host compute and renderer license costs are TBD until measured/verified.
-* **Unverified Assumptions (TBD):** Host machine RAM consumption during headless Chrome render (TBD); Remotion licensing eligibility confirmation (TBD).
-* **Rollback & Recovery:** Re-render with lowered resolution (720p) or frame rate (30fps) if system memory limits exceeded; switch to HyperFrames if licensing terms require it.
+* **Unverified Assumptions (TBD):** Measured FFmpeg host resource use and exact binary build/license review (TBD).
+* **Rollback & Recovery:** Re-run within bounded resource limits; if FFmpeg proves insufficient for required motion graphics, open a decision to compare either Remotion or HyperFrames, never both as MVP dependencies.
 
 #### `TSK-P3-FF-05`: FFmpeg Post-Processing, Audio Mix & Final Mastering
 * **Subtasks:**
   - `TSK-P3-FF-05.1`: Implement deterministic FFmpeg pipeline for background music ducking (sidechain compression against voiceover).
   - `TSK-P3-FF-05.2`: Add sound effects (whoosh, pop, hit) at timestamps defined by script cues.
-  - `TSK-P3-FF-05.3`: Apply loudnorm audio normalization (-14 LUFS for YouTube/TikTok).
+  - `TSK-P3-FF-05.3`: Apply loudness normalization using a target validated for the selected YouTube format; document target and measure output.
   - `TSK-P3-FF-05.4`: Output final `master.mp4` and generate low-res 480p preview clip for Telegram approval.
 * **Dependencies:** `TSK-P3-VID-04`, `TSK-P1-BUD-06`.
 * **MVP vs Future:** **MVP Essential**.
@@ -327,7 +327,7 @@ Every task in this register adheres to a standardized hierarchy:
   - `TSK-P4-PUB-01.4`: Persist upload request key/session state before transmission; reconcile timeout/unknown results before retry; prevent blind duplicate upload. TikTok and other platforms are deferred.
 * **Dependencies:** `TSK-P1-TG-04`, `TSK-P3-FF-05`, `TSK-P3-GATE-08`, `TSK-P1-BUD-06`.
 * **MVP vs Future:** **MVP Essential**.
-* **Acceptance Criteria:** YouTube-first upload can run in dry-run/manual mode. Live upload requires explicit approval and privacy choice, verified current platform constraints, and persisted request/session state before transmission; uncertain results are reconciled before retry; state reaches `PUBLISHED` only after confirmed remote outcome. No quota assumption is embedded.
+* **Acceptance Criteria:** YouTube-first upload can run in dry-run/manual mode. Live upload requires explicit approval and privacy choice, verified current platform constraints, and persisted request/session state before transmission; uncertain results are reconciled before retry; state reaches `PUBLISHED` only after confirmed remote outcome. Record the current official quota model: separate `videos.insert` and `search.list` buckets, plus the general daily bucket for other methods; no obsolete 1,600-unit upload or six-uploads/day claim.
 * **Testing Requirements:** Mock upload tests for duplicate request, timeout-after-remote-success, failed upload, and readback reconciliation; live sandbox only after platform prerequisites are verified.
 * **Estimated Cost Drivers:** Quota and fees TBD pending current official verification; reserve/settle applicable cost before calls.
 * **Unverified Assumptions (TBD):** Current YouTube OAuth, quota, project verification, and upload behavior.
@@ -376,7 +376,7 @@ Every task in this register adheres to a standardized hierarchy:
   - `TSK-P5-WEB-01.1`: Implement FastAPI Server-Sent Events (SSE) route `/api/v1/events/stream` streaming records from the `event_outbox` table.
   - `TSK-P5-WEB-01.2`: Implement event publisher in job state machine dispatching `AgentCityEvent` payloads to connected SSE clients.
   - `TSK-P5-WEB-01.3`: Implement client connection registry with heartbeat ping and automatic disconnection cleanup.
-* **Dependencies:** `TSK-P1-DB-02`.
+* **Dependencies:** `TSK-P1-DB-02`, `TSK-P4-GATE-06`.
 * **MVP vs Future:** **Future Feature (Phase 5)**.
 * **Acceptance Criteria:** Web client receives backend state transitions via SSE in <100ms; backend performance unaffected if zero clients connected; native browser auto-reconnect supported.
 * **Testing Requirements:** SSE load test connecting 10 concurrent subscribers while processing 5 concurrent jobs.
@@ -415,3 +415,15 @@ Every task in this register adheres to a standardized hierarchy:
 #### `TSK-P5-GATE-04`: Phase 5 Visualization Gate
 * **Dependencies:** `TSK-P5-WEB-01`, `TSK-P5-3D-02`, `TSK-P5-3D-03`.
 * **Acceptance Criteria:** Recorded backend state transitions produce matching client states; idle backend produces no active avatar movement; reconnect and stale-event behavior are demonstrated.
+
+
+### 8. Phase entry and exit criteria (authoritative)
+
+| Phase | Entry | Exit (all measurable) |
+|---|---|---|
+| 0 | Merged blueprint baseline exists. | Nine documents consistent; task IDs unique, dependencies resolve and graph acyclic; unresolved external facts explicitly marked; no approval claim while critical blockers remain. |
+| 1 | Phase 0 gate passes; Windows host and `DATA_ROOT` selected. | `TSK-P1-GATE-08`: durable queue, dispatcher/dependency/capacity checks, single claims, isolated worker lifecycle, exception/timeout/shutdown behavior, reservations/settlements, verified backup and bounded recovery all pass Windows evidence; mock review ends in `APPROVED`, never `PUBLISHING`. |
+| 2 | Phase 1 exit gate passes. | `TSK-P2-GATE-07`: one connector plus manual intake works; ten fixture-backed valid pitches; evidence supports every factual claim; unresolved critical claims and rights-ineligible sources are blocked. |
+| 3 | Phase 2 exit gate passes; provider/TTS/STT/FFmpeg facts and costs verified. | `TSK-P3-GATE-08`: complete artifact passes technical QC, media rights and checkpoint validation; repeat Windows measurements include OS/hardware/settings/time/memory; voice-quality and STT accuracy/timing evidence recorded. |
+| 4 | Phase 3 exit gate passes; OAuth and current YouTube constraints verified before live publishing. | `TSK-P4-GATE-06`: QC + human approval + explicit privacy + verified publishing outcome; resumable upload reconciliation, no blind retry, seven-day ledger/stability report within $0.75/job, $1.50 rolling 24h and $50/month production caps. Analytics latency is reported separately. Two quality videos/day is a benchmark only. |
+| 5 | Phase 4 gate passes and production pipeline is functional. | `TSK-P5-GATE-04`: backend events map to correct city states, idle means no activity, stale/reconnect behavior validated; no fabricated animation. |

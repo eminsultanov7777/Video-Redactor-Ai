@@ -8,14 +8,14 @@
 The **GTA VI Content Factory & AI Agent City** is an autonomous, cost-engineered digital media studio purpose-built to research, produce, review, and distribute high-engagement GTA VI video content with audience demographics treated as an unverified hypothesis.
 
 The project operates under a strict dual-reality design:
-1. **The Backend Engine (Content Factory):** A deterministic, highly auditable Python/FastAPI backend backed by SQLite (WAL mode), utilizing a bounded asynchronous dispatcher and worker lifecycle, application-level isolated workspaces, a single-provider AI adapter with a configurable model catalog, and an automated media synthesis pipeline (Whisper, FFmpeg, and a dedicated programmatic video rendering engine).
+1. **The Backend Engine (Content Factory):** A deterministic, highly auditable Python/FastAPI backend backed by SQLite (WAL mode), utilizing a bounded asynchronous dispatcher and worker lifecycle, application-level isolated workspaces, a single-provider AI adapter with a configurable model catalog, and one selected STT path, one verified TTS path, and FFmpeg with simple reusable templates as its only MVP renderer.
 2. **The Visual Interface (3D Agent City - Phase 5):** A real-time, browser-based 3D isometric city built with Babylon.js. Buildings represent operational departments, and animated 3D characters represent autonomous agents. Crucially, **the 3D visualization is an event-driven view layer reflecting genuine backend transactions and state changes—it never performs decorative, fake, or ungrounded animations.** Real-time streaming (via Server-Sent Events) is deferred to Phase 5, while lifecycle events are durably persisted in an SQLite Event Outbox table from Phase 1.
 
-The initial operating target is two YouTube-first videos per day, treated as an empirical goal to evaluate in the Phase 4 production/cost trial. It is not a pass guarantee; throughput and quality are reported as measured evidence.
+The initial benchmark is at least two quality videos per day, an empirical target only. It is neither guaranteed nor a phase gate. Report throughput and quality as measured evidence.
 
 #### 1.1. GTA VI Release Timeline & Phased Content Strategy
 Rockstar Games has officially established the GTA VI release date as **November 19, 2026**. Content production is phased strategically around this milestone:
-* **Pre-Launch Strategy (Months leading up to Nov 19, 2026):** Focus on verified official Trailer breakdowns, Rockstar Newswire analysis, Vice City mapping reconstructions, character lore histories (Jason & Lucia), and debunking unverified hoaxes using the FTS5 Knowledge Base.
+* **Pre-Launch Strategy (Months leading up to Nov 19, 2026):** Focus on verified official Trailer breakdowns, official announcement analysis and evidence-linked lore; use manually supplied Rockstar Newswire URLs, and do not imply permission to commercially reuse Rockstar assets using the FTS5 Knowledge Base.
 * **Launch-Week Strategy (Nov 19 – Nov 26, 2026):** Rapid-fire coverage of official launch announcements, Day-1 feature highlights, performance settings, and verified Easter eggs.
 * **Post-Launch Workflow:** Direct intake and cataloging of **user-owned original gameplay recordings** into the Media Rights Registry, powering gameplay guides, mechanics deep-dives, and narrative analysis.
 * **Launch Readiness Invariant:** **The complete autonomous system with the 3D visual city is not promised or required to be fully deployed by the November 19, 2026 release date.** The engineering priority is to have the core headless pipeline (Phases 1–3) operational and verified, while full automation, social scaling, and the Babylon.js visual city mature progressively post-launch.
@@ -28,7 +28,7 @@ Every architectural and operational decision must satisfy these thirteen non-neg
 
 | # | Principle | Operational Mandate |
 |---|---|---|
-| **P-01** | **Extreme Cost Discipline** | Minimize token burn and API fees. Track the exact USD cost down to the 4th decimal for every prompt, audio clip, and video render. |
+| **P-01** | **Extreme Cost Discipline** | Minimize token burn and API fees. Track runtime production costs as integer micro-dollars for every paid request and disclose shared costs; developer subscriptions are separate all-in costs. |
 | **P-02** | **Deterministic First** | Use deterministic code (regex, string manipulation, templates, heuristic scoring) for any repetitive or structural task. Never deploy an LLM where Python logic suffices. |
 | **P-03** | **Single Central Backend** | One authoritative FastAPI backend controls state, scheduling, queues, and security. No fragmented, unmonitored scripts. |
 | **P-04** | **Shared Versioned Skills** | Prompts and agent behaviors are version-controlled YAML/JSON schema artifacts (`skills/v{N}/*`) with strict input/output contracts, not ad-hoc system strings. |
@@ -57,7 +57,7 @@ graph TD
     end
 
     subgraph Research Corporation
-        RC_INGEST[One verified RSS connector + owned footage intake]
+        RC_INGEST[One YouTube Atom feed (validate) + manual URL intake]
         RC_DEDUP[Deduplication & Hash Cache]
         RC_VERIFY[Fact Checker & Lore FTS5 Base]
         RC_SCORE[Viral Potential Scorer]
@@ -67,8 +67,8 @@ graph TD
         PC_ROUTER[Configurable AI Model Router]
         PC_SCRIPT[Scriptwriting & Pacing Engine]
         PC_AUDIO[TTS Voice Synthesis & SFX]
-        PC_SUB[Whisper Subtitle Aligner]
-        PC_RENDER[Remotion Video Compositor]
+        PC_SUB[One selected STT / aligner]
+        PC_RENDER[FFmpeg Template Renderer]
         PC_FFMPEG[FFmpeg Master Assembler]
     end
 
@@ -90,7 +90,7 @@ graph TD
 #### 3.1. Central Headquarters (CHQ)
 * **Mission:** System governor, task dispatch, state coordination, and human-in-the-loop terminal.
 * **Responsibilities:**
-  - Enforces the **canonical job state machine**: `DRAFT_QUEUED`, `RESEARCHING`, `SCRIPTING`, `VOICING`, `RENDERING`, `PENDING_REVIEW`, `APPROVED`, `PUBLISHING`, `PUBLISHED`, `REVISION_REQUESTED`, `REJECTED`, `FAILED`, `RECOVERING`, `HOLD_BUDGET_EXCEEDED`.
+  - Enforces the **canonical job state machine**: See the authoritative Job state register in [ARCHITECTURE.md](ARCHITECTURE.md): includes `PUBLISH_VERIFICATION_REQUIRED` and terminal `CANCELLED`.
   - Enforces task states: `PENDING`, `RUNNING`, `COMPLETED`, `FAILED`, `SKIPPED`.
   - Controls the human review gateway via Telegram Bot. A review approval records the explicit privacy selection (`unlisted`, `public`, `private`) and ends in `APPROVED`; publishing begins separately in Phase 4.
   - Enforces budget caps: rolling-24-hour cap **$1.50**, calendar-month cap **$50.00**, and per-job hard cap **$0.75**, including outstanding reservations; $0.50/video is a measured target only.
@@ -99,14 +99,14 @@ graph TD
 #### 3.2. Research Corporation (RC)
 * **Mission:** Continuous discovery, deduplication, and trend synthesis across GTA VI community hubs.
 * **Permitted MVP Sources:**
-  - One official Rockstar Newswire RSS connector, subject to verification of endpoint availability and terms.
-  - Additional Reddit, YouTube, and other discovery connectors are deferred pending policy and access verification.
+  - One official YouTube channel Atom feed as the first connector (validate endpoint behavior); manually supplied Rockstar Newswire URLs.
+  - Permitted YouTube Data API metadata may be used only after current quota and OAuth review; no scraping or third-party caption downloading.
   - User-owned original gameplay recordings ingested into the Media Rights Registry.
 * **Staged & Deferred Connectors:**
-  - Reddit, YouTube, Twitch, TikTok, X (Twitter), and forum connectors are deferred until compliant access, terms, and costs are verified.
+  - Reddit (OAuth and any required commercial agreement), Twitch, TikTok, Instagram, X, and GTAForums are deferred until compliant access is verified.
 * **Responsibilities:**
   - Cross-examines harvested claims against verified lore via SQLite FTS5 BM25 search (vector embeddings deferred).
-  - Maintains the **Media Rights Registry** for all ingested media clips (`source_url`, `creator`, `timestamps`, `rights_basis`, `permission_evidence`, `allowed_platforms`, `expiry`). No fair-use assumptions based on short clip length, zooms, or overlays.
+  - Maintains the **Media Rights Registry** for all ingested media clips (`source_url`, creator/rights holder, timestamps, asset owner, rights basis, permission evidence, allowed platforms, commercial-use status, expiry/restrictions and review status). No fair-use assumptions based on short clip length, zooms, or overlays.
   - Formulates structured "Topic Pitches" ranked by viral potential and freshness.
 
 #### 3.3. Production Corporation (PC)
@@ -115,9 +115,9 @@ graph TD
   - Uses one provider through a **configurable model catalog** (fields include provider, model ID, availability, verification date, pricing source/date). All values remain TBD until verified; unknown prices block paid calls.
   - Uses configurable editorial pacing targets; initial numeric bounds are **TBD** until reviewed against measured voice speed.
   - Uses one selected TTS path; alternatives are deferred until operational need and terms/cost are verified.
-  - Aligns word-level timestamps with one selected local alignment path; accuracy and runtime are measured on the target host.
-  - Executes video rendering via Remotion:
-    - Renderer licensing and eligibility are verified against current terms before use; no free tier or price is presumed.
+  - Uses one selected STT path; accuracy, word-level timing, privacy, cost and runtime are measured before selection.
+  - Uses FFmpeg with simple reusable templates as the only MVP renderer; advanced motion engines are deferred:
+    - Verify the exact FFmpeg binary configuration and linked components; licensing obligations depend on the build.
   - Performs final audio mixing, ducking, and -14 LUFS mastering via FFmpeg.
 
 #### 3.4. Distribution & Analytics Corporation (DA)
@@ -149,7 +149,7 @@ The project is structured into six strictly gated phases:
 
 * **Initial MVP Production Target:** 2 approved videos per day (operational target to be validated through an end-to-end benchmark encompassing editing, rendering, and quality control).
 * **Target Audience Hypothesis:** US English-speaking gamers aged 18–34 (initial planning hypothesis, not verified audience analytics; subject to validation via Phase 4 telemetry).
-* **Turnaround Speed:** Under 15 minutes from topic approval to ready-to-review master render.
+* **Turnaround Speed:** Measure topic-to-review time during Phase 3/4 on the named Windows host; no time guarantee is set before benchmarking.
 * **Target Unit Cost Hypothesis:** $0.50 per video is an empirical planning target, not a cap; all actual spend and reservations are governed by the $0.75/job, $1.50 rolling-24-hour, and $50 calendar-month limits in `COST_CONTROL.md`.
 * **Operating Budget Governance:**
   - Daily Budget Cap: **$1.50/day** (also strictly clamped by $\text{remaining monthly budget} = \$50.00 - \text{month\_spend\_to\_date}$).
@@ -171,3 +171,14 @@ To navigate the complete Phase 0 Blueprint, refer to the following companion doc
 * [DECISIONS.md](DECISIONS.md) — *Architectural Decision Records (ADRs) justifying technical selections and tradeoffs.*
 * [AGENTS.md](AGENTS.md) — *Agent personas, department assignments, state machines, tool access boundaries, and 3D event bindings.*
 * [RISKS_AND_ASSUMPTIONS.md](RISKS_AND_ASSUMPTIONS.md) — *Risk register, TBD assumptions log, mitigation plans, and disaster recovery strategies.*
+
+
+### 7. Reconciliation baseline
+
+Development assistants (Codex, Claude Code, Gemini, and Antigravity if available) may work independently on development tasks. Their subscriptions are development spend and do not supply production credentials. Runtime MVP uses one provider and one model through the shared router, no automatic provider fallback.
+
+MVP stack: Python 3.11+, FastAPI, SQLite/SQLAlchemy, asyncio dispatcher/workers, one configured runtime AI provider/model, one selected TTS, one selected STT, FFmpeg, Telegram Bot API, YouTube Data API, Git, and Markdown skills/contracts. PostgreSQL, Redis, Make.com orchestration, Poe, extra providers, Remotion, HyperFrames, Reddit/Twitch/TikTok/Instagram, vector DB, Kubernetes and Babylon.js remain optional or deferred.
+
+Every phase has entry/exit criteria in `TASKS.md`. Phase 1 requires dispatcher, durable queue, isolated worker lifecycle, budget reservations and recovery. Phase 2 requires traceable verified claims and valid pitches. Phase 3 requires a complete QC-passing video and measured Windows benchmark. Phase 4 requires human-approved safe publishing and verified upload outcomes; the seven-day cost/stability trial excludes delayed analytics. Phase 5 waits until the pipeline is functional and validates city states against backend events.
+
+The Rockstar release date is officially November 19, 2026 (checked 2026-11-15); launch timing is context, not a delivery promise. See `RISKS_AND_ASSUMPTIONS.md` external fact register for dated sources and consequences.
