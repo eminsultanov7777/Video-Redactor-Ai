@@ -6,6 +6,10 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Callable
 
+from src.runtime.interpreter import require_supported_python
+
+require_supported_python()
+
 from fastapi import FastAPI
 
 from src.runtime.lifecycle import ApplicationRuntime

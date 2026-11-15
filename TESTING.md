@@ -179,7 +179,7 @@ Automated test scenarios simulate catastrophic operational failures:
 
 #### 6.5. Poison-Job Crash Loop Test
 * **Scenario:** A fake stage that hard-kills the backend process every time it runs. Restart the backend 4 times.
-* **Verification:** `recovery_attempts` increments on each restart *before* the stage re-runs. After `MAX_RECOVERY_ATTEMPTS` (2) the job is `FAILED (recovery_limit_exceeded)`, the next restart does not run it, and other queued jobs proceed.
+* **Verification:** `recovery_attempts` increments on each restart *before* the stage re-runs. After the explicitly configured `MAX_RECOVERY_ATTEMPTS` test value of 2 is exceeded, the job is `FAILED (recovery_limit_exceeded)`, the next restart does not run it, and other queued jobs proceed. This test value is not an application default.
 
 #### 6.6. Worker Exception Isolation Test
 * **Scenario:** Job A's stage raises `RuntimeError` while job B is running and the Telegram poller mock is active.

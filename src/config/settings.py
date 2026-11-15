@@ -53,6 +53,16 @@ def configured_limit_inputs() -> dict[str, str | None]:
     return {key: values.get(key) for key in LIMIT_ENV_NAMES}
 
 
+def configured_data_root_input() -> str:
+    """Return DATA_ROOT using process-env-over-dotenv precedence, without side effects."""
+    value: str | None = None
+    for env_file in _env_files_for_data_root():
+        parsed = dotenv_values(env_file).get("DATA_ROOT")
+        if parsed is not None:
+            value = parsed
+    return os.environ.get("DATA_ROOT", value if value is not None else str(DEFAULT_DATA_ROOT))
+
+
 class RuntimeSettings(BaseSettings):
     """Settings whose global safety limits are mandatory and explicitly supplied."""
 

@@ -190,30 +190,73 @@ def test_subprocess_rejects_shims_and_workspaces_outside_scope(tmp_path):
     asyncio.run(exercise())
 
 
-def test_explicit_shell_flag_is_false_on_posix(tmp_path, monkeypatch):
-    if os.name == "nt":
-        pytest.skip("Windows execution uses CreateProcessW directly")
+def test_double_cancellation_during_launch_collects_and_closes_child(tmp_path, monkeypatch):
     from src.runtime import process as process_module
 
-    real_popen = process_module.subprocess.Popen
-    calls: list[bool] = []
+    launched = threading.Event()
+    release = threading.Event()
 
-    def checked_popen(*args, **kwargs):
-        calls.append(kwargs["shell"])
-        return real_popen(*args, **kwargs)
+    class FakeProcess:
+        pid = 87341
 
-    monkeypatch.setattr(process_module.subprocess, "Popen", checked_popen)
+        def poll(self):
+            return None
+
+    class FakeJob:
+        def __init__(self):
+            self.closed = False
+
+        def close(self):
+            self.closed = True
+
+    class FakeChild:
+        def __init__(self):
+            self.process = FakeProcess()
+            self.job = FakeJob()
+            self.terminated = False
+            self.closed = False
+
+        @property
+        def pid(self):
+            return self.process.pid
+
+        def terminate_tree(self):
+            self.terminated = True
+
+        def close(self):
+            self.job.close()
+            self.closed = True
+
+    child = FakeChild()
+
+    def delayed_spawn(*_args):
+        launched.set()
+        assert release.wait(5)
+        return child
+
+    monkeypatch.setattr(process_module, "_spawn_child", delayed_spawn)
 
     async def exercise():
         supervisor = ProcessSupervisor()
-        await supervisor.run(
+        run_task = asyncio.create_task(supervisor.run(
             Path(sys.executable), ["-c", "pass"], cwd=tmp_path, workspace_root=tmp_path,
-            log_path=tmp_path / "no-shell.log", timeout_seconds=5,
-        )
+            log_path=tmp_path / "double-cancel.log", timeout_seconds=5,
+        ))
+        assert await asyncio.to_thread(launched.wait, 5)
+        run_task.cancel()
+        await asyncio.sleep(0)
+        run_task.cancel()
+        await asyncio.sleep(0)
+        release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await run_task
+        assert child.terminated
+        assert child.closed and child.job.closed
+        assert not supervisor._children
+        assert not supervisor._run_tasks
         await supervisor.close()
 
     asyncio.run(exercise())
-    assert calls == [False]
 
 
 def test_supported_windows_selector_event_loop(tmp_path):
@@ -251,6 +294,9 @@ def test_per_task_job_closes_even_when_direct_child_already_exited():
     class TrackingJob:
         closed = False
 
+        def active_processes(self):
+            return 0
+
         def close(self):
             self.closed = True
 
@@ -258,6 +304,44 @@ def test_per_task_job_closes_even_when_direct_child_already_exited():
     child = _RunningChild(ExitedProcess(), job)  # type: ignore[arg-type]
     child.close()
     assert job.closed
+
+
+def test_tree_termination_waits_for_job_accounting_to_reach_zero():
+    from src.runtime.process import _RunningChild
+
+    calls = []
+
+    class Process:
+        pid = 99231
+
+        def wait(self, timeout=None):
+            calls.append("parent-exited")
+            return 1
+
+        def poll(self):
+            return 1
+
+    class Job:
+        def terminate(self):
+            calls.append("terminate-job")
+
+        def wait_empty(self, timeout):
+            calls.append(("wait-empty", timeout))
+
+    child = _RunningChild(Process(), Job())  # type: ignore[arg-type]
+    child.terminate_tree(0.75)
+    assert calls == ["terminate-job", ("wait-empty", 0.75), "parent-exited"]
+
+
+def test_job_accounting_cleanup_timeout_is_explicit(monkeypatch):
+    from src.runtime import process as process_module
+
+    job = object.__new__(process_module.WindowsJobObject)
+    job.enabled = True
+    job._handle = 123
+    monkeypatch.setattr(job, "active_processes", lambda: 1)
+    with pytest.raises(RuntimeError, match="timed out with 1 active process"):
+        job.wait_empty(0.01)
 
 
 def test_supervisor_shutdown_racing_with_child_exit_awaits_cleanup(tmp_path):

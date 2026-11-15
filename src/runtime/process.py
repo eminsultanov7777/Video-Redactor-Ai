@@ -11,7 +11,7 @@ import threading
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Iterable, Mapping
+from typing import Iterable, Mapping, TypeVar
 
 if os.name == "nt":
     import msvcrt
@@ -150,6 +150,45 @@ class WindowsJobObject:
         if not kernel.TerminateJobObject(ctypes.c_void_p(self._handle), exit_code):
             raise ctypes.WinError(ctypes.get_last_error())
 
+    def active_processes(self) -> int:
+        """Query live members while retaining this exact Job Object handle."""
+        if not self.enabled or self._handle is None:
+            return 0
+
+        class BasicAccountingInformation(ctypes.Structure):
+            _fields_ = [
+                ("TotalUserTime", ctypes.c_longlong), ("TotalKernelTime", ctypes.c_longlong),
+                ("ThisPeriodTotalUserTime", ctypes.c_longlong),
+                ("ThisPeriodTotalKernelTime", ctypes.c_longlong),
+                ("TotalPageFaultCount", ctypes.c_uint32), ("TotalProcesses", ctypes.c_uint32),
+                ("ActiveProcesses", ctypes.c_uint32), ("TotalTerminatedProcesses", ctypes.c_uint32),
+            ]
+
+        kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel.QueryInformationJobObject.argtypes = [
+            ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p, ctypes.c_uint32,
+            ctypes.POINTER(ctypes.c_uint32),
+        ]
+        kernel.QueryInformationJobObject.restype = ctypes.c_int
+        info = BasicAccountingInformation()
+        returned = ctypes.c_uint32()
+        if not kernel.QueryInformationJobObject(
+            ctypes.c_void_p(self._handle), 1, ctypes.byref(info), ctypes.sizeof(info), ctypes.byref(returned)
+        ):
+            raise ctypes.WinError(ctypes.get_last_error())
+        return int(info.ActiveProcesses)
+
+    def wait_empty(self, timeout_seconds: float) -> None:
+        deadline = time.monotonic() + timeout_seconds
+        while True:
+            active = self.active_processes()
+            if active == 0:
+                return
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise RuntimeError(f"child Job Object cleanup timed out with {active} active process(es)")
+            time.sleep(min(0.025, remaining))
+
     def close(self) -> None:
         if self._handle is None:
             return
@@ -260,14 +299,11 @@ class _RunningChild:
                 return
             try:
                 if self.job is not None:
-                    try:
-                        self.job.terminate()
-                    except OSError:
-                        # Closing a kill-on-close Job Object is the second exact-scope
-                        # termination mechanism; no process-name search is involved.
-                        self.job.close()
+                    self.job.terminate()
                 else:
                     _terminate_posix_group(self.process, timeout_seconds)
+                if self.job is not None:
+                    self.job.wait_empty(timeout_seconds)
                 try:
                     self.process.wait(timeout=timeout_seconds)
                 except subprocess.TimeoutExpired:
@@ -288,6 +324,9 @@ class _RunningChild:
             error: BaseException | None = None
             try:
                 if self.job is not None:
+                    if self.job.active_processes() > 0:
+                        self.job.terminate()
+                        self.job.wait_empty(timeout_seconds)
                     self.job.close()
             except BaseException as exc:
                 error = exc
@@ -513,24 +552,26 @@ class ProcessSupervisor:
                 spawn_task = asyncio.create_task(
                     asyncio.to_thread(_spawn_child, exe, argv, workdir, child_env, output.fileno())
                 )
-                cancelled_during_spawn = False
-                try:
-                    child = await asyncio.shield(spawn_task)
-                except asyncio.CancelledError:
-                    child = await spawn_task
-                    cancelled_during_spawn = True
+                child, cancelled_during_spawn = await _collect_spawn_result(spawn_task)
                 self._children[child.pid] = child
                 current_task = asyncio.current_task()
                 assert current_task is not None
                 self._run_tasks[child.pid] = current_task  # type: ignore[assignment]
             if cancelled_during_spawn:
+                cleanup_error: BaseException | None = None
                 try:
-                    await asyncio.to_thread(child.terminate_tree)
-                finally:
-                    await asyncio.to_thread(child.close)
-                    async with self._state_lock:
-                        self._children.pop(child.pid, None)
-                        self._run_tasks.pop(child.pid, None)
+                    await _await_owned_task(asyncio.create_task(asyncio.to_thread(child.terminate_tree)))
+                except BaseException as exc:
+                    cleanup_error = exc
+                try:
+                    await _await_owned_task(asyncio.create_task(asyncio.to_thread(child.close)))
+                except BaseException as exc:
+                    cleanup_error = cleanup_error or exc
+                async with self._state_lock:
+                    self._children.pop(child.pid, None)
+                    self._run_tasks.pop(child.pid, None)
+                if cleanup_error is not None:
+                    raise asyncio.CancelledError from cleanup_error
                 raise asyncio.CancelledError
             wait_task = asyncio.create_task(asyncio.to_thread(child.wait))
             try:
@@ -542,18 +583,15 @@ class ProcessSupervisor:
                 returncode = wait_task.result()
             except asyncio.CancelledError:
                 cleanup = asyncio.create_task(asyncio.to_thread(child.terminate_tree))
-                try:
-                    await asyncio.shield(cleanup)
-                except asyncio.CancelledError:
-                    await asyncio.shield(cleanup)
-                await asyncio.shield(wait_task)
+                await _await_owned_task(cleanup)
+                await _await_owned_task(wait_task)
                 raise
             finally:
                 if not wait_task.done():
-                    await asyncio.to_thread(child.terminate_tree)
-                    await wait_task
+                    await _await_owned_task(asyncio.create_task(asyncio.to_thread(child.terminate_tree)))
+                    await _await_owned_task(wait_task)
                 try:
-                    await asyncio.to_thread(child.close)
+                    await _await_owned_task(asyncio.create_task(asyncio.to_thread(child.close)))
                 finally:
                     async with self._state_lock:
                         self._children.pop(child.pid, None)
@@ -562,7 +600,6 @@ class ProcessSupervisor:
         if check and returncode != 0:
             raise SubprocessFailure(exe, returncode, log_path)
         return result
-
     async def close(self) -> None:
         async with self._state_lock:
             self._closed = True
@@ -585,3 +622,42 @@ class ProcessSupervisor:
         )
         if errors:
             raise RuntimeError(f"cleanup failed for {len(errors)} managed child operation(s)") from errors[0]
+
+
+async def _collect_spawn_result(spawn_task: asyncio.Task[_RunningChild]) -> tuple[_RunningChild, bool]:
+    """Keep a threaded launch owned until its child/Job handles are collected."""
+    cancellation_requested = False
+    current = asyncio.current_task()
+    while True:
+        try:
+            return await asyncio.shield(spawn_task), cancellation_requested
+        except asyncio.CancelledError:
+            if spawn_task.cancelled():
+                raise
+            cancellation_requested = True
+            if current is not None:
+                while current.cancelling():
+                    current.uncancel()
+        except BaseException as exc:
+            if cancellation_requested:
+                raise asyncio.CancelledError from exc
+            raise
+
+
+_T = TypeVar("_T")
+
+
+async def _await_owned_task(task: asyncio.Task[_T]) -> tuple[_T, bool]:
+    """Await a child-owned operation through repeated cancellation requests."""
+    cancellation_requested = False
+    current = asyncio.current_task()
+    while True:
+        try:
+            return await asyncio.shield(task), cancellation_requested
+        except asyncio.CancelledError:
+            if task.cancelled():
+                raise
+            cancellation_requested = True
+            if current is not None:
+                while current.cancelling():
+                    current.uncancel()

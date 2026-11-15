@@ -141,7 +141,7 @@ This document formalizes every major architectural, technical, and operational d
   - *Mitigation:* The system is partitioned so that worker interfaces can easily plug into Celery or Redis queues in the future if workload exceeds single-machine capacity.
   - *Reliability Amendment (Windows Audit):*
     1. **Exception isolation:** `TaskGroup` cancels all siblings when one child raises. It therefore hosts only long-lived supervisors. Each job runs inside a `try/except Exception` boundary that marks the task `FAILED`, and supervisors restart with backoff.
-    2. **Bounded recovery:** The startup sweep increments `jobs.recovery_attempts` in the same transaction that moves a job to `RECOVERING`, *before* resuming work. If `MAX_RECOVERY_ATTEMPTS` (default 2) is exceeded, the job goes to `FAILED` and is never requeued automatically. This stops poison jobs, such as one that OOMs the host, from crash-looping on every restart.
+    2. **Bounded recovery:** The startup sweep increments `jobs.recovery_attempts` in the same transaction that moves a job to `RECOVERING`, *before* resuming work. The mandatory, explicitly configured `MAX_RECOVERY_ATTEMPTS` has no default; when the limit is exceeded, the job goes to `FAILED` and is never requeued automatically. This stops poison jobs, such as one that OOMs the host, from crash-looping on every restart.
     3. **Interrupted publishing:** `PUBLISHING` is never auto-retried (ADR-011).
     4. **Cancellation:** Cancellation always kills child process trees (ADR-010).
 

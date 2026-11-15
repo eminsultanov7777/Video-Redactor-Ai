@@ -26,7 +26,7 @@ def _open_exact_process(pid: int, expected_creation_time: int) -> int:
     kernel.OpenProcess.restype = ctypes.c_void_p
     kernel.GetProcessTimes.argtypes = [ctypes.c_void_p, ctypes.POINTER(FILETIME), ctypes.POINTER(FILETIME), ctypes.POINTER(FILETIME), ctypes.POINTER(FILETIME)]
     kernel.GetProcessTimes.restype = ctypes.c_int
-    handle = kernel.OpenProcess(0x00100000 | 0x1000, False, pid)  # SYNCHRONIZE | QUERY_LIMITED_INFORMATION
+    handle = kernel.OpenProcess(0x0001 | 0x00100000 | 0x1000, False, pid)  # TERMINATE | SYNCHRONIZE | QUERY_LIMITED_INFORMATION
     if not handle:
         raise ctypes.WinError(ctypes.get_last_error())
     created, exited, kernel_time, user_time = FILETIME(), FILETIME(), FILETIME(), FILETIME()
@@ -47,6 +47,18 @@ def _wait_signaled(handle: int, timeout_ms: int = 10000) -> None:
     kernel.WaitForSingleObject.restype = ctypes.c_uint32
     result = kernel.WaitForSingleObject(ctypes.c_void_p(handle), timeout_ms)
     assert result == 0, f"exact process handle was not signaled (wait result {result:#x})"
+
+
+def _terminate_if_alive(handle: int) -> None:
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel.WaitForSingleObject.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
+    kernel.WaitForSingleObject.restype = ctypes.c_uint32
+    kernel.TerminateProcess.argtypes = [ctypes.c_void_p, ctypes.c_uint]
+    kernel.TerminateProcess.restype = ctypes.c_int
+    if kernel.WaitForSingleObject(ctypes.c_void_p(handle), 0) == 0x00000102:
+        # Exact test-owned HANDLE; never a process-name or global PID-tree kill.
+        kernel.TerminateProcess(ctypes.c_void_p(handle), 1)
+        _wait_signaled(handle)
 
 
 def _launch_driver(mode: str, root: Path) -> tuple[subprocess.Popen[bytes], dict[str, int]]:
@@ -83,10 +95,19 @@ def _launch_driver(mode: str, root: Path) -> tuple[subprocess.Popen[bytes], dict
 
 
 def _open_reported_processes(record: dict[str, int]) -> list[int]:
-    return [
-        _open_exact_process(record["child_pid"], record["child_created"]),
-        _open_exact_process(record["grandchild_pid"], record["grandchild_created"]),
-    ]
+    assert record["job_active_before_cleanup"] >= 2
+    handles: list[int] = []
+    try:
+        handles.append(_open_exact_process(record["child_pid"], record["child_created"]))
+        handles.append(_open_exact_process(record["grandchild_pid"], record["grandchild_created"]))
+        return handles
+    except BaseException:
+        kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel.CloseHandle.argtypes = [ctypes.c_void_p]
+        for handle in handles:
+            _terminate_if_alive(handle)
+            kernel.CloseHandle(ctypes.c_void_p(handle))
+        raise
 
 
 def test_job_close_terminates_exact_child_and_grandchild(tmp_path):
@@ -107,13 +128,14 @@ def test_job_close_terminates_exact_child_and_grandchild(tmp_path):
             _wait_signaled(handle)
         assert driver.wait(timeout=10) == 0
     finally:
+        if driver.poll() is None:
+            driver.terminate()  # Popen terminates this exact driver process handle.
+            driver.wait(timeout=10)
         kernel = ctypes.WinDLL("kernel32", use_last_error=True)
         kernel.CloseHandle.argtypes = [ctypes.c_void_p]
         for handle in handles:
+            _terminate_if_alive(handle)
             kernel.CloseHandle(ctypes.c_void_p(handle))
-        if driver.poll() is None:
-            driver.terminate()
-            driver.wait(timeout=10)
 
 
 def test_driver_hard_termination_closes_job_and_kills_descendants(tmp_path):
@@ -127,13 +149,14 @@ def test_driver_hard_termination_closes_job_and_kills_descendants(tmp_path):
         for handle in handles:
             _wait_signaled(handle)
     finally:
-        kernel = ctypes.WinDLL("kernel32", use_last_error=True)
-        kernel.CloseHandle.argtypes = [ctypes.c_void_p]
-        for handle in handles:
-            kernel.CloseHandle(ctypes.c_void_p(handle))
         if driver.poll() is None:
             driver.terminate()
             driver.wait(timeout=10)
+        kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel.CloseHandle.argtypes = [ctypes.c_void_p]
+        for handle in handles:
+            _terminate_if_alive(handle)
+            kernel.CloseHandle(ctypes.c_void_p(handle))
 
 
 @pytest.mark.parametrize("mode", ["cancel-task", "parent-exits", "timeout"])
@@ -156,10 +179,11 @@ def test_timeout_cancellation_and_direct_child_exit_clean_up_grandchild(tmp_path
             _wait_signaled(handle)
         assert driver.wait(timeout=10) == 0
     finally:
-        kernel = ctypes.WinDLL("kernel32", use_last_error=True)
-        kernel.CloseHandle.argtypes = [ctypes.c_void_p]
-        for handle in handles:
-            kernel.CloseHandle(ctypes.c_void_p(handle))
         if driver.poll() is None:
             driver.terminate()
             driver.wait(timeout=10)
+        kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel.CloseHandle.argtypes = [ctypes.c_void_p]
+        for handle in handles:
+            _terminate_if_alive(handle)
+            kernel.CloseHandle(ctypes.c_void_p(handle))

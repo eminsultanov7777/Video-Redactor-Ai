@@ -2,6 +2,8 @@ from __future__ import annotations
 
 from pathlib import Path
 import pytest
+import os
+import subprocess
 
 from src.runtime.host import HostQualificationError, qualify_host, require_qualified_host, validate_data_root
 
@@ -44,16 +46,20 @@ def test_data_root_inside_repository_is_rejected(tmp_path):
         raise AssertionError("repository DATA_ROOT was accepted")
 
 
-def test_data_root_volume_check_uses_resolved_symlink_target_before_creation(tmp_path):
+def test_data_root_volume_check_uses_resolved_junction_target_before_creation(tmp_path):
+    if os.name != "nt":
+        pytest.skip("Windows junction validation")
     repository = tmp_path / "repo"
     repository.mkdir()
     target = tmp_path / "target-volume" / "factory"
     target.parent.mkdir()
-    link = tmp_path / "data-link"
-    try:
-        link.symlink_to(target.parent, target_is_directory=True)
-    except OSError as exc:
-        pytest.skip(f"directory symlinks unavailable: {exc}")
+    link = tmp_path / "data-junction"
+    completed = subprocess.run(
+        [os.environ.get("COMSPEC", "cmd.exe"), "/c", "mklink", "/J", str(link), str(target.parent)],
+        capture_output=True, text=True, check=False, shell=False,
+    )
+    if completed.returncode != 0:
+        pytest.skip(f"directory junctions unavailable: {completed.stderr or completed.stdout}")
     seen: list[Path] = []
 
     def reject_volume(resolved: Path) -> tuple[bool, str]:

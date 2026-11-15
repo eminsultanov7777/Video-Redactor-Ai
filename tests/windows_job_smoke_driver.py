@@ -59,7 +59,12 @@ async def run(mode: str, root: Path) -> None:
         if task.done():
             await task
         raise RuntimeError("contained child did not publish its process identities")
-    ready.write_text(state.read_text(encoding="utf-8"), encoding="utf-8")
+    record = json.loads(state.read_text(encoding="utf-8"))
+    managed_child = next(iter(supervisor._children.values()))
+    record["job_active_before_cleanup"] = managed_child.job.active_processes()
+    if record["job_active_before_cleanup"] < 2:
+        raise RuntimeError("Job Object did not report the controlled child and grandchild")
+    ready.write_text(json.dumps(record), encoding="utf-8")
     if mode == "timeout":
         try:
             await task
