@@ -27,22 +27,21 @@ graph TB
     subgraph Data & Storage Layer
         DB[(SQLite 3 Database - WAL Mode)]
         KBASE[(GTA VI Knowledge Base - FTS5 Full-Text)]
-        MRR[(Media Rights Registry Table)]
+        MRR[(Reusable media_assets + asset_usage)]
         FS[Filesystem Asset Depot / Shared Storage]
     end
 
     subgraph Execution & Worker Sandbox Pool
-        W1[Worker 1: Research Corp Ingestion Worker]
-        W2[Worker 2: Script Synthesis & Audio Worker]
-        W3[Worker 3: Video Compositor Worker]
-        W4[Worker 4: Publishing & Telemetry Worker]
+        W1[Shared Worker Pool: source intake / evidence / ContentPlan]
+        W2[Shared Worker Pool: format script / TTS / captions]
+        W3[Shared Worker Pool: assets / FFmpeg / QC]
+        W4[Shared Worker Pool: review / publishing]
     end
 
     subgraph External Service Gateways
         ROUTER[Configurable AI Model Router]
         TTS[One verified TTS path (selection gated)]
-        RENDER[FFmpeg MVP Renderer]
-        FFMPEG[FFmpeg & Whisper Subsystem]
+        FFMPEG[FFmpeg / ffprobe and selected STT subsystem]
         SOCIAL[YouTube Data API v3 (gated)]
     end
 
@@ -63,7 +62,6 @@ graph TB
     W2 <--> ROUTER
     W2 <--> TTS
     W2 <--> FFMPEG
-    W3 <--> FFMPEG
     W3 <--> FFMPEG
     W4 <--> SOCIAL
 
@@ -119,22 +117,24 @@ Job persistence is decoupled from in-memory task runners. With `synchronous = FU
    | State at crash | Recovery action |
    |---|---|
    | `DRAFT_QUEUED`, `HOLD_BUDGET_EXCEEDED`, `PENDING_REVIEW`, `PUBLISH_VERIFICATION_REQUIRED` | Left in place. `PENDING_REVIEW` re-sends the review card only if `review_message_id` is NULL. `PUBLISH_VERIFICATION_REQUIRED` re-sends its alert. |
-   | `RESEARCHING`, `SCRIPTING`, `VOICING`, `RENDERING`, `RECOVERING` | Counts as a recovery attempt (step 5), then resumes from the last **valid** checkpoint (§2.2.3). |
+   | `RESEARCHING`, `SCRIPTING`, `VOICING`, `CAPTIONING`, `ASSET_SELECTION`, `RENDERING`, `METADATA`, `QC`, `RECOVERING` | Counts as a bounded recovery attempt, then resumes from the last **valid** checkpoint (§2.2.3). |
    | `APPROVED` | No upload has started. Safe to remain eligible for Publisher claim; only Publisher transitions it to `PUBLISHING`. |
    | `PUBLISHING` | **Never** retried automatically. Compare-and-set to `PUBLISH_VERIFICATION_REQUIRED`, then reconcile (§2.2.2). |
    | Terminal (`PUBLISHED`, `REJECTED`, `FAILED`) | No action. |
-5. **Bounded recovery attempts (poison-job protection):** In the same `BEGIN IMMEDIATE` transaction that moves a job to `RECOVERING`, the sweep increments `jobs.recovery_attempts`. Because the counter is committed *before* any resumed work starts, a job that crashes the whole host (OOM, native crash) still consumes an attempt each time. If `recovery_attempts` exceeds `MAX_RECOVERY_ATTEMPTS` (default 2), the job goes to `FAILED` with reason `recovery_limit_exceeded` and a Telegram alert, and it is never requeued automatically. Watchdog retries (task-level `retry_count`) and restart recoveries share this ceiling: a job gets at most 3 total execution attempts per stage.
+5. **Bounded recovery attempts (poison-job protection):** Startup and in-run recovery after a worker/process loss use the same serialized reconciliation path. In the same `BEGIN IMMEDIATE` transaction that moves a job to `RECOVERING`, the governor increments `jobs.recovery_attempts` before resuming work. If `recovery_attempts` exceeds `MAX_RECOVERY_ATTEMPTS` (default 2), the job goes to `FAILED` with reason `recovery_limit_exceeded` and a Telegram alert; it is never requeued automatically. Watchdog retries and restart recoveries share the ceiling. `PUBLISHING` is never automatically retried.
 6. **Checkpoint preservation:** Recovery never deletes valid checkpoints. Only artifacts that fail validation (§2.2.3) are moved to `superseded/` (not deleted) before resuming.
+
+**In-run recovery state:** When a worker exits unexpectedly or its watchdog confirms process loss, the dispatcher records the task failure and, if retry/recovery budget remains, commits the active job's transition to `RECOVERING` with an incremented attempt and outbox event before rescheduling from the last valid checkpoint. Normal task exceptions remain isolated to that task; `PUBLISHING` goes to reconciliation and is never auto-retried. Exhausted limits transition to `FAILED` and alert the operator.
 
 ##### 2.2.2. Publishing Idempotency & Upload Reconciliation
 `videos.insert` is **not idempotent**: repeating it creates a second YouTube video and consumes another call from the separate current upload-call bucket; verify its live limit before operation. The publishing protocol is therefore:
 1. **Marker before bytes.** The Publisher claim transition `APPROVED → PUBLISHING` generates `publish_marker = "cf:{job_id}:{uuid4}"` and stores it in `jobs` in the same transaction. The marker is embedded in the video description (final line) and as a private tag, so the upload can be found later.
 2. **Resumable upload only.** Uploads use the YouTube resumable upload protocol. The session URI is persisted to `jobs.upload_session_uri` (treated as a secret; never logged) **before** the first byte is sent, and `upload_bytes_confirmed` is updated as chunks are acknowledged.
-3. **On success,** the response `video_id` is recorded, remote status/URL is verified, and then `PUBLISHING → PUBLISHED` is committed.
+3. **On upload success,** record the response `video_id` and verify remote status/URL. Wait until processing succeeds, then call `thumbnails.set` for the approved thumbnail and verify the applied result. Commit `PUBLISHING → PUBLISHED` only after both video and thumbnail outcomes are verified. If thumbnail application is temporarily unavailable, retain the video ID and resume only thumbnail verification; never issue another video insert.
 4. **On crash or ambiguous failure** (timeout, connection reset, 5xx after the final chunk), the job is **not** re-uploaded. Reconciliation runs:
-   - a. If `upload_session_uri` exists, query its status (`PUT` with `Content-Range: bytes */{size}`). `200/201` → upload completed: record `video_id`, verify status/URL, then commit `PUBLISHED`. `308` → resume from the confirmed byte offset with the same session. `404/410` → session expired or unknown: continue to (b).
+   - a. If `upload_session_uri` exists, query its status (`PUT` with `Content-Range: bytes */{size}`). `200/201` → upload completed: record `video_id`, verify status/URL, then continue through thumbnail processing/application/readback in step 3 before committing `PUBLISHED`. `308` → resume from the confirmed byte offset with the same session. `404/410` → session expired or unknown: continue to (b).
    - b. Search the channel's uploads playlist (`playlistItems.list`, 1 unit from the default pool, not the `search.list` bucket) for the `publish_marker` in recent items.
-   - c. Exactly one match → verify remote status/URL, record its `video_id`, then commit `PUBLISHED`. Multiple matches → go to `PUBLISH_VERIFICATION_REQUIRED` (a duplicate exists; the human deletes the extra one).
+   - c. Exactly one match → verify remote status/URL, record its `video_id`, then continue through thumbnail processing/application/readback in step 3 before committing `PUBLISHED`. Multiple matches → go to `PUBLISH_VERIFICATION_REQUIRED` (a duplicate exists; the human deletes the extra one).
    - d. No match → **still uncertain**, because newly uploaded videos can take minutes to show up in listings. Go to `PUBLISH_VERIFICATION_REQUIRED` and send a Telegram card with buttons `[ Video is live: enter URL ]`, `[ Not uploaded: retry upload ]`, `[ Abandon ]`.
 5. **A new `videos.insert` is only issued after an explicit human click** confirming no upload exists, and it always uses a new `publish_marker`. Automatic retries are limited to resuming an existing session.
 
@@ -142,12 +142,24 @@ Job persistence is decoupled from in-memory task runners. With `synchronous = FU
 A checkpoint manifest records input hash, output checksum, revision, artifact location, completion state and UTC creation timestamp. A checkpoint is valid only if **all** of the following hold. "The file exists" is never sufficient.
 1. An `assets` row exists with `is_valid = 1` for `(job_id, asset_type, revision)`.
 2. The file's SHA-256 matches `assets.checksum_sha256` and its size matches `file_size_bytes`.
-3. `assets.input_sha256` equals the hash of the upstream inputs that produced it, recomputed now. Examples: `voice.mp3` stores the SHA-256 of the exact voiceover text plus the TTS provider/voice ID; `captions.json` stores `voice.mp3`'s checksum; `raw_render.mp4` stores the hash of `script.json` + `captions.json` + `b_roll_manifest.json` + the template version.
+3. `assets.input_sha256` equals the hash of the upstream inputs that produced it, recomputed now. Voice segments store the hash of script text plus TTS provider/voice ID; timing records store the voice checksum; canonical ASS captions store hashes of script text, alignment, profile/style and safe-zone configuration; render segments store hashes of script, ASS, timeline, asset checksums and profile/template version.
 4. Media artifacts additionally pass an `ffprobe` sanity check (container opens; duration within ±0.5s of the expected value).
 
-Dependency chain: `script.json → voice.mp3 → captions.json → raw_render.mp4 → master.mp4 → preview.mp4`.
+Dependency chain: approved `ResearchPackage` + `ContentPlan` → format-specific script/outline → voice segments → canonical captions (ASS) + asset timeline → render segments/final video → metadata/thumbnail package → QC report → review preview. Every artifact stores hashes of actual upstream inputs; targeted revisions invalidate only descendants of changed inputs.
 
-**Revision invalidation:** When a job moves to `REVISION_REQUESTED`, the same transaction increments `jobs.revision` and sets `is_valid = 0` on every asset downstream of `script.json`. The worker then **moves** (not deletes) those files to `workspaces/{job_id}/superseded/r{old_revision}/` before `SCRIPTING` restarts. A stale `voice.mp3` from an earlier script can therefore never be reused, while earlier work stays inspectable until archival cleanup.
+**Reusable research:** `ResearchPackage` versions connect many-to-many to source snapshots, atomic claims, and claim-evidence records. They store source URL, retrieval time, normalized content hash, permitted snapshot location, source locator/timestamp, verification status, rights references, freshness TTL, and provenance. Snapshot retention follows source terms. A human-approved `ContentPlan` references one package version and describes multiple independent deliverables (format, angle, claims, hook and intended viewer value). Shared research cost is charged once to the package, with transparent non-additive allocation to outputs.
+
+**Format profiles:** Versioned `shorts_v1` (9:16) and `longform_v1` (16:9) profiles define resolution, configurable editorial duration target, script structure and pacing, subtitle layout/safe zones, audio settings, FPS/encoding, thumbnail/metadata requirements, QC thresholds, finite cost ceiling and stage timeouts. Technical Shorts eligibility is separate from editorial target; 58 seconds is not a platform ceiling. Long-form targets remain configurable/TBD. Paid Long-form work is blocked until a finite per-job cap is configured.
+
+**Long-form:** The dedicated skill produces outline, cold open, chapters/segments, narrative development, recap/conclusion, factual claim IDs and chapter timestamps. TTS/render checkpoints are per chapter/segment; a failed segment can be retried without rerunning valid chapters. Fair priority scheduling shares the heavy-media slot so neither format starves. Long renders use bounded disk reservations and measured, configurable timeouts.
+
+**Captions and assets:** Script text is canonical. STT supplies timing and pronunciation verification, never replacement wording. Caption Builder applies profile-specific line breaks, safe zones and styles, emits ASS and validates timing. Reusable `media_assets` hold asset-level rights evidence; `asset_usage` records deliverable/timeline use. Every timeline interval has eligible visual coverage or an explicitly approved no-media fallback. Original graphics use deterministic Pillow where practical. Recording gameplay does not by itself establish commercial rights in underlying game IP.
+
+**QC and review:** A dedicated stage writes `qc_report.json` before `PENDING_REVIEW`, checking claim IDs/status, glossary, sibling hook/title duplication, pronunciation, subtitle text/timing, clipping/silence, black/frozen frames, missing assets, timeline coverage, aspect ratio, codec/full decode, rights and profile criteria. Automated QC does not guarantee factual accuracy; human editorial and rights review remain required. Metadata and thumbnail assets must be ready before the review card.
+
+**Targeted revisions:** `metadata_only`, `thumbnail_only`, `rerender`, `chapter_specific`, and `script_revision` preserve valid checkpoints and caches. Research, TTS, STT or rendering repeats only when an upstream input hash changes.
+
+**Revision invalidation:** A revision stores its type and target input hash. In the same transaction, the job revision increments and only artifacts downstream of the changed input are invalidated; superseded files move to `workspaces/{job_id}/superseded/r{old_revision}/`. `metadata_only` and `thumbnail_only` begin at `METADATA`; `rerender` begins at `RENDERING`; `chapter_specific` begins at the affected voice/render segment; `script_revision` begins at `SCRIPTING`. Valid research, voice, timing and render checkpoints are retained whenever their inputs remain unchanged.
 
 ##### 2.2.4. Backup, Verification & Retention
 Copying `factory.db` with the file system is **not** a valid backup under WAL: committed data may still be in `-wal`, and copying a live file produces torn pages.
@@ -158,7 +170,7 @@ Copying `factory.db` with the file system is **not** a valid backup under WAL: c
   3. Close the copy, `fsync` it, and `os.replace` it to its final name. A backup that fails verification is deleted and raises a Telegram alert. The last good backup is never overwritten.
 * **Schedule:** Daily at a quiet hour; immediately before every Alembic migration; and on demand via `/backup` (Telegram).
 * **Rotation:** Keep 7 daily, 4 weekly (Sunday's daily is promoted), and 6 monthly backups. Rotation deletes only files matching the exact backup naming pattern inside `%DATA_ROOT%\backups\`.
-* **Off-device retention:** After verification, the newest daily backup is copied to a second physical device (`BACKUP_OFFSITE_DIR`, e.g. an external drive or NAS share). A copy to a cloud-synced folder is acceptable **for closed, verified backup files only**, never for the live database. The off-site copy keeps the latest 7 daily and 6 monthly backups. Backups contain job metadata and upload session URIs but no API keys (§3.4).
+* **Off-device retention:** After verification, backups are encrypted and copied to the approved protected off-device destination; verify the copy checksum and retain encryption-key custody separately. A cloud-synced destination may receive closed verified backups only, never the live database. Retain 7 daily and 6 monthly off-device copies. Backups contain job metadata and upload session URIs but no API keys (§3.4).
 * **Scope:** The database is the critical asset. Published masters in `%DATA_ROOT%\storage\published\` are checksummed in `assets` and copied off-device after publish. Active workspaces are reproducible and are not backed up.
 * **Restore drill:** Monthly, restore the newest backup to a scratch path, run `integrity_check`, and start the backend against it in dry-run mode (`WORKERS_ENABLED=false`).
 
@@ -172,12 +184,24 @@ Copying `factory.db` with the file system is **not** a valid backup under WAL: c
 ```mermaid
 erDiagram
     TOPICS ||--o{ JOBS : generates
+    TOPICS ||--o{ RESEARCH_PACKAGES : investigated_by
     JOBS ||--|{ TASKS : contains
     JOBS ||--o{ ASSETS : produces
     JOBS ||--o{ COST_LEDGER : incurs
-    JOBS ||--o{ MEDIA_RIGHTS_REGISTRY : records
     JOBS ||--o{ EVENT_OUTBOX : dispatches
     CLAIMS ||--o{ TOPICS : references
+    RESEARCH_PACKAGES ||--o{ RESEARCH_PACKAGE_SOURCES : links
+    SOURCES ||--o{ RESEARCH_PACKAGE_SOURCES : included_in
+    RESEARCH_PACKAGES ||--o{ RESEARCH_PACKAGE_CLAIMS : links
+    CLAIMS ||--o{ RESEARCH_PACKAGE_CLAIMS : included_in
+    CLAIMS ||--o{ CLAIM_EVIDENCE : supported_by
+    SOURCES ||--o{ CLAIM_EVIDENCE : supports
+    RESEARCH_PACKAGES ||--o{ CONTENT_PLANS : informs
+    CONTENT_PLANS ||--|{ DELIVERABLES : defines
+    DELIVERABLES ||--o{ JOBS : produces
+    MEDIA_ASSETS ||--o{ ASSET_USAGE : referenced_by
+    DELIVERABLES ||--o{ ASSET_USAGE : uses
+    RESEARCH_PACKAGES ||--o{ COST_LEDGER : incurs_shared
 
     TOPICS {
         string topic_id PK
@@ -192,6 +216,11 @@ erDiagram
         string job_id PK
         string topic_id FK
         string job_type
+        string content_format
+        string profile_version
+        string research_package_id FK
+        string content_plan_id FK
+        string deliverable_id FK
         string current_state
         int state_version
         int revision
@@ -226,6 +255,10 @@ erDiagram
         string job_id FK
         string task_id FK
         string cost_category
+        string content_format
+        string production_stage
+        string research_package_id FK
+        string deliverable_id FK
         string provider
         string model
         int tokens_input
@@ -236,20 +269,88 @@ erDiagram
         datetime logged_at
     }
 
-    MEDIA_RIGHTS_REGISTRY {
+    MEDIA_ASSETS {
         string media_id PK
-        string job_id FK
+        string asset_path
+        string checksum_sha256
         string source_url
         string creator_or_rights_holder
-        string timestamps
+        string source_timestamps
         string asset_owner
         string rights_basis
         string permission_evidence
         string allowed_platforms
         string commercial_use_status
-        string expiry_or_restrictions
+        datetime expires_at
+        string restrictions
         string review_status
+        string reviewer_id
+        datetime reviewed_at
         datetime created_at
+    }
+
+    ASSET_USAGE {
+        string usage_id PK
+        string media_id FK
+        string deliverable_id FK
+        string source_locator
+        string timeline_interval
+        string usage_status
+    }
+
+    RESEARCH_PACKAGES {
+        string research_package_id PK
+        string topic_id FK
+        int version
+        string status
+        datetime retrieved_at
+        int freshness_ttl_seconds
+        datetime freshness_expires_at
+        string rights_references_json
+        string provenance_hash
+    }
+
+    SOURCES {
+        string source_id PK
+        string source_url
+        datetime retrieved_at
+        string content_hash
+        string snapshot_path
+    }
+
+    RESEARCH_PACKAGE_SOURCES {
+        string research_package_id FK
+        string source_id FK
+        string source_locator
+    }
+
+    RESEARCH_PACKAGE_CLAIMS {
+        string research_package_id FK
+        string claim_id FK
+    }
+
+    CLAIM_EVIDENCE {
+        string claim_id FK
+        string source_id FK
+        string locator
+        string excerpt_hash
+    }
+
+    CONTENT_PLANS {
+        string content_plan_id PK
+        string research_package_id FK
+        int package_version
+        string approval_status
+        string approved_by
+        datetime approved_at
+    }
+
+    DELIVERABLES {
+        string deliverable_id PK
+        string content_plan_id FK
+        string content_format
+        string angle
+        string intended_value
     }
 
     EVENT_OUTBOX {
@@ -292,21 +393,25 @@ erDiagram
 | `DRAFT_QUEUED` | Intake service creates; Governor/Dispatcher queues and claims | new intake, released budget hold | `RESEARCHING`, `HOLD_BUDGET_EXCEEDED`, `CANCELLED` | Durable queue; no duplicate claim |
 | `RESEARCHING` | Dispatcher sets; Research worker executes | `DRAFT_QUEUED`, `RECOVERING` | `SCRIPTING`, `FAILED`, `RECOVERING`, `HOLD_BUDGET_EXCEEDED`, `CANCELLED` | Resume valid checkpoint, bounded attempts |
 | `SCRIPTING` | Dispatcher sets; Production worker executes | `RESEARCHING`, `RECOVERING`, `REVISION_REQUESTED` | `VOICING`, `FAILED`, `RECOVERING`, `HOLD_BUDGET_EXCEEDED`, `CANCELLED` | Resume or fail after limit |
-| `VOICING` | Dispatcher sets; Audio worker executes | `SCRIPTING`, `RECOVERING` | `RENDERING`, `FAILED`, `RECOVERING`, `HOLD_BUDGET_EXCEEDED`, `CANCELLED` | Resume only hash-valid artifacts |
-| `RENDERING` | Dispatcher sets; Video worker executes | `VOICING`, `RECOVERING` | `PENDING_REVIEW`, `FAILED`, `RECOVERING`, `HOLD_BUDGET_EXCEEDED`, `CANCELLED` | Resume last valid checkpoint |
-| `PENDING_REVIEW` | QC worker sets; Review Gate presents | `RENDERING` | `APPROVED`, `REVISION_REQUESTED`, `REJECTED`, `CANCELLED` | Re-send only if no stored review message |
+| `VOICING` | Dispatcher sets; Audio worker executes | `SCRIPTING`, `RECOVERING`, `REVISION_REQUESTED` | `CAPTIONING`, `FAILED`, `RECOVERING`, `HOLD_BUDGET_EXCEEDED`, `CANCELLED` | Resume only hash-valid artifacts |
+| `CAPTIONING` | Dispatcher sets; Caption Builder executes | `VOICING`, `RECOVERING`, `REVISION_REQUESTED` | `ASSET_SELECTION`, `FAILED`, `RECOVERING`, `HOLD_BUDGET_EXCEEDED`, `CANCELLED` | Script text remains canonical |
+| `ASSET_SELECTION` | Dispatcher sets; Asset Selector executes | `CAPTIONING`, `RECOVERING`, `REVISION_REQUESTED` | `RENDERING`, `FAILED`, `RECOVERING`, `HOLD_BUDGET_EXCEEDED`, `CANCELLED` | Resume validated timeline or approved no-media fallback |
+| `RENDERING` | Dispatcher sets; FFmpeg worker executes | `ASSET_SELECTION`, `RECOVERING`, `REVISION_REQUESTED` | `METADATA`, `FAILED`, `RECOVERING`, `HOLD_BUDGET_EXCEEDED`, `CANCELLED` | Resume last valid segment checkpoint |
+| `METADATA` | Dispatcher sets; metadata/thumbnail worker executes | `RENDERING`, `RECOVERING`, `REVISION_REQUESTED` | `QC`, `FAILED`, `RECOVERING`, `HOLD_BUDGET_EXCEEDED`, `CANCELLED` | Reuse unaffected script/render; present candidate for human review |
+| `QC` | Dispatcher sets; QC worker executes | `METADATA`, `RECOVERING` | `PENDING_REVIEW`, `FAILED`, `RECOVERING`, `HOLD_BUDGET_EXCEEDED`, `CANCELLED` | Pass requires report and complete review materials |
+| `PENDING_REVIEW` | QC-passing job; Review Gate presents | `QC` | `APPROVED`, `REVISION_REQUESTED`, `REJECTED`, `CANCELLED` | Re-send only if no stored review message |
 | `APPROVED` | Authorized admin callback via Review Gate sets | `PENDING_REVIEW` | `PUBLISHING`, `CANCELLED` | No upload until Publisher claims |
 | `PUBLISHING` | Publisher sets when it starts one resumable upload attempt | `APPROVED` | `PUBLISHED`, `PUBLISH_VERIFICATION_REQUIRED`, `FAILED` only if failure is proven before upload | Never auto-retry insert; any ambiguous result requires reconciliation |
 | `PUBLISH_VERIFICATION_REQUIRED` | Publisher/recovery sets; Review Gate requests human resolution | `PUBLISHING` | `PUBLISHED`, `APPROVED`, `REJECTED`, `CANCELLED` | Human confirms URL, confirms no upload then re-approves retry, or abandons |
 | `PUBLISHED` | Publisher sets only after remote verification | `PUBLISHING`, `PUBLISH_VERIFICATION_REQUIRED` | terminal | Immutable terminal record |
-| `REVISION_REQUESTED` | Authorized admin callback via Review Gate sets | `PENDING_REVIEW` | `SCRIPTING` | Revisions invalidate downstream artifacts; historical checkpoints retained |
+| `REVISION_REQUESTED` | Authorized admin callback via Review Gate sets | `PENDING_REVIEW` | Earliest affected stage: `SCRIPTING`, `VOICING`, `CAPTIONING`, `ASSET_SELECTION`, `RENDERING`, or `METADATA` | Invalidate only affected downstream artifacts; retain valid checkpoints |
 | `REJECTED` | Authorized admin callback via Review Gate sets | `PENDING_REVIEW`, `PUBLISH_VERIFICATION_REQUIRED` | terminal | Never silently queued |
 | `CANCELLED` | Authorized administrator sets via cancellation command | any nonterminal state except ambiguous publish without reconciliation | terminal | Never silently queued |
 | `FAILED` | Worker/Dispatcher sets after nonrecoverable failure or exhausted retry limit | active stage, `RECOVERING` | terminal; explicit human repair may create a new job | No implicit retry |
-| `RECOVERING` | Governor sets during startup reconciliation only | interrupted active state | valid prior stage or `FAILED`; `PUBLISHING` resolves to verification state | Increment attempt before resume; never recover by pretending upload absent |
+| `RECOVERING` | Governor/recovery supervisor sets during startup or in-run worker-loss reconciliation | interrupted active state | valid prior stage or `FAILED`; `PUBLISHING` resolves to verification state | Increment attempt before resume; never recover by pretending upload absent |
 | `HOLD_BUDGET_EXCEEDED` | Budget Governor sets when reservation cannot pass caps | queued/active pre-publication work | prior eligible stage after audited budget release, `CANCELLED`, `FAILED` | Preserve checkpoint; exclude elapsed holds from attempt count |
 
-Every transition is a `BEGIN IMMEDIATE` compare-and-set on `(current_state, state_version)` and appends one outbox event in the same transaction. Phase 1 approval ends at `APPROVED`; only the Phase 4 Publisher moves to `PUBLISHING`. `PUBLISHED` is written only after remote verification. `REJECTED` and `CANCELLED` are terminal.
+Every transition is a `BEGIN IMMEDIATE` compare-and-set on `(current_state, state_version)` and appends one outbox event in the same transaction. `PENDING_REVIEW` requires QC pass plus video, script, cost, metadata, chapters when relevant, and a thumbnail candidate ready for human review. Approval ends at `APPROVED`; only the Phase 4 Publisher moves to `PUBLISHING`. `PUBLISHED` follows verified video and thumbnail outcomes. `REJECTED` and `CANCELLED` are terminal.
 
 ##### Canonical Task Status Register
 
@@ -328,7 +433,7 @@ To guarantee zero accidental file collisions across parallel workers, the storag
 
 ```
 <repo>\  (e.g. C:\Users\User\Documents\Projects\GTA6-Content-City\, may be OneDrive-synced)
-├── src\  config\  skills\  renderers\remotion\  tests\
+├── src\  config\  skills\  tests\
 ├── data\knowledge_base\verified_lore.json   # version-controlled SEED only (imported into the DB)
 ├── .env.example                              # placeholder names only, no values
 └── .gitignore                                # ignores .env*, *.db*, storage\, *.zip snapshots
@@ -353,8 +458,10 @@ To guarantee zero accidental file collisions across parallel workers, the storag
     │       ├── inputs\         # Raw topic data & prompt context
     │       ├── script.json     # Generated script and scene timings
     │       ├── voice.mp3       # Synthesized voiceover
-    │       ├── captions.json   # Whisper word-level timestamps (canonical caption format)
-    │       ├── render_request.json  # Structured FFmpeg render manifest
+    │       ├── alignment.json  # STT timing/pronunciation verification; not canonical text
+    │       ├── captions.ass    # Canonical script text, aligned and profile-styled
+    │       ├── timeline.json   # Asset usage and visual coverage by segment
+    │       ├── qc_report.json  # Machine-readable quality gate results
     │       ├── render_public\  # Hard links to the approved shared clips for this job only
     │       ├── raw_render.mp4  # Staged FFmpeg output
     │       ├── master.mp4      # Final mastered video
@@ -368,12 +475,14 @@ To guarantee zero accidental file collisions across parallel workers, the storag
 * The path is absolute, local (not UNC `\\server\...`, not a mapped network drive), validated/resolved against the local `DATA_ROOT`. Do not impose a character-set or length limit unless a demonstrated Windows/tool constraint requires it; test long and non-ASCII paths on the actual host.
 * The path is not inside any of the `%OneDrive%`, `%OneDriveConsumer%` or `%OneDriveCommercial%` directories, and not inside the repository.
 * The volume is NTFS (needed for hard links and reliable locking), checked with `ctypes` `GetVolumeInformationW`.
-* At least `MIN_FREE_GB` (default 20) is free, checked with `shutil.disk_usage`.
+* At least the configured global minimum is free, checked with `shutil.disk_usage`; each render additionally reserves its measured profile-specific scratch/output disk requirement. The default minimum is not a guarantee that a Long-form job fits.
+
+The repository's versioned `skills/` files are required local inputs. Startup checks that the configured skills are present, readable and hydrated; workers do not trigger cloud retrieval or accept placeholder files during a job. Keep the checkout locally available even when the repository's parent folder is OneDrive-managed.
 
 Documents and tasks that refer to `storage/...` or `data/factory.db` mean the corresponding paths under `%DATA_ROOT%`.
 
 #### 3.2. Worker Isolation & File Safety Rules
-1. **Application-Level Scoped Workspaces:** A worker assigned to `job_id` is granted write permissions **strictly inside** `%DATA_ROOT%\storage\workspaces\{job_id}\`. (Hardened OS-level containerization is an optional future enhancement; child processes such as FFmpeg and Node are constrained by receiving only workspace-relative output paths and running with `cwd` set to the workspace.)
+1. **Application-Level Scoped Workspaces:** A worker assigned to `job_id` is granted write permissions **strictly inside** `%DATA_ROOT%\storage\workspaces\{job_id}\`. (Hardened OS-level containerization is an optional future enhancement; child processes are constrained by receiving only workspace-relative output paths and running with `cwd` set to the workspace.)
 2. **Windows Path Validation:** Rejecting `../` alone is insufficient on Windows. Every path from configuration, a manifest, or model output passes one validator:
    - `job_id` must match `^job_\d{8}_\d{3,}$`. Asset file names must match `^[A-Za-z0-9_.-]{1,64}$` and contain no `:`, which blocks NTFS alternate data streams (`file.mp4:evil`) and drive-relative paths (`C:foo`).
    - Reject reserved device names (`CON`, `PRN`, `AUX`, `NUL`, `COM1`–`COM9`, `LPT1`–`LPT9`, with or without extension), names ending in a dot or space, and the prefixes `\\?\`, `\\.\` and `\\server\`.
@@ -391,7 +500,7 @@ Documents and tasks that refer to `storage/...` or `data/factory.db` mean the co
    - **Text encoding:** All text and JSON files are written with `encoding="utf-8"` (JSON with `ensure_ascii=False`). Python 3.11 on Windows otherwise defaults to the ANSI code page (cp1252) and fails or garbles on curly quotes and emoji.
 5. **Safe Cleanup & Archiving:**
    - Cleanup deletes only from an allowlist inside a validated workspace: `*.tmp-*`, `frames\`, `render_public\` (links), and `logs\` older than retention.
-   - `script.json`, `voice.mp3`, `captions.json`, `master.mp4` and `preview.mp4` are deleted only by archival, and only after the published copy's checksum has been verified.
+   - Script, voice segments, alignment, ASS captions, timeline, QC report, master and preview artifacts are deleted only by archival under the retention policy.
    - Cleanup never runs on a job in an active state or in `PENDING_REVIEW`/`PUBLISHING`.
    - On Windows, `shutil.rmtree` fails partway on read-only or open files. Use an `onerror` handler that clears the read-only attribute **only for paths inside the workspace** and retries once. Remaining failures are logged and retried by the next maintenance pass, and the job is not marked archived until the directory is gone.
 6. **OS-Level File Locking:** Where shared state must be updated (knowledge base import, intake), workers acquire an exclusive `filelock.FileLock` with a 5-second timeout. In-process mutual exclusion (the render slot, the DB writer) uses `asyncio` primitives, not file locks.
@@ -400,15 +509,15 @@ Documents and tasks that refer to `storage/...` or `data/factory.db` mean the co
 #### 3.3. Child Process Execution Model (Windows 11)
 External tools (FFmpeg/FFprobe and whichever one selected STT/TTS path requires a subprocess) run through **one** subprocess helper. This fixes how processes start, how output is captured, how timeouts work, and how processes are killed.
 
-1. **No shell and no `.cmd` shims.** Always use `subprocess.Popen([absolute_exe, *args], shell=False)`. Executables are resolved once at startup with `shutil.which` or configuration, and the absolute paths are logged. `npx`, `npm` and other `.cmd`/`.bat` shims are never executed, because Windows runs them through `cmd.exe`, whose quoting rules differ from `CreateProcess` and allow argument injection or mangling of user-derived text.
+1. **No shell and no `.cmd` shims.** Always use `subprocess.Popen([absolute_exe, *args], shell=False)`. Executables are resolved once at startup with `shutil.which` or configuration, and the absolute paths are logged. `.cmd`/`.bat` shims are never executed.
 2. **Arguments carry paths, never content.** Topic text, script text and props are written to UTF-8 JSON files in the workspace, and only the file path is passed. This also avoids the 32,767-character command-line limit.
 3. **Output handling (no pipe deadlocks).** `stdin=subprocess.DEVNULL`. `stdout` and `stderr` are redirected to files in `workspaces\{job_id}\logs\{task}.log`; pipes that nobody reads are never used. Log files are decoded with `encoding="utf-8", errors="replace"`.
-4. **Process-tree containment (Job Objects).** At startup the backend creates a Windows **Job Object** with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` and assigns *itself* to it, using stdlib `ctypes` calls (`CreateJobObjectW`, `SetInformationJobObject`, `AssignProcessToJobObject`). Every descendant (node → chrome-headless-shell → GPU and renderer helpers, ffmpeg, the Whisper worker) inherits membership automatically. If the backend exits **for any reason**, including a crash, `TerminateProcess` or console close, Windows kills the entire tree, so no orphan Chromium can hold RAM or lock workspace files. Nested jobs are supported on Windows 8 and later, so this works when the backend is itself started inside an IDE or terminal job.
+4. **Process-tree containment (Job Objects).** At startup the backend creates a Windows Job Object with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` and assigns itself using stdlib `ctypes`. Every descendant, including FFmpeg, ffprobe, Python STT and TTS helpers, inherits membership. If the backend exits, Windows kills its process tree so no orphan media process holds RAM or locks workspace files.
 5. **Per-task kill (watchdog, timeout, cancellation).** The helper records `child_pid` and `child_started_at` in `tasks`. To stop one task, it runs `taskkill /PID <pid> /T /F` (`/T` walks the tree) and then `proc.wait(10)`. `proc.kill()` alone terminates only the direct child and leaves its grandchildren running. The helper wraps the wait in `try/finally` so that `asyncio.CancelledError` (shutdown) or a timeout always kills the tree; cancelling the awaiting coroutine never leaves the process running.
 6. **Event-loop independence.** The helper uses `Popen` plus `await asyncio.to_thread(proc.wait, timeout)`, so it works under both the Proactor and Selector loops (§2.1).
 7. **Never kill by image name.** `taskkill /IM python.exe` (or `node.exe`) kills unrelated processes on the host, such as IDE language servers, other virtual environments and other Node apps. Operators stop the backend with the PID from `%DATA_ROOT%\run\backend.pid`; the Job Object then removes all descendants.
-8. **Heavy-media slot.** One `asyncio.Semaphore(1)` (the "heavy slot") serializes the memory-intensive stages: FFmpeg rendering/mastering and local faster-whisper inference if selected. Lightweight calls (ffprobe, LLM, TTS HTTP) do not take it. This bounds peak RAM to a single heavy stage, capacity is measured in Phase 3; no daily throughput guarantee is assumed. Trade-off: VOICING of job B waits for RENDERING of job A.
-9. **Per-stage timeouts** (configurable): selected STT timeout, FFmpeg render/master timeouts, and ffprobe timeout are configurable and set from host measurements. First-run downloads (if any selected STT model) happen in a one-time provisioning command, not inside timed tasks.
+8. **Heavy-media slot and fair scheduling.** A single measured heavy-media slot protects host memory. A priority scheduler provides bounded service for both Shorts and Long-form so neither format can starve; local STT may use the slot.
+9. **Per-stage timeouts and storage reservations** are configurable and based on Windows measurements. Long-form render limits must be finite before production. Model provisioning happens separately from timed jobs.
 
 **Tool-specific rules:**
 * **FFmpeg / FFprobe:**
@@ -439,7 +548,7 @@ External tools (FFmpeg/FFprobe and whichever one selected STT/TTS path requires 
 
 FFmpeg is the only MVP media-rendering path, using simple reusable templates. It handles cutting/concatenation, scaling/cropping, audio mixing, subtitles, overlays, transitions, encoding and final MP4 generation. Benchmark repeat runs on the actual Windows 11 host; do not promise performance before evidence. Verify the exact FFmpeg build and optional linked components because license obligations depend on configuration.
 
-If measured needs require advanced HTML/CSS motion, compare one of Remotion or HyperFrames and select no more than one in a later decision. HyperFrames is at `https://github.com/heygen-com/hyperframes` and currently declares Apache-2.0; package identity, license and maintenance are rechecked before adoption. Remotion Free License applies to eligible individuals and teams/organizations up to three people, including commercial and automated use subject to current terms; the Automators minimum does not apply to every user. Both are deferred from MVP.
+FFmpeg is the only MVP renderer. Its build must include subtitle filter and libass/font support required by the selected ASS styles; host qualification renders a subtitle fixture with the actual installed fonts. A different renderer requires a later decision based on a measured unmet requirement.
 
 Use one TTS and one STT path. TTS selection and a measurable voice-quality result are prerequisites to Phase 3 completion. Piper engine is GPL-3.0-or-later and each voice needs its own license/model-card and lineage review. EdgeTTS is excluded pending endpoint commercial-rights and reliability verification. Compare faster-whisper against Groq-hosted Whisper; local faster-whisper is selected only after Windows hardware, RAM, accuracy, word timestamp and speed benchmarking. Transcribe only material the project may process; no third-party caption scraping.
 
@@ -455,32 +564,29 @@ sequenceDiagram
     participant MR as AI Model Router
     participant TTS as TTS Engine
     participant WH as Whisper Engine
-    participant REN as FFmpeg Renderer
     participant FF as FFmpeg
     participant TG as Telegram Bot
     participant YT as YouTube Data API
 
-    CHQ->>RC: Trigger Trend Ingestion
-    RC->>RC: Deduplicate & Score Topics
-    RC-->>CHQ: Qualified Topic Pitch (topic_id)
-    CHQ->>MR: Generate Script (Skill: v1/shorts_script)
-    MR-->>CHQ: Structured JSON Script (Scenes, Voiceover Text)
-    CHQ->>TTS: Synthesize Audio (voice.mp3)
-    TTS-->>CHQ: voice.mp3 stored in sandbox
-    CHQ->>WH: Transcribe & Align Words (voice.mp3)
-    WH-->>CHQ: Word-level Timings (captions.json)
-    CHQ->>REN: Render Dynamic Composition (Template + Captions + B-Roll)
-    REN-->>CHQ: Rendered Frames / Raw Video (raw_render.mp4)
-    CHQ->>FF: Final Audio Mix, Compression, Normalization (master.mp4)
-    FF-->>CHQ: Verified master.mp4
-    CHQ->>TG: Send Video Preview & Approval Buttons
-    TG-->>CHQ: Admin clicks [APPROVE] + Selects Privacy (Default: Unlisted)
-    CHQ->>CHQ: Conditional Transition APPROVED -> PUBLISHING (+ publish_marker)
-    CHQ->>YT: Open resumable session (videos.insert bucket); persist session URI
-    CHQ->>YT: Upload chunks (resume on failure; never re-insert)
-    YT-->>CHQ: Video ID & Published URL
-    CHQ->>CHQ: Transition State: PUBLISHED
-    Note over CHQ,YT: On crash/ambiguity: query session -> search uploads for marker -> else PUBLISH_VERIFICATION_REQUIRED (human)
+    CHQ->>RC: Research authorized sources
+    RC->>RC: Build versioned ResearchPackage and evidence graph
+    RC-->>CHQ: Human-approved ContentPlan with Shorts/Long-form deliverables
+    CHQ->>MR: Generate profile-specific script or Long-form outline
+    MR-->>CHQ: Script with claim IDs and scenes/chapters
+    CHQ->>TTS: Synthesize voice by segment
+    TTS-->>CHQ: Voice segments and chapter checkpoints
+    CHQ->>WH: Align timing and verify pronunciation
+    WH-->>CHQ: Timing/pronunciation data; script remains canonical
+    CHQ->>FF: Render profile-specific segments and master from ASS/timeline
+    FF-->>CHQ: Video, thumbnail candidate and metadata
+    CHQ->>CHQ: QC stage writes qc_report.json
+    CHQ->>TG: Send preview, script, QC, costs, metadata and thumbnail
+    TG-->>CHQ: Admin reviews and explicitly approves with privacy choice
+    CHQ->>CHQ: Conditional transition APPROVED -> PUBLISHING (+ publish_marker)
+    CHQ->>YT: Explicit privacy + resumable video upload
+    YT-->>CHQ: Wait for processing, then upload and verify thumbnail
+    CHQ->>CHQ: Transition to PUBLISHED after video/thumbnail verification
+    Note over CHQ,YT: Reconcile ambiguous existing session; never blindly insert a duplicate
 ```
 
 ---
@@ -527,7 +633,7 @@ Human review is enforced at the distribution boundary. The Telegram Bot provides
 * **Interactive Approvals:** Each completed video sends a compressed preview clip (<50MB Telegram limit) accompanied by title, description, tags, viral score, and production cost.
 * **Inline Keyboards & Canonical State Transitions:**
   - `[ Approve & Publish ]` -> Prompts for explicit privacy status (`[ Unlisted (Default) ]`, `[ Public ]`, `[ Private ]`) -> Transitions Job state from `PENDING_REVIEW` to `APPROVED`. Phase 4 Publisher separately claims `APPROVED` and begins `PUBLISHING`.
-  - `[ Request Script Revision ]` -> Prompts admin for feedback notes -> Transitions Job state from `PENDING_REVIEW` to `REVISION_REQUESTED` (requeues at `SCRIPTING`).
+  - `[ Request Revision ]` -> Prompts admin for revision type (`metadata_only`, `thumbnail_only`, `rerender`, `chapter_specific`, `script_revision`) and feedback -> Transitions job to `REVISION_REQUESTED`, then requeues only the earliest affected stage.
   - `[ Reject & Archive ]` -> Transitions Job state from `PENDING_REVIEW` to `REJECTED`, logs reason, and flags workspace for archiving.
 * **Atomic, Idempotent Callback Handling (prevents double approval and duplicate uploads):**
   1. **Encoded expectations.** `callback_data` encodes `action`, `job_id`, and the `state_version` the card was rendered for (e.g. `apv:job_20261115_001:7`), within Telegram's 64-byte limit.

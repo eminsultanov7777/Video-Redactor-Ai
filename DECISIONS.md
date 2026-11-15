@@ -11,7 +11,7 @@ This document formalizes every major architectural, technical, and operational d
 |---|---|---|---|
 | **ADR-001** | Core Backend Framework: Python 3.11+ & FastAPI | **APPROVED** | Central Backend |
 | **ADR-002** | Primary Database: SQLite in WAL Mode for MVP | **APPROVED** | Persistence Layer |
-| **ADR-003** | FFmpeg-first rendering; advanced renderer deferred pending benchmark | **REVISED** | Media Pipeline |
+| **ADR-003** | FFmpeg as the sole MVP renderer | **REVISED** | Media Pipeline |
 | **ADR-004** | Single configured production AI provider/model behind AIModelRouter | **REVISED** | AI Strategy |
 | **ADR-005** | Human Review Gateway: Telegram Bot API over Custom Web UI | **APPROVED** | Operations & Review |
 | **ADR-006** | Visualization Timing: Defer Babylon.js 3D City to Phase 5 | **APPROVED** | Frontend & UI |
@@ -21,8 +21,9 @@ This document formalizes every major architectural, technical, and operational d
 | **ADR-010** | Windows 11 Host Runtime: DATA_ROOT, Single Instance, Process-Tree Containment | **APPROVED** | Host Reliability |
 | **ADR-011** | Publishing Idempotency: Resumable Uploads, Markers & Human Verification | **APPROVED** | Distribution |
 | **ADR-012** | Checkpoint Integrity: Input-Hashed Artifacts & Revision Invalidation | **APPROVED** | Recovery |
+| **ADR-013** | Dual First-Class Formats, ResearchPackage Reuse & QC-Gated Review | **APPROVED** | Product and Media Pipeline |
 
-> **Audit amendment (Windows Reliability Audit, Phase 0):** ADR-002, ADR-003, ADR-005, ADR-007 and ADR-008 carry *Reliability Amendment* bullets, and ADR-010 to ADR-012 are new. Implementation details live in [ARCHITECTURE.md](ARCHITECTURE.md) §2.1–§3.4, §4 and §7.
+> **Audit amendment (Windows Reliability Audit, Phase 0):** ADR-002, ADR-003, ADR-005, ADR-007 and ADR-008 carry reliability amendments; ADR-010 to ADR-012 capture host/recovery/publish decisions. ADR-013 records the dual-format, reusable research and QC baseline. Implementation details live in [ARCHITECTURE.md](ARCHITECTURE.md) §2.1–§3.4, §4 and §7.
 
 ---
 
@@ -35,14 +36,14 @@ This document formalizes every major architectural, technical, and operational d
 * **Status:** **APPROVED**
 * **Context:** The system requires an asynchronous, highly maintainable central backend capable of coordinating scrapers, executing AI Model Router queries, running mathematical heuristics, invoking CLI tools (FFmpeg, Whisper), and serving SSE event streams (Phase 5 only).
 * **Considered Alternatives:**
-  1. *Node.js (NestJS / Express):* Excellent async I/O, native JavaScript for Remotion integration, but weaker for local data analysis, machine learning libraries, and media processing bindings.
+  1. *Node.js (NestJS / Express):* Strong async I/O, but would add a second backend language/runtime where the MVP's data, media tools and deterministic services already use Python.
   2. *Go (Golang):* Exceptional performance and minimal memory footprint, but slower development iteration speed for rapid prompt tuning and lacks native Whisper/PyTorch ecosystems.
   3. *Python 3.11+ & FastAPI:* Native ecosystem for Whisper (`faster-whisper`), PyTorch, BeautifulSoup, and Pydantic v2; high async throughput; outstanding developer velocity.
 * **Decision:** Adopt **Python 3.11+ with FastAPI and Uvicorn**.
 * **Consequences:**
   - *Positive:* Direct integration with Python AI/ML libraries; single-language backend for scraping, data modeling, and orchestration; Pydantic v2 provides blazingly fast deterministic data validation.
   - *Negative:* Python CPU-bound tasks can block the event loop if not offloaded to `run_in_executor` or background subprocesses.
-  - *Mitigation:* Heavy media processing (FFmpeg, Remotion renders, Whisper inference) is strictly executed in non-blocking worker subprocesses.
+  - *Mitigation:* Heavy media processing (FFmpeg and selected STT inference) is executed in non-blocking worker subprocesses.
 
 ---
 
@@ -72,13 +73,12 @@ This document formalizes every major architectural, technical, and operational d
 
 ---
 
-#### ADR-003: FFmpeg-first Rendering; Advanced Renderer Deferred
+#### ADR-003: FFmpeg-only MVP Rendering
 
 * **Status:** **REVISED — MVP baseline**
 * **Decision:** Use FFmpeg with simple reusable templates as the sole MVP rendering path. FFmpeg handles cutting/concatenation, scaling/cropping, audio mixing, subtitles, overlays, transitions, encoding and MP4 output. Benchmark on the Windows 11 host before setting throughput or memory targets.
-* **Deferred comparison:** If measured requirements show advanced HTML/CSS motion is necessary, compare either Remotion or HyperFrames and select at most one. HyperFrames canonical project is `heygen-com/hyperframes`, currently Apache-2.0; verify package identity, license and maintenance again at selection. Remotion Free License covers eligible individuals and organizations of up to three people, including commercial/automated use under its current terms; $100/month Automators minimum does not apply universally. Both remain deferred.
 * **Compliance:** Verify the exact FFmpeg build configuration and linked components. FFmpeg's base license is LGPL; enabling optional GPL components changes the applicable obligations. Record binary provenance and configuration.
-* **Consequences:** Remove the MVP Remotion/Node/Chromium dependency and renderer performance assumptions. Preserve an interface boundary so one advanced renderer can be added later.
+* **Consequences:** No additional renderer or browser runtime is part of the MVP. Reopen only through a later decision backed by a demonstrated unmet requirement.
 
 #### ADR-004: Production AI Provider Boundary
 
@@ -97,7 +97,7 @@ This document formalizes every major architectural, technical, and operational d
 * **Decision:** Adopt **Telegram Bot API** as the primary human-in-the-loop terminal for MVP, enforcing canonical state machine transitions.
 * **Consequences:**
   - *Positive:* Avoids a custom frontend; requires authorized-user checks on every update and verification of current media delivery limits/terms.
-  - *Canonical State Integration:* `[ Approve & Publish ]` prompts the admin for an explicit target privacy choice (`unlisted` default, `public`, `private`), transitioning Job status from `PENDING_REVIEW` to `APPROVED`; Publisher later enters `PUBLISHING`. `[ Request Revision ]` transitions to `REVISION_REQUESTED`. `[ Reject & Archive ]` transitions to `REJECTED`.
+  - *Canonical State Integration:* `[ Approve ]` prompts the admin for an explicit privacy choice (`unlisted` default, `public`, `private`), transitioning from `PENDING_REVIEW` to `APPROVED`; Publisher later enters `PUBLISHING`. `[ Request Revision ]` records a targeted revision type and transitions to `REVISION_REQUESTED`. `[ Reject & Archive ]` transitions to `REJECTED`.
   - *Negative:* Telegram limits bot video uploads to 50MB per file; review cards must fit within Telegram message formatting limits.
   - *Mitigation:* Backend compresses preview video clips to <15MB (480p) for Telegram dispatch while storing full-resolution 1080p master files locally.
   - *Reliability Amendment (Windows Audit):*
@@ -196,7 +196,7 @@ This document formalizes every major architectural, technical, and operational d
   6. UTF-8 everywhere (`-X utf8`, explicit `encoding="utf-8"`).
   7. Secrets live in `%DATA_ROOT%\secrets\`, use `SecretStr`, are redacted from logs, and are not inherited by child processes.
 * **Consequences:**
-  - *Positive:* Uses only the standard library (`ctypes`, `subprocess`, `os`, `stat`, `shutil`, `sqlite3`) plus the already-planned `filelock`. Crash-safe cleanup of Chromium/FFmpeg trees. No OneDrive interference with live data.
+  - *Positive:* Uses only the standard library (`ctypes`, `subprocess`, `os`, `stat`, `shutil`, `sqlite3`) plus the already-planned `filelock`. Crash-safe cleanup of FFmpeg/STT process trees. No OneDrive interference with live data.
   - *Negative:* About Windows-specific `ctypes` code (Job Object, `GlobalMemoryStatusEx`, `SetThreadExecutionState`, volume check) that needs its own tests. POSIX portability needs a small platform shim.
   - *Trade-off accepted:* The Job Object kills children when the backend exits, which means a deliberate restart also aborts an in-flight render. This is intended: recovery resumes from the last valid checkpoint (ADR-012).
 
@@ -214,7 +214,7 @@ This document formalizes every major architectural, technical, and operational d
   1. Generate a `publish_marker` in the `APPROVED → PUBLISHING` transition and embed it in the description and a tag.
   2. Use resumable uploads only, and persist the session URI before sending bytes.
   3. On ambiguity, query the session status and resume. If the session is gone, look up the marker in the uploads playlist (1 unit, default pool).
-  4. If there is no single confirmed match, go to the new state `PUBLISH_VERIFICATION_REQUIRED` and ask the human. Record `PUBLISHED` only after remote status and URL verification.
+  4. If there is no single confirmed match, go to the new state `PUBLISH_VERIFICATION_REQUIRED` and ask the human. Record `PUBLISHED` only after remote video status/URL and thumbnail application are verified; thumbnail retries never reinsert the video.
   5. A fresh `videos.insert` happens only after a human click, and always with a new marker.
 * **Consequences:**
   - *Positive:* No automatic duplicate uploads. Transient failures still self-heal by resuming.
@@ -226,10 +226,18 @@ This document formalizes every major architectural, technical, and operational d
 #### ADR-012: Checkpoint Integrity — Input-Hashed Artifacts & Revision Invalidation
 
 * **Status:** **APPROVED**
-* **Context:** Phase 0 resumed jobs whenever a checkpoint file "exists and is intact". After `REVISION_REQUESTED`, the old `voice.mp3` and `captions.json` still exist, so recovery could pair new visuals with audio from a previous script.
+* **Context:** Phase 0 resumed jobs whenever a checkpoint file "exists and is intact". After a script revision, old voice, alignment, ASS caption and render artifacts could otherwise be paired with new content.
 * **Decision** ([ARCHITECTURE.md](ARCHITECTURE.md) §2.2.3):
   - **Validity rule:** A checkpoint is valid only if its `assets` row has `is_valid = 1` for the current `revision`, the file's SHA-256 and size match, its `input_sha256` matches the freshly computed hash of its upstream inputs, and (for media) it passes `ffprobe`.
   - **Revisions:** A revision increments `jobs.revision` and invalidates every downstream asset in the same transaction. The files are moved to `superseded\r{n}\` instead of being deleted.
 * **Consequences:**
-  - *Positive:* Correct audio/video pairing after revisions and crashes. No regeneration of valid work, preserving the cost-saving goal in [COST_CONTROL.md](COST_CONTROL.md) §5.4.
+  - *Positive:* Correct audio/video pairing after revisions and crashes. No regeneration of valid work, preserving the cost-saving goal in [COST_CONTROL.md](COST_CONTROL.md) §5.
   - *Negative:* Hashing a large media file takes about 0.1–0.5s per checkpoint, which is negligible. Superseded folders use disk space until archival.
+
+---
+
+#### ADR-013: Dual First-Class Formats, ResearchPackage Reuse & QC-Gated Review
+
+* **Status:** **APPROVED — Phase 0 baseline**
+* **Decision:** Shorts and Long-form are first-class MVP outputs with versioned `shorts_v1` and `longform_v1` profiles. One immutable ResearchPackage revision may feed one Long-form video and multiple distinct Shorts through a human-approved ContentPlan. Shared research actual spend is recorded once. Long-form uses chapter/segment checkpoints and a fair bounded render queue. Script text is canonical for ASS captions; STT supplies timing and pronunciation checks. Reusable asset rights are recorded at asset level and each use is separately linked. A dedicated QC report and complete review package are prerequisites to `PENDING_REVIEW`.
+* **Consequences:** Editorial duration targets, QC thresholds, format caps, host disk limits and timeouts remain configurable/TBD until approved and measured. Long-form paid work is blocked until a finite cap is configured. Automated checks never substitute for factual, editorial or rights approval.

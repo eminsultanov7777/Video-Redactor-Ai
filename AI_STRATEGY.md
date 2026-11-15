@@ -3,7 +3,7 @@
 
 ### 1. MVP policy
 
-The MVP uses deterministic code for parsing, deduplication, FTS5 lookup, validation, and pacing. It uses one configured AI provider only for tasks that require generation. Provider and model selection are deployment configuration, not assumptions in this document. Additional providers, tiers, local models, and automatic failover are deferred.
+The MVP uses deterministic code for parsing, deduplication, FTS5 lookup, research/evidence joins, ContentPlan validation, pacing, captions, asset selection and QC checks where possible. It uses one configured AI provider/model only for tasks that require generation. Provider/model selection is deployment configuration. Additional providers, tiers, local generation models, and automatic failover are deferred.
 
 Paid AI calls require a cost reservation before dispatch and settlement after the response. A missing API key, unverified model, unknown current price, invalid catalog, or budget rejection must fail closed without a request. Tests use mocks and make no paid API calls.
 
@@ -35,7 +35,9 @@ The router loads the configured primary entry, validates request/response contra
 
 ### 4. Versioned skills and validation
 
-Prompts are versioned files under `skills/v{N}/`. The script skill accepts a validated topic pitch, its evidence-linked verified facts, target duration, and permitted media tags. It returns structured scenes and voiceover text. Deterministic validation checks schema, source traceability, pacing configuration, banned content, and media rights before downstream work.
+Prompts are versioned files under `skills/v{N}/`, stored in a hydrated local working tree (not cloud placeholders). `script_short.yaml` and the dedicated `script_longform.yaml` accept an approved ResearchPackage revision and human-approved ContentPlan deliverable. The Long-form skill returns outline, cold open, chapters/segments, narrative development, recap/conclusion, claim IDs, chapter timestamps, scenes and voiceover text. Deterministic validation checks profile-specific schema/pacing, source and claim traceability, duplication against sibling deliverables, glossary, banned content and rights eligibility before downstream work. Short and Long-form duration targets are configurable; their exact editorial values remain TBD.
+
+Script text is the authoritative subtitle text. STT is used only to align timing and verify pronunciation; its transcript cannot replace known script words. Caption Builder applies profile styles/safe zones and emits ASS.
 
 Word-count and duration bounds are configurable editorial targets, not claims of guaranteed spoken duration or retention. The exact initial targets require human review and remain **TBD** until approved. No LLM output can upgrade an unverified claim to verified status.
 
@@ -47,7 +49,7 @@ Codex, Claude Code, Gemini and Antigravity (if available) may be used simultaneo
 
 All model requests use a pre-call estimated reservation and post-response settlement. The estimate uses verified catalog prices and the provider's documented usage fields; when either is unavailable, live execution is blocked. Per-request actual usage and price-source metadata are stored in the ledger.
 
-Offline evaluation uses fixed fixtures and mock providers. Promotion of a skill version requires schema checks, claim traceability, deterministic content guardrails, and an approved human quality rubric. Numerical quality and cost thresholds are **TBD** until measured on selected provider/model and host.
+Offline evaluation uses fixed fixtures and mock providers for both formats, package reuse, sibling deliverable differentiation, chapter segmentation, and revision invalidation. Promotion of a skill version requires schema checks, claim traceability, deterministic content guardrails, and an approved human quality rubric. Numerical quality, duration and cost thresholds are **TBD** until measured on selected provider/model and host.
 
 
 ### 7. Explicit MVP boundaries

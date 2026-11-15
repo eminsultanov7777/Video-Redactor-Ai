@@ -22,13 +22,13 @@ graph TD
 | Role ID | Role | Department | Responsibility and permitted actions |
 |---|---|---|
 | `chq_governor` | Governor / Dispatcher | Central HQ | Claims ready jobs safely; checks dependencies, capacity, budgets and state-version; owns recovery and backup coordination; never publishes on behalf of a human. |
-| `chq_review_gate` | Review Gate | Central HQ | Delivers QC artifacts and handles authorized Telegram callbacks. Approval records explicit privacy and ends at `APPROVED`. Revision returns directly to `SCRIPTING`; rejection is terminal. |
-| `rc_trend_scout` | Research Intake | Research | Uses one validated YouTube channel Atom feed, permitted YouTube metadata, manually supplied Rockstar Newswire URLs, and user-owned/explicitly licensed media. No scraping, endpoint evasion, unauthorized captions or unapproved Reddit RSS. |
-| `rc_lore_verifier` | Claim Verifier | Research | Stores evidence URLs and timestamps; labels verified, speculation, contradicted/debunked, or unresolved; unresolved critical claims block a pitch. LLM assistance cannot promote a claim without evidence. |
-| `rc_topic_pitcher` | Topic Pitcher | Research | Produces topic, audience relevance, rationale, source-linked facts, timestamps, three hooks, format, rights eligibility and confidence. Valid pitch requires no unresolved critical claims or unapproved sources. |
-| `pc_script_director` | Script / Production Worker | Production | Runs the versioned script Skill through the configured primary model; validates pacing/schema deterministically and maps sentences only to rights-approved media or explicit no-media scenes. |
-| `pc_voice_engineer` | Audio Worker | Production | Uses the single selected TTS and single selected STT/aligner. TTS must pass rights/price and voice-quality gate; local faster-whisper requires Windows benchmark. |
-| `pc_visual_compositor` / `pc_audio_master` | Video / Audio Worker | Production | Uses FFmpeg only for MVP. Validates assets via Media Rights Registry; produces staged MP4s and validates with ffprobe. Remotion or HyperFrames may not both be added; both are deferred. |
+| `chq_review_gate` | Review Gate | Central HQ | Delivers QC artifacts and handles authorized Telegram callbacks. Approval records explicit privacy and ends at `APPROVED`. Revision records the requested revision type and requeues only its earliest affected stage; rejection is terminal. |
+| `rc_trend_scout` | Research Intake | Research | Uses one validated YouTube channel Atom feed, gated permitted metadata, manually supplied Newswire URLs, and user-owned/explicitly licensed source records. No scraping, endpoint evasion, unauthorized captions or unapproved Reddit RSS. Creates versioned source snapshots/hashes subject to source terms. |
+| `rc_lore_verifier` | Claim Verifier | Research | Stores atomic claims with many-to-many source evidence and locators; labels verified, speculation, contradicted/debunked or unresolved; unresolved critical claims block a ContentPlan. LLM assistance cannot promote a claim without evidence. |
+| `rc_topic_pitcher` | Topic Pitcher | Research | Creates a ResearchPackage and candidate ContentPlan with independent Shorts/Long-form angles. Human approval is required before fan-out; package research cost is charged once. |
+| `pc_script_director` | Script / Production Worker | Production | Runs the versioned Short or dedicated Long-form Skill through the configured model; validates profile pacing/schema and claim IDs, and maps scenes to rights-eligible assets or approved no-media fallback. |
+| `pc_voice_engineer` | Audio Worker | Production | Uses the single selected TTS and STT/aligner. TTS must pass rights/price and voice-quality gate; local STT requires Windows benchmark. STT supplies timing/pronunciation checks, never canonical caption text. |
+| `pc_visual_compositor` / `pc_audio_master` | Video / Audio Worker | Production | Uses FFmpeg only for MVP with profile-driven layouts, ASS captions, asset timelines, segment checkpoints, and deterministic graphics where practical. QC produces `qc_report.json`; only a pass reaches `PENDING_REVIEW`. |
 | `da_publisher` | Publisher | Distribution | Starts only from committed `APPROVED`, after QC, human approval and explicit privacy. Uses resumable upload and marker reconciliation; ambiguous result becomes `PUBLISH_VERIFICATION_REQUIRED`; never blindly retries. |
 | `da_telemetry_analyst` | Analyst | Distribution & Analytics | Optional/deferred. Collects authorized metrics when available; no analytics delay blocks the Phase 4 cost/stability gate. |
 
@@ -38,7 +38,7 @@ Job and Task state meanings, ownership, transitions and recovery are authoritati
 
 All Telegram updates, including callbacks, are authorized against `ADMIN_TELEGRAM_USER_ID`. Duplicate, stale or racing callbacks are no-ops answered as already processed. `PUBLISHED` requires verified remote status and URL. `REJECTED` and `CANCELLED` never return silently to the queue.
 
-Media registry entries record source URL, creator/rights holder, timestamp/range, asset owner, rights basis, permission evidence, allowed platforms, commercial-use status, expiry/restrictions and review status. User-owned gameplay recording does not transfer copyright in Rockstar IP. Rights uncertainty sets `RIGHTS_REVIEW_REQUIRED` and blocks automatic publishing.
+Reusable `media_assets` record source/creator, rights basis, permission evidence, allowed platforms, commercial-use status, expiry/restrictions, reviewer and review timestamp; `asset_usage` records each deliverable/timeline use. Recording ownership does not itself establish commercial rights to underlying Rockstar IP. Rights uncertainty sets `RIGHTS_REVIEW_REQUIRED` and blocks rendering/publishing. Review cards include script, preview, QC report, cost, metadata, chapters where relevant, and thumbnail candidate before explicit human approval.
 
 ### 4. City visualization (Phase 5 only)
 
@@ -49,7 +49,10 @@ Babylon.js and SSE are deferred until the content pipeline works. Departments/bu
 | `IDLE` | Seated, idle posture | Assigned department building |
 | `RESEARCHING` | Inspecting verified data | Research terminal |
 | `SCRIPTING` | Typing | Production studio |
+| `CAPTIONING` / `ASSET_SELECTION` | Preparing script-derived captions / building rights-checked timeline | Production studio |
 | `RENDERING` | Working at render bay; indicators reflect actual task state | Production render bay |
+| `QC` | Checking measured output and report | Production review station |
+| `METADATA` | Preparing metadata and thumbnail candidate for review or targeted revision | Production studio |
 | `PENDING_REVIEW` | Waiting at review table | Central HQ |
 | Committed department transition | Walk along outdoor route only after job state transition commits | Outdoor plaza between departments |
 | `EMERGENCY_HALT` | Red warning beacon and stationary avatar | Central HQ |

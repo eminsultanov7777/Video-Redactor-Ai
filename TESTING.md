@@ -36,15 +36,15 @@ graph BT
 | **Unit Tests** | Pydantic models, viral scoring heuristics, script word counters, file sanitizers, FTS5 BM25 query formatters (dense vector search deferred). | `pytest` local / GitHub Actions | $< 5\text{ seconds}$ | **$0.00** |
 | **Contract Tests** | Mock AI Router schemas, Mock single selected TTS contract, Mock Whisper aligner, Telegram payload builders. | `pytest` + `pytest-mock` | $< 10\text{ seconds}$ | **$0.00** |
 | **Integration Tests** | SQLite WAL concurrency under load (verifying serialized single-writer queue on same host), atomic file renaming, workspace sandbox directory boundaries, FFmpeg audio normalization. | `pytest` with local filesystem & temporary SQLite DB | $< 30\text{ seconds}$ | **$0.00** |
-| **E2E Smoke Tests** | End-to-end job execution from synthetic topic injection to final mastered preview MP4 using canned assets. | Full local backend + FFmpeg renderer | $< 90\text{ seconds}$ | **$0.00** |
-| **Windows Reliability Tests** | Process-tree kill, Job Object containment, locked-file replace, UTF-8 round-trip, Windows path validation, single-instance lock, crash/restart recovery, publish reconciliation, backup/restore (§6.5–§6.16). | `pytest -m windows` on the Windows 11 host (primary) + GitHub Actions `windows-latest` | $< 120\text{ seconds}$ | **$0.00** (see CI note) |
+| **E2E Smoke Tests** | End-to-end job execution from approved mock ResearchPackage/ContentPlan to one QC-passing Short and one QC-passing Long-form fixture MP4 with captions, thumbnail and metadata using canned assets. | Full local backend + FFmpeg | Host-measured targets | No paid API calls |
+| **Windows Reliability Tests** | Process-tree kill, Job Object containment, locked-file replace, UTF-8 round-trip, Windows path validation, single-instance lock, startup/in-run recovery, format queue fairness, disk guard, publish reconciliation, backup/restore (§6.5–§6.16). | `pytest -m windows` on the Windows 11 host (primary); optional GitHub-hosted runner | Host-measured targets | Local run has no runner charge; GitHub-hosted private-repo usage may be billable |
 
 #### 2.2. Target Platform & CI Matrix
 * **The Windows 11 production host is the reference platform.** Every Phase 1 acceptance criterion must pass there. A Linux-only CI run does not count as verification.
 * **CI matrix:**
   - `windows-latest` × Python 3.11 and 3.12 runs the whole suite, including tests marked `windows`.
   - `ubuntu-latest` × Python 3.11 runs the platform-neutral tests only (fast feedback).
-* **CI cost note:** GitHub Actions bills Windows runner minutes at a higher multiplier than Linux minutes for private repositories. To stay at $0.00, the `windows-latest` job runs on pushes to `main` and on manual dispatch only, and developers run `pytest -m windows` locally on the host before merging. Public repositories are not billed for standard runners. (Cost implications are flagged for [COST_CONTROL.md](COST_CONTROL.md).)
+* **CI cost note:** Trigger frequency does not make private-repository GitHub-hosted Windows minutes free. Run the required suite on the Windows 11 host; use GitHub-hosted Windows CI only with an accepted budget, or use a self-hosted runner. Public-repository standard runner minutes are not billed. See official [GitHub Actions billing documentation](https://docs.github.com/en/actions/how-tos/monitor-workflows/view-job-execution-time).
 * **Platform guards:** Windows-specific tests use `@pytest.mark.skipif(sys.platform != "win32")`. Tests must never pass by being skipped on the reference platform; the Windows CI job fails if any `windows`-marked test is skipped.
 * **Test process hygiene:** Tests create their own `DATA_ROOT` under `tmp_path` (never the production `C:\GTA6CF\`), run with `PYTHONUTF8=1`, and terminate any spawned process tree in fixture teardown.
 
@@ -91,8 +91,8 @@ classDiagram
     IWhisperAligner <|.. MockWhisperAligner
 ```
 
-* **Mock AI Router:** Returns pre-recorded, valid JSON script payloads matching `skills/v1/script_short.yaml`. Includes error simulation flags (`trigger_429=True`, `trigger_malformed=True`).
-* **Mock TTS Engine:** Uses Python's built-in `wave` module to generate a lightweight 45-second PCM RIFF/WAV audio file with valid headers; for MP3 test paths, mounts a verified static synthetic test MP3 fixture without calling cloud TTS.
+* **Mock AI Router:** Returns pre-recorded, valid JSON payloads matching both `script_short.yaml` and `script_longform.yaml`, tied to fixture ResearchPackages/ContentPlans. Includes error simulation flags (`trigger_429=True`, `trigger_malformed=True`).
+* **Mock TTS Engine:** Uses Python's built-in `wave` module to generate deterministic fixtures; Long-form fixtures generate separate chapter audio segments. MP3 paths use a static synthetic test fixture without cloud TTS.
 * **Mock Whisper Engine:** Generates deterministic linear word timestamps based on script word count (e.g. assigning each word ~0.35 seconds).
 * **Mock Telegram Client:** Simulates incoming webhook button presses (`[Approve]` with target privacy selection `unlisted`/`public`, `[Request Revision]`, `[Reject]`) and asserts canonical transitions (`PENDING_REVIEW` -> `APPROVED`, `REVISION_REQUESTED`, `REJECTED`); a separate Phase 4 Publisher claims `APPROVED` and enters `PUBLISHING`.
 
@@ -100,21 +100,12 @@ classDiagram
 
 ### 4. Automated Script Quality & Content Guardrails
 
-Before any generated script moves to the voice synthesis stage, it must pass five deterministic quality gates implemented in `src/qa/script_validator.py`:
+Before any generated script moves to voice synthesis, validate its selected format profile, approved ResearchPackage/ContentPlan, claim IDs and evidence, source freshness, sibling deliverable differentiation, glossary terms, pacing, banned content, rights references and media/fallback requirements. These deterministic checks do not establish factual truth; human review is still required.
 
-```mermaid
-graph TD
-    S[Generated Script JSON] --> Q1{Gate 1: Word Count Check<br/>115 <= words <= 130?}
-    Q1 -- Fail --> R1[REJECT: Pacing Error]
-    Q1 -- Pass --> Q2{Gate 2: Hook Duration Check<br/>Hook <= 12 words?}
-    Q2 -- Fail --> R2[REJECT: Weak / Slow Hook]
-    Q2 -- Pass --> Q3{Gate 3: Banned Clichés Check<br/>Zero banned phrases?}
-    Q3 -- Fail --> R3[REJECT: Cliché Detected]
-    Q3 -- Pass --> Q4{Gate 4: Blacklisted Debunked Lore Check<br/>Zero blacklisted claims?}
-    Q4 -- Fail --> R4[REJECT: Fact Check Failed]
-    Q4 -- Pass --> Q5{Gate 5: Media Rights Registry Check<br/>Every visual cue verified in registry?}
-    Q5 -- Fail --> R5[REJECT: Unverified Media Asset]
-    Q5 -- Pass --> PASS[PASS: Approved for Voice Synthesis]
+```text
+Approved ContentPlan -> format-specific script -> TTS/STT alignment -> canonical ASS captions
+                     -> rights-checked asset timeline -> FFmpeg render -> qc_report.json
+QC pass + all review artifacts ready -> PENDING_REVIEW -> explicit human decision
 ```
 
 #### 4.1. Banned Cliché List
@@ -136,18 +127,12 @@ The validator verifies that incoming scripts do not propagate known, debunked GT
 
 ### 5. Media Pipeline Assertions (Audio, Video, Containers)
 
-Every generated media artifact is inspected using automated FFprobe analysis:
+Every generated media artifact is inspected using `qc_report.json` and FFprobe/decode checks. Thresholds are profile-specific and measurable; editorial durations/resolutions/FPS remain configurable/TBD until approved and benchmarked.
 
-* **Audio Quality Criteria:**
-  - **Loudness:** Integrated loudness must measure $-14.0 \text{ LUFS} \pm 1.0 \text{ LUFS}$.
-  - **True Peak:** Maximum true peak $\le -1.0 \text{ dBTP}$ (prevents digital clipping).
-  - **Format:** Stereo 48.0 kHz, AAC or MP3 $\ge 192\text{ kbps}$.
-* **Video Quality Criteria:**
-  - **Resolution:** Exactly $1080 \times 1920$ pixels (Vertical 9:16 aspect ratio).
-  - **Frame Rate:** $60.0 \text{ FPS} \pm 0.1 \text{ FPS}$ (Smooth gameplay motion).
-  - **Duration:** Strictly between $35.0$ and $58.0$ seconds.
-  - **Codec:** H.264 (High Profile, level 4.2), YUV420p color space for universal mobile playback.
-  - **File Size:** Under $40\text{ MB}$ total.
+* **Audio Quality Criteria:** Loudness target/tolerance, true peak, channels, sample rate and codec/bitrate are validated against the selected profile. Initial mastering values remain configurable pending review; QC separately detects clipping and silence.
+* **Format-aware video checks:** aspect ratio and resolution match the selected profile (Shorts vertical/square; Long-form horizontal); codec, pixel format, FPS, full decode, duration target, safe zones and file limits match the versioned profile. Shorts technical eligibility is not the editorial target: standard square/vertical Shorts can be up to three minutes under current YouTube guidance. Exact project durations remain configurable.
+* **QC checks:** claim IDs/status and glossary; hook/title duplication; script-to-caption text and timing; pronunciation flags; clipping/silence; black/frozen frames; missing/expired rights assets; complete timeline or explicit approved no-media fallback; aspect ratio, codec and full media decode; profile-specific thumbnail, metadata and chapter requirements.
+* **Review gate:** Only a QC-passing job with `qc_report.json`, preview, script, cost report, metadata/chapters and thumbnail candidate may enter `PENDING_REVIEW`. QC is not a factual accuracy guarantee; human editorial and rights review remain mandatory.
 
 ---
 
@@ -160,7 +145,7 @@ Automated test scenarios simulate catastrophic operational failures:
 * **Verification:**
   1. The backend watchdog detects the dead task within 15 seconds.
   2. The job state is updated from `RENDERING` to `RECOVERING` (`recovery_attempts` incremented) and requeued.
-  3. Only staged partial files (`*.tmp-*`) in `%DATA_ROOT%\storage\workspaces\{job_id}\` are pruned. Valid checkpoints (`script.json`, `voice.mp3`, `captions.json`) keep their checksums.
+  3. Only staged partial files (`*.tmp-*`) in `%DATA_ROOT%\storage\workspaces\{job_id}\` are pruned. Valid script, voice-segment, alignment, ASS, timeline and chapter checkpoints retain their checksums.
   4. No grandchild process from the killed tree is still alive (checked with `tasklist /FI "PID eq <pid>"` for each recorded PID).
   5. The job restarts from the rendering stage without re-running scriptwriting or voiceover.
 
@@ -232,7 +217,7 @@ Additionally: `upload_session_uri` never appears in logs or `event_outbox`.
   - (b) Corrupt one byte of `voice.mp3`.
   - (c) Change the voiceover text without changing the file.
 * **Verification:**
-  - (a) After restart, voicing and rendering re-run. The old `voice.mp3`, `captions.json` and `master.mp4` are in `superseded\r1\` with `is_valid = 0` and are never reused.
+  - (a) After script revision, affected voice, alignment, ASS caption and render artifacts move to `superseded\r1\` with `is_valid = 0`; unaffected research/package artifacts are preserved.
   - (b) The checksum mismatch invalidates the checkpoint, and the stage re-runs.
   - (c) The `input_sha256` mismatch invalidates the checkpoint.
   - An unchanged, valid checkpoint is always reused, with zero repeated paid calls (assert on the mock ledger).
@@ -288,6 +273,22 @@ Additionally: `upload_session_uri` never appears in logs or `event_outbox`.
 * **Scenario:** Run the mock Telegram and YouTube clients with fake tokens (e.g. `bot123456:FAKE…`, generated in the test) at DEBUG log level. Raise an exception whose message includes a token. Refresh the OAuth token and kill the process during the token write.
 * **Verification:** No fake token string appears in any log file or `event_outbox` row. After the kill, `youtube_token.json` is either the complete old token or the complete new one, never truncated. `.gitignore` covers `.env`, `secrets/`, `*.db*` and `*.zip`, checked with `git check-ignore`.
 
+#### 6.17. ResearchPackage, Evidence Graph & ContentPlan Reuse
+* **Scenario:** Build one versioned package with multiple sources, claims and evidence locators; approve a plan containing one Long-form and multiple Shorts; expire a source/package; inject duplicate research usage and shared package charges.
+* **Verification:** Many-to-many links preserve provenance; stale package requires refresh/explicit exception; human approval is required before fan-out; package actual cost is settled once and any deliverable allocation is non-additive; sibling deliverables must have distinct angles/hooks.
+
+#### 6.18. Dual Format, Caption Builder & QC Gate
+* **Scenario:** Produce a mock Short and Long-form artifact under each profile. Provide STT transcript differences, pronunciation errors, invalid claim IDs, unsafe caption lines, bad aspect ratio, silent/clipped audio, black/frozen frames, missing rights records and a corrupted media stream.
+* **Verification:** Script text remains canonical in ASS; alignment/pronunciation differences are flagged; captions respect profile safe zones/styles; QC writes `qc_report.json`; every injected failure is reported; only passing jobs with preview/script/cost/metadata/thumbnail artifacts can enter `PENDING_REVIEW`.
+
+#### 6.19. Segmented Long-form Retry, Storage & Fair Scheduling
+* **Scenario:** Fail one chapter TTS/render, exhaust a reserved disk budget, hit a configured segment timeout, and run sustained Short/Long-form queues.
+* **Verification:** Only failed/changed chapters repeat; valid chapter checkpoints survive; disk/timeout failures are bounded and recoverable; both formats receive service under sustained load; Long-form cannot monopolize the heavy-media slot.
+
+#### 6.20. Asset Reuse, Thumbnail & Targeted Revision
+* **Scenario:** Reuse an eligible asset across deliverables, expire/revoke its rights, omit a timeline interval, reject a thumbnail, and request each revision type (`metadata_only`, `thumbnail_only`, `rerender`, `chapter_specific`, `script_revision`). Simulate YouTube processing before thumbnail attachment and a failed thumbnail readback.
+* **Verification:** Rights are checked at asset and usage level; coverage gap blocks render unless fallback is approved; thumbnail appears in the review package and is attached/read back only after processing; video insert is not repeated for thumbnail retry; unaffected upstream artifacts and costs are reused.
+
 ---
 
 ### 7. Phase 1 Reliability Test Checklist
@@ -296,20 +297,25 @@ The following must pass on the Windows 11 host before Phase 1 is accepted. Phase
 
 | # | Test | Section | Blocks Task |
 |---|---|---|---|
-| 1 | Process-tree kill & Job Object containment | §6.1, §6.4, §6.12 | `TSK-P1-DB-02` |
+| 1 | Process-tree kill & Job Object containment | §6.1, §6.4, §6.12 | `TSK-P1-HOST-10`, `TSK-P1-DB-02` |
 | 2 | Cross-process `BEGIN IMMEDIATE` stress + negative control | §6.2 | `TSK-P1-DB-02` |
 | 3 | Restart recovery + poison-job ceiling | §6.4, §6.5 | `TSK-P1-DB-02` |
 | 4 | Worker exception isolation | §6.6 | `TSK-P1-DB-02` |
 | 5 | Telegram duplicate/stale/unauthorized callbacks | §6.8 | `TSK-P1-TG-04` |
 | 6 | Checkpoint integrity & revision invalidation (mock media) | §6.9 | `TSK-P1-FS-03` |
-| 7 | Backup verify, rotation, restore | §6.10 | `TSK-P1-DB-02` |
+| 7 | Backup verify, off-device copy, rotation, restore | §6.10 | `TSK-P1-BCK-09` |
 | 8 | Atomic write & locked target | §6.11 | `TSK-P1-FS-03` |
 | 9 | Subprocess helper (loop, timeout, cancel, pipes, env, no shell) | §6.12 | `TSK-P1-ENG-01` |
 | 10 | Path validation & safe cleanup | §6.13 | `TSK-P1-FS-03` |
 | 11 | Single instance & DATA_ROOT validation | §6.14 | `TSK-P1-ENG-01` |
 | 12 | UTF-8 round-trip | §6.15 | `TSK-P1-ENG-01` |
 | 13 | Secrets redaction & atomic token write | §6.16 | `TSK-P1-ENG-01` |
-| 14 | Publish reconciliation (mock YouTube; harness built in P1, wired in P4) | §6.7 | `TSK-P4-PUB-01` |
+| 14 | Publish reconciliation (mock YouTube; harness built in P1, wired in P4) | §6.7, §6.20 | `TSK-P4-PUB-01` |
+| 15 | ResearchPackage/ContentPlan evidence and one-time shared cost | §6.17 | `TSK-P2-RPK-08`, `TSK-P2-PLAN-09` |
+| 16 | Both formats, canonical ASS captions and QC-before-review | §6.18 | `TSK-P3-CAP-07`, `TSK-P3-QC-11`, `TSK-P3-GATE-08` |
+| 17 | Long-form segment retries, disk limits and fair queue | §6.19 | `TSK-P3-SEG-14` |
+| 18 | Asset use, thumbnail reconciliation and targeted revisions | §6.20 | `TSK-P3-AST-09`, `TSK-P3-REV-12`, `TSK-P4-PUB-01` |
+| 19 | Windows host runtime, hydrated skills, fonts/libass and disk reservation | Host task / §6.11–§6.15, §6.19 | `TSK-P1-HOST-10` |
 
 
 ### 8. Reconciliation verification gates
@@ -319,5 +325,5 @@ The following must pass on the Windows 11 host before Phase 1 is accepted. Phase
 - **TTS quality:** At least three representative scripts, blinded outputs, human rubric set before review, results recorded for intelligibility, pronunciation, pacing, artifacting and preference. Test only one selected TTS candidate at MVP acceptance.
 - **STT:** Labeled audio fixture reports word timestamp/accuracy metrics, time, RAM and CPU/GPU configuration; compare local faster-whisper and Groq only during selection, then retain one production path.
 - **Rendering:** FFmpeg template outputs validated by ffprobe; benchmark repeated runs on named Windows host; no hard-coded timing pass threshold until measurements exist. Verify exact binary/build licensing record.
-- **Publishing:** `APPROVED` is distinct from `PUBLISHING`; test `videos.insert` ambiguous outcomes with exactly no blind second insert; all test uploads use explicit non-public privacy. `PUBLISHED` follows verified remote URL/status.
+- **Publishing:** `APPROVED` is distinct from `PUBLISHING`; test `videos.insert` ambiguous outcomes with exactly no blind second insert; all test uploads explicitly set `unlisted`. Thumbnail upload waits for processing and is read back; thumbnail retry never repeats video insertion. `PUBLISHED` follows verified video URL/status and thumbnail result.
 - **State register:** Exercise every allowed and forbidden transition in `ARCHITECTURE.md`, including terminal `REJECTED`/`CANCELLED`, version races, `PUBLISH_VERIFICATION_REQUIRED`, bounded recovery, and task lifecycle.

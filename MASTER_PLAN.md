@@ -13,11 +13,15 @@ The project operates under a strict dual-reality design:
 
 The initial benchmark is at least two quality videos per day, an empirical target only. It is neither guaranteed nor a phase gate. Report throughput and quality as measured evidence.
 
+**Both Shorts and Long-form are first-class MVP outputs.** Each job pins a versioned `shorts_v1` (9:16) or `longform_v1` (16:9) profile. An approved `ResearchPackage` and human-approved multi-deliverable `ContentPlan` can produce one Long-form video and multiple distinct Shorts, sharing evidence and actual research cost without duplicate research. Their scripts, captions, render profiles, QC, metadata, thumbnail requirements and cost measurements remain format-specific. Duration targets are configurable/TBD and distinct from platform eligibility.
+
+**Phase 0 approval is withheld** until the critical commercial-use rights basis for intended monetized GTA VI material is documented and reviewed. This is a release gate, not a claim that user-owned gameplay recordings automatically grant commercial rights.
+
 #### 1.1. GTA VI Release Timeline & Phased Content Strategy
 Rockstar Games has officially established the GTA VI release date as **November 19, 2026**. Content production is phased strategically around this milestone:
 * **Pre-Launch Strategy (Months leading up to Nov 19, 2026):** Focus on verified official Trailer breakdowns, official announcement analysis and evidence-linked lore; use manually supplied Rockstar Newswire URLs, and do not imply permission to commercially reuse Rockstar assets using the FTS5 Knowledge Base.
 * **Launch-Week Strategy (Nov 19 – Nov 26, 2026):** Rapid-fire coverage of official launch announcements, Day-1 feature highlights, performance settings, and verified Easter eggs.
-* **Post-Launch Workflow:** Direct intake and cataloging of **user-owned original gameplay recordings** into the Media Rights Registry, powering gameplay guides, mechanics deep-dives, and narrative analysis.
+* **Post-Launch Workflow:** Intake and cataloging of original gameplay recordings into reusable asset records, subject to a documented rights basis covering the specific commercial use and platform. Recording ownership alone does not establish rights to underlying Rockstar IP.
 * **Launch Readiness Invariant:** **The complete autonomous system with the 3D visual city is not promised or required to be fully deployed by the November 19, 2026 release date.** The engineering priority is to have the core headless pipeline (Phases 1–3) operational and verified, while full automation, social scaling, and the Babylon.js visual city mature progressively post-launch.
 
 ---
@@ -37,7 +41,7 @@ Every architectural and operational decision must satisfy these thirteen non-neg
 | **P-07** | **Safe Worker Isolation** | Parallel tasks execute in isolated application-level filesystem sandboxes (`storage/workspaces/{job_id}/`). Shared assets are strictly read-only. |
 | **P-08** | **Media Rights & Safe Assets** | No unverified fair-use loopholes (clip duration, zooms, overlays, or subtitles do NOT grant copyright immunity). All ingested B-roll and audio must be logged in a **Media Rights Registry** with verified rights basis. Prioritize original gameplay, licensed clips, and explicitly permitted material. |
 | **P-09** | **Intelligent Deduplication** | Automated hash checks, URL fingerprinting, and normalized keyword overlap cache research findings and block duplicate generation (vector cosine similarity deferred). |
-| **P-10** | **Granular Ledger Accounting** | Every task logs metered usage and financial costs to `cost_ledger`. Enforce $0.75 per-job, $1.50 rolling-24-hour, and $50.00 calendar-month caps including reservations. $0.50 per video is a measured target, not a hard cap. |
+| **P-10** | **Granular Ledger Accounting** | Ledger actuals/reservations by format, stage, ResearchPackage and deliverable. Shorts target $0.50 empirically and proposed cap $0.75/job; Long-form cap is a finite configured TBD until benchmark. Both share $1.50 rolling-24-hour and $50/month limits. |
 | **P-11** | **Bounded Fault Handling** | Requests use strict timeouts and bounded retries; budget circuit breakers block new paid work. Provider failover is deferred. |
 | **P-12** | **Human-in-the-Loop Gateway** | For the MVP, publishing requires explicit human sign-off via Telegram Bot with video previews and mandatory privacy selection (`unlisted`, `public`, `private`). Test uploads default to `unlisted`. |
 | **P-13** | **Phased Visual Decoupling** | Lifecycle events are recorded in an SQLite Event Outbox table from Phase 1. Real-time streaming (SSE) and the Babylon.js 3D Agent City are scheduled strictly for Phase 5. The core pipeline must be 100% operationally sound before visual rendering begins. |
@@ -91,39 +95,39 @@ graph TD
 * **Mission:** System governor, task dispatch, state coordination, and human-in-the-loop terminal.
 * **Responsibilities:**
   - Enforces the **canonical job state machine**: See the authoritative Job state register in [ARCHITECTURE.md](ARCHITECTURE.md): includes `PUBLISH_VERIFICATION_REQUIRED` and terminal `CANCELLED`.
-  - Enforces task states: `PENDING`, `RUNNING`, `COMPLETED`, `FAILED`, `SKIPPED`.
+  - Enforces task states: `PENDING`, `RUNNING`, `COMPLETED`, `FAILED`, `SKIPPED`, `CANCELLED`.
   - Controls the human review gateway via Telegram Bot. A review approval records the explicit privacy selection (`unlisted`, `public`, `private`) and ends in `APPROVED`; publishing begins separately in Phase 4.
-  - Enforces budget caps: rolling-24-hour cap **$1.50**, calendar-month cap **$50.00**, and per-job hard cap **$0.75**, including outstanding reservations; $0.50/video is a measured target only.
+  - Enforces format-aware finite per-job caps, including outstanding reservations; Shorts cap is proposed at **$0.75** and target **$0.50** empirically. Long-form cap is finite and configured before work (value TBD after benchmark). Both share **$1.50 rolling-24-hour** and **$50 calendar-month** production caps.
   - Persists all state transitions and lifecycle events into an **SQLite Event Outbox table** from Phase 1. Real-time streaming transport (SSE) is deferred to Phase 5.
 
 #### 3.2. Research Corporation (RC)
-* **Mission:** Continuous discovery, deduplication, and trend synthesis across GTA VI community hubs.
+* **Mission:** Compliant topic intake, deduplication, evidence research and ContentPlan preparation from authorized sources; source coverage is not represented as broad community trend measurement until implemented.
 * **Permitted MVP Sources:**
   - One official YouTube channel Atom feed as the first connector (validate endpoint behavior); manually supplied Rockstar Newswire URLs.
   - Permitted YouTube Data API metadata may be used only after current quota and OAuth review; no scraping or third-party caption downloading.
-  - User-owned original gameplay recordings ingested into the Media Rights Registry.
+  - Gameplay recordings ingested as reusable assets only after asset-level rights review; user recording does not itself confer commercial rights to game IP.
 * **Staged & Deferred Connectors:**
   - Reddit (OAuth and any required commercial agreement), Twitch, TikTok, Instagram, X, and GTAForums are deferred until compliant access is verified.
 * **Responsibilities:**
   - Cross-examines harvested claims against verified lore via SQLite FTS5 BM25 search (vector embeddings deferred).
-  - Maintains the **Media Rights Registry** for all ingested media clips (`source_url`, creator/rights holder, timestamps, asset owner, rights basis, permission evidence, allowed platforms, commercial-use status, expiry/restrictions and review status). No fair-use assumptions based on short clip length, zooms, or overlays.
-  - Formulates structured "Topic Pitches" ranked by viral potential and freshness.
+  - Maintains reusable asset-level rights records and per-deliverable asset usage. No fair-use assumptions based on short clip length, zooms, or overlays.
+  - Formulates versioned `ResearchPackage` evidence and a human-approved multi-deliverable `ContentPlan`.
 
 #### 3.3. Production Corporation (PC)
-* **Mission:** Programmatic translation of approved topic pitches into high-retention video files.
+* **Mission:** Programmatic production of both Shorts and Long-form from approved research and ContentPlans.
 * **Responsibilities:**
   - Uses one provider through a **configurable model catalog** (fields include provider, model ID, availability, verification date, pricing source/date). All values remain TBD until verified; unknown prices block paid calls.
-  - Uses configurable editorial pacing targets; initial numeric bounds are **TBD** until reviewed against measured voice speed.
+  - Uses versioned `shorts_v1` and `longform_v1` profiles with configurable editorial pacing and duration; numeric targets are **TBD** until review and host measurement.
   - Uses one selected TTS path; alternatives are deferred until operational need and terms/cost are verified.
   - Uses one selected STT path; accuracy, word-level timing, privacy, cost and runtime are measured before selection.
   - Uses FFmpeg with simple reusable templates as the only MVP renderer; advanced motion engines are deferred:
     - Verify the exact FFmpeg binary configuration and linked components; licensing obligations depend on the build.
-  - Performs final audio mixing, ducking, and -14 LUFS mastering via FFmpeg.
+  - Builds canonical script-derived ASS captions using STT timing/pronunciation checks; renders both formats through FFmpeg; runs QC before human review. Long-form uses chapter/segment checkpoints and fair render scheduling.
 
 #### 3.4. Distribution & Analytics Corporation (DA)
 * **Mission:** Controlled publishing, platform compliance, audience telemetry, and feedback loop closure.
 * **Responsibilities:**
-  - Prepares metadata (SEO titles, descriptions, hashtags, thumbnail selections).
+  - Prepares format-specific title, description, tags/category, disclosure fields, chapters, and generated/reviewed thumbnails before human production review.
   - Submits packages to human reviewers via Telegram Bot before transmission. Approval ends at `APPROVED`; Phase 4 alone starts publishing and enters `PUBLISHING`.
   - Uses YouTube-first publishing. Current OAuth, project verification, quota, and privacy behavior must be verified from official documentation before live uploads; until then publishing remains dry-run/manual. Explicit human approval and privacy choice are mandatory.
   - Analytics ingestion and feedback are optional post-MVP work; latency and access are not assumed and do not gate the production/cost trial.
@@ -137,10 +141,10 @@ The project is structured into six strictly gated phases:
 | Phase | Title | Focus & Core Milestones | Gating Condition to Proceed |
 |---|---|---|---|
 | **Phase 0** | **Architectural Blueprint** | Blueprint docs, ownership, dependency graph, and assumptions. | `TSK-P0-GATE-02`: all docs present; IDs unique; dependencies resolve; graph acyclic; gates measurable. |
-| **Phase 1** | **Core Engine & Deterministic Foundation** | SQLite state, dispatcher/workers, checkpoints, isolated workspaces, budget reservations/settlements, Telegram review. | `TSK-P1-GATE-08`: mock job reaches `APPROVED`; no publishing; concurrency caps and Windows recovery/isolation evidence pass. |
-| **Phase 2** | **Research & Knowledge Base** | One compliant connector, FTS5, dedup, claim verification, pitch validation, media rights. | `TSK-P2-GATE-07`: ten fixture-backed valid pitches; evidence traceability and rights rejection demonstrated. |
-| **Phase 3** | **Production Pipeline** | One configured AI provider, one TTS path, one renderer, local validation and measured host benchmark. | `TSK-P3-GATE-08`: synchronized test artifact passes integrity checks; benchmark reports actual host/OS/resources; cost and recovery evidence recorded. |
-| **Phase 4** | **YouTube-First Distribution & Operational Trial** | Human approval, idempotent YouTube publishing when verified, seven-day production/cost trial. | `TSK-P4-GATE-06`: reconciled ledger and trial evidence within configured caps; delayed analytics are reported separately. |
+| **Phase 1** | **Core Engine & Deterministic Foundation** | SQLite state, durable dispatcher, format-aware budget reservations, Windows host qualification/recovery and checkpoints. | `TSK-P1-GATE-08`: durable queue, bounded recovery, Windows host evidence and budget reservations pass; approval does not publish. |
+| **Phase 2** | **Research & Knowledge Base** | Compliant connectors, FTS5, dedup, verified versioned ResearchPackages, asset rights, valid multi-deliverable ContentPlans. | `TSK-P2-GATE-07`: evidence-backed packages and claims, rights checks, valid pitches and human-approved ContentPlans pass. |
+| **Phase 3** | **Shorts and Long-form Production** | Both format profiles; scripts, TTS/alignment, ASS captions, assets, segmented Long-form, FFmpeg rendering, thumbnails/metadata, QC. | `TSK-P3-GATE-08`: one QC-passing Short AND one QC-passing Long-form fixture, with Windows resource and recovery evidence. |
+| **Phase 4** | **YouTube-First Distribution & Operational Trial** | Human approval, rights-eligible idempotent publishing, thumbnail verification, seven-day production/cost trial. | `TSK-P4-GATE-06`: reconciled ledger and trial evidence within shared and format caps; analytics is not a dependency. |
 | **Phase 5** | **Babylon.js Agent City (Deferred)** | SSE, city scene, event-bound avatars. | `TSK-P5-GATE-04`: backend transitions demonstrably map to client states; idle backend yields no active avatar movement. |
 
 ---
@@ -150,10 +154,10 @@ The project is structured into six strictly gated phases:
 * **Initial MVP Production Target:** 2 approved videos per day (operational target to be validated through an end-to-end benchmark encompassing editing, rendering, and quality control).
 * **Target Audience Hypothesis:** US English-speaking gamers aged 18–34 (initial planning hypothesis, not verified audience analytics; subject to validation via Phase 4 telemetry).
 * **Turnaround Speed:** Measure topic-to-review time during Phase 3/4 on the named Windows host; no time guarantee is set before benchmarking.
-* **Target Unit Cost Hypothesis:** $0.50 per video is an empirical planning target, not a cap; all actual spend and reservations are governed by the $0.75/job, $1.50 rolling-24-hour, and $50 calendar-month limits in `COST_CONTROL.md`.
+* **Target Unit Cost Hypothesis:** $0.50 per completed Short is an empirical target; Shorts have a proposed $0.75/job cap. Long-form cap remains TBD after benchmarking but must be finite before paid calls. All formats share $1.50 rolling-24-hour and $50 calendar-month limits in `COST_CONTROL.md`.
 * **Operating Budget Governance:**
   - Daily Budget Cap: **$1.50/day** (also strictly clamped by $\text{remaining monthly budget} = \$50.00 - \text{month\_spend\_to\_date}$).
-  - Per-Job Hard Cap: **$0.75/job**.
+  - Shorts per-job cap: **$0.75/job proposed**; Long-form: finite cap required, value TBD pending benchmark.
   - Monthly Budget Cap: **$50.00/month**.
 
 ---
@@ -177,8 +181,8 @@ To navigate the complete Phase 0 Blueprint, refer to the following companion doc
 
 Development assistants (Codex, Claude Code, Gemini, and Antigravity if available) may work independently on development tasks. Their subscriptions are development spend and do not supply production credentials. Runtime MVP uses one provider and one model through the shared router, no automatic provider fallback.
 
-MVP stack: Python 3.11+, FastAPI, SQLite/SQLAlchemy, asyncio dispatcher/workers, one configured runtime AI provider/model, one selected TTS, one selected STT, FFmpeg, Telegram Bot API, YouTube Data API, Git, and Markdown skills/contracts. PostgreSQL, Redis, Make.com orchestration, Poe, extra providers, Remotion, HyperFrames, Reddit/Twitch/TikTok/Instagram, vector DB, Kubernetes and Babylon.js remain optional or deferred.
+MVP stack: Python 3.11+, FastAPI, SQLite/SQLAlchemy, asyncio dispatcher/workers, one configured runtime AI provider/model, one selected TTS, one selected STT, FFmpeg with required fonts/libass, deterministic Pillow graphics, Telegram Bot API, YouTube Data API, Git, and Markdown skills/contracts. PostgreSQL, Redis, Make.com orchestration, Poe, extra providers, additional social connectors, vector DB, Kubernetes and Babylon.js remain optional or deferred. FFmpeg is the sole MVP renderer.
 
-Every phase has entry/exit criteria in `TASKS.md`. Phase 1 requires dispatcher, durable queue, isolated worker lifecycle, budget reservations and recovery. Phase 2 requires traceable verified claims and valid pitches. Phase 3 requires a complete QC-passing video and measured Windows benchmark. Phase 4 requires human-approved safe publishing and verified upload outcomes; the seven-day cost/stability trial excludes delayed analytics. Phase 5 waits until the pipeline is functional and validates city states against backend events.
+Every phase has entry/exit criteria in `TASKS.md`. Phase 1 requires dispatcher, durable queue, Windows host qualification, budget reservations and recovery. Phase 2 requires versioned traceable ResearchPackages, eligible assets and human-approved ContentPlans. Phase 3 requires one QC-passing Short and Long-form fixture plus measured Windows benchmarks. Phase 4 requires human-approved safe publishing and verified video/thumbnail outcomes; the seven-day cost/stability trial excludes delayed analytics. Phase 5 waits until the pipeline is functional and validates city states against backend events.
 
 The Rockstar release date is officially November 19, 2026 (checked 2026-11-15); launch timing is context, not a delivery promise. See `RISKS_AND_ASSUMPTIONS.md` external fact register for dated sources and consequences.
