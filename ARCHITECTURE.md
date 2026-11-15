@@ -116,7 +116,7 @@ Job persistence is decoupled from in-memory task runners. With `synchronous = FU
 
    | State at crash | Recovery action |
    |---|---|
-   | `DRAFT_QUEUED`, `HOLD_BUDGET_EXCEEDED`, `PENDING_REVIEW`, `PUBLISH_VERIFICATION_REQUIRED` | Left in place. `PENDING_REVIEW` re-sends the review card only if `review_message_id` is NULL. `PUBLISH_VERIFICATION_REQUIRED` re-sends its alert. |
+   | `DRAFT_QUEUED`, `HOLD_BUDGET_EXCEEDED`, `HOLD_ELIGIBILITY_REVIEW`, `PENDING_REVIEW`, `PUBLISH_VERIFICATION_REQUIRED` | Left in place; `DRAFT_QUEUED` re-runs the eligibility guard when next claimed. `PENDING_REVIEW` re-sends the review card only if `review_message_id` is NULL. `PUBLISH_VERIFICATION_REQUIRED` re-sends its alert. |
    | `RESEARCHING`, `SCRIPTING`, `VOICING`, `CAPTIONING`, `ASSET_SELECTION`, `RENDERING`, `METADATA`, `QC`, `RECOVERING` | Counts as a bounded recovery attempt, then resumes from the last **valid** checkpoint (§2.2.3). |
    | `APPROVED` | No upload has started. Safe to remain eligible for Publisher claim; only Publisher transitions it to `PUBLISHING`. |
    | `PUBLISHING` | **Never** retried automatically. Compare-and-set to `PUBLISH_VERIFICATION_REQUIRED`, then reconcile (§2.2.2). |
@@ -128,6 +128,7 @@ Job persistence is decoupled from in-memory task runners. With `synchronous = FU
 
 ##### 2.2.2. Publishing Idempotency & Upload Reconciliation
 `videos.insert` is **not idempotent**: repeating it creates a second YouTube video and consumes another call from the separate current upload-call bucket; verify its live limit before operation. The publishing protocol is therefore:
+0. **Final eligibility and rights check before any bytes.** In the same `BEGIN IMMEDIATE` transaction as the `APPROVED → PUBLISHING` claim, the Publisher re-runs the eligibility guard (§2.4) and checks every `asset_usage` row of the deliverable's current revision against its `media_assets` record: `review_status` is active and verified (not revoked and not `RIGHTS_REVIEW_REQUIRED`), `expires_at` is NULL or later than now, `allowed_platforms` includes YouTube, and `commercial_use_status` covers the approved use. Rights references in the pinned ResearchPackage are re-checked the same way. Any failure commits `APPROVED → HOLD_ELIGIBILITY_REVIEW` instead, records the failing asset IDs and reason, and sends a Telegram alert; no marker is created, no upload session is opened and nothing is retried automatically. After human resolution the job returns to `PENDING_REVIEW` for fresh approval (or to the earliest affected stage if an asset is replaced).
 1. **Marker before bytes.** The Publisher claim transition `APPROVED → PUBLISHING` generates `publish_marker = "cf:{job_id}:{uuid4}"` and stores it in `jobs` in the same transaction. The marker is embedded in the video description (final line) and as a private tag, so the upload can be found later.
 2. **Resumable upload only.** Uploads use the YouTube resumable upload protocol. The session URI is persisted to `jobs.upload_session_uri` (treated as a secret; never logged) **before** the first byte is sent, and `upload_bytes_confirmed` is updated as chunks are acknowledged.
 3. **On upload success,** record the response `video_id` and verify remote status/URL. Wait until processing succeeds, then call `thumbnails.set` for the approved thumbnail and verify the applied result. Commit `PUBLISHING → PUBLISHED` only after both video and thumbnail outcomes are verified. If thumbnail application is temporarily unavailable, retain the video ID and resume only thumbnail verification; never issue another video insert.
@@ -147,7 +148,7 @@ A checkpoint manifest records input hash, output checksum, revision, artifact lo
 
 Dependency chain: approved `ResearchPackage` + `ContentPlan` → format-specific script/outline → voice segments → canonical captions (ASS) + asset timeline → render segments/final video → metadata/thumbnail package → QC report → review preview. Every artifact stores hashes of actual upstream inputs; targeted revisions invalidate only descendants of changed inputs.
 
-**Reusable research:** `ResearchPackage` versions connect many-to-many to source snapshots, atomic claims, and claim-evidence records. They store source URL, retrieval time, normalized content hash, permitted snapshot location, source locator/timestamp, verification status, rights references, freshness TTL, and provenance. Snapshot retention follows source terms. A human-approved `ContentPlan` references one package version and describes multiple independent deliverables (format, angle, claims, hook and intended viewer value). Shared research cost is charged once to the package, with transparent non-additive allocation to outputs.
+**Reusable research:** `ResearchPackage` versions connect many-to-many to source snapshots, atomic claims, and claim-evidence records. They store source URL, retrieval time, normalized content hash, permitted snapshot location, source locator/timestamp, verification status, rights references, freshness TTL, and provenance. Snapshot retention follows source terms. A human-approved `ContentPlan` references one package version and describes multiple independent deliverables (format, angle, claims, hook and intended viewer value). Shared research cost is charged once to the package, with transparent non-additive allocation to outputs. Package and plan lifecycle statuses and the production admission guard are defined in §2.4 ("ResearchPackage & ContentPlan Status Register" and "Production Admission & Eligibility Guard").
 
 **Format profiles:** Versioned `shorts_v1` (9:16) and `longform_v1` (16:9) profiles define resolution, configurable editorial duration target, script structure and pacing, subtitle layout/safe zones, audio settings, FPS/encoding, thumbnail/metadata requirements, QC thresholds, finite cost ceiling and stage timeouts. Technical Shorts eligibility is separate from editorial target; 58 seconds is not a platform ceiling. Long-form targets remain configurable/TBD. Paid Long-form work is blocked until a finite per-job cap is configured.
 
@@ -219,7 +220,9 @@ erDiagram
         string content_format
         string profile_version
         string research_package_id FK
+        int package_version
         string content_plan_id FK
+        int plan_version
         string deliverable_id FK
         string current_state
         int state_version
@@ -303,6 +306,10 @@ erDiagram
         string topic_id FK
         int version
         string status
+        string status_reason
+        int status_version
+        string approved_by
+        datetime approved_at
         datetime retrieved_at
         int freshness_ttl_seconds
         datetime freshness_expires_at
@@ -340,7 +347,10 @@ erDiagram
         string content_plan_id PK
         string research_package_id FK
         int package_version
-        string approval_status
+        int version
+        string status
+        string status_reason
+        int status_version
         string approved_by
         datetime approved_at
     }
@@ -390,17 +400,17 @@ erDiagram
 
 | Status | Meaning / setter | Allowed incoming transitions | Allowed outgoing transitions | Failure / recovery |
 |---|---|---|---|---|
-| `DRAFT_QUEUED` | Intake service creates; Governor/Dispatcher queues and claims | new intake, released budget hold | `RESEARCHING`, `HOLD_BUDGET_EXCEEDED`, `CANCELLED` | Durable queue; no duplicate claim |
-| `RESEARCHING` | Dispatcher sets; Research worker executes | `DRAFT_QUEUED`, `RECOVERING` | `SCRIPTING`, `FAILED`, `RECOVERING`, `HOLD_BUDGET_EXCEEDED`, `CANCELLED` | Resume valid checkpoint, bounded attempts |
-| `SCRIPTING` | Dispatcher sets; Production worker executes | `RESEARCHING`, `RECOVERING`, `REVISION_REQUESTED` | `VOICING`, `FAILED`, `RECOVERING`, `HOLD_BUDGET_EXCEEDED`, `CANCELLED` | Resume or fail after limit |
-| `VOICING` | Dispatcher sets; Audio worker executes | `SCRIPTING`, `RECOVERING`, `REVISION_REQUESTED` | `CAPTIONING`, `FAILED`, `RECOVERING`, `HOLD_BUDGET_EXCEEDED`, `CANCELLED` | Resume only hash-valid artifacts |
-| `CAPTIONING` | Dispatcher sets; Caption Builder executes | `VOICING`, `RECOVERING`, `REVISION_REQUESTED` | `ASSET_SELECTION`, `FAILED`, `RECOVERING`, `HOLD_BUDGET_EXCEEDED`, `CANCELLED` | Script text remains canonical |
-| `ASSET_SELECTION` | Dispatcher sets; Asset Selector executes | `CAPTIONING`, `RECOVERING`, `REVISION_REQUESTED` | `RENDERING`, `FAILED`, `RECOVERING`, `HOLD_BUDGET_EXCEEDED`, `CANCELLED` | Resume validated timeline or approved no-media fallback |
-| `RENDERING` | Dispatcher sets; FFmpeg worker executes | `ASSET_SELECTION`, `RECOVERING`, `REVISION_REQUESTED` | `METADATA`, `FAILED`, `RECOVERING`, `HOLD_BUDGET_EXCEEDED`, `CANCELLED` | Resume last valid segment checkpoint |
-| `METADATA` | Dispatcher sets; metadata/thumbnail worker executes | `RENDERING`, `RECOVERING`, `REVISION_REQUESTED` | `QC`, `FAILED`, `RECOVERING`, `HOLD_BUDGET_EXCEEDED`, `CANCELLED` | Reuse unaffected script/render; present candidate for human review |
-| `QC` | Dispatcher sets; QC worker executes | `METADATA`, `RECOVERING` | `PENDING_REVIEW`, `FAILED`, `RECOVERING`, `HOLD_BUDGET_EXCEEDED`, `CANCELLED` | Pass requires report and complete review materials |
-| `PENDING_REVIEW` | QC-passing job; Review Gate presents | `QC` | `APPROVED`, `REVISION_REQUESTED`, `REJECTED`, `CANCELLED` | Re-send only if no stored review message |
-| `APPROVED` | Authorized admin callback via Review Gate sets | `PENDING_REVIEW` | `PUBLISHING`, `CANCELLED` | No upload until Publisher claims |
+| `DRAFT_QUEUED` | Created **only** by the production admission transaction for one deliverable of an `APPROVED` ContentPlan whose pinned ResearchPackage version is `APPROVED` and fresh (see Production Admission & Eligibility Guard); Governor/Dispatcher queues and claims. Topic intake and research never create jobs. | admission, released budget hold, released eligibility hold | `RESEARCHING`, `HOLD_BUDGET_EXCEEDED`, `HOLD_ELIGIBILITY_REVIEW`, `CANCELLED` | Durable queue; no duplicate claim; one job per deliverable revision |
+| `RESEARCHING` | Dispatcher sets; evidence-binding step (no paid calls): copies the pinned package claim set and evidence references into the job workspace and re-checks eligibility. Package research itself runs before admission, outside the job FSM. | `DRAFT_QUEUED`, `RECOVERING` | `SCRIPTING`, `FAILED`, `RECOVERING`, `HOLD_ELIGIBILITY_REVIEW`, `CANCELLED` | Resume valid checkpoint, bounded attempts; any paid reservation attempt here is rejected |
+| `SCRIPTING` | Dispatcher sets; Production worker executes | `RESEARCHING`, `RECOVERING`, `REVISION_REQUESTED` | `VOICING`, `FAILED`, `RECOVERING`, `HOLD_BUDGET_EXCEEDED`, `HOLD_ELIGIBILITY_REVIEW`, `CANCELLED` | Resume or fail after limit |
+| `VOICING` | Dispatcher sets; Audio worker executes | `SCRIPTING`, `RECOVERING`, `REVISION_REQUESTED` | `CAPTIONING`, `FAILED`, `RECOVERING`, `HOLD_BUDGET_EXCEEDED`, `HOLD_ELIGIBILITY_REVIEW`, `CANCELLED` | Resume only hash-valid artifacts |
+| `CAPTIONING` | Dispatcher sets; Caption Builder executes | `VOICING`, `RECOVERING`, `REVISION_REQUESTED` | `ASSET_SELECTION`, `FAILED`, `RECOVERING`, `HOLD_BUDGET_EXCEEDED`, `HOLD_ELIGIBILITY_REVIEW`, `CANCELLED` | Script text remains canonical |
+| `ASSET_SELECTION` | Dispatcher sets; Asset Selector executes | `CAPTIONING`, `RECOVERING`, `REVISION_REQUESTED` | `RENDERING`, `FAILED`, `RECOVERING`, `HOLD_BUDGET_EXCEEDED`, `HOLD_ELIGIBILITY_REVIEW`, `CANCELLED` | Resume validated timeline or approved no-media fallback |
+| `RENDERING` | Dispatcher sets; FFmpeg worker executes | `ASSET_SELECTION`, `RECOVERING`, `REVISION_REQUESTED` | `METADATA`, `FAILED`, `RECOVERING`, `HOLD_BUDGET_EXCEEDED`, `HOLD_ELIGIBILITY_REVIEW`, `CANCELLED` | Resume last valid segment checkpoint |
+| `METADATA` | Dispatcher sets; metadata/thumbnail worker executes | `RENDERING`, `RECOVERING`, `REVISION_REQUESTED` | `QC`, `FAILED`, `RECOVERING`, `HOLD_BUDGET_EXCEEDED`, `HOLD_ELIGIBILITY_REVIEW`, `CANCELLED` | Reuse unaffected script/render; present candidate for human review |
+| `QC` | Dispatcher sets; QC worker executes | `METADATA`, `RECOVERING` | `PENDING_REVIEW`, `FAILED`, `RECOVERING`, `HOLD_BUDGET_EXCEEDED`, `HOLD_ELIGIBILITY_REVIEW`, `CANCELLED` | Pass requires report and complete review materials |
+| `PENDING_REVIEW` | QC-passing job; Review Gate presents | `QC`, `HOLD_ELIGIBILITY_REVIEW` | `APPROVED`, `REVISION_REQUESTED`, `REJECTED`, `HOLD_ELIGIBILITY_REVIEW`, `CANCELLED` | Re-send only if no stored review message; approval callback re-checks eligibility in the same transaction |
+| `APPROVED` | Authorized admin callback via Review Gate sets | `PENDING_REVIEW`, `PUBLISH_VERIFICATION_REQUIRED` | `PUBLISHING`, `HOLD_ELIGIBILITY_REVIEW`, `CANCELLED` | No upload until Publisher claims; the claim runs the pre-upload eligibility and rights check (§2.2.2 step 0) |
 | `PUBLISHING` | Publisher sets when it starts one resumable upload attempt | `APPROVED` | `PUBLISHED`, `PUBLISH_VERIFICATION_REQUIRED`, `FAILED` only if failure is proven before upload | Never auto-retry insert; any ambiguous result requires reconciliation |
 | `PUBLISH_VERIFICATION_REQUIRED` | Publisher/recovery sets; Review Gate requests human resolution | `PUBLISHING` | `PUBLISHED`, `APPROVED`, `REJECTED`, `CANCELLED` | Human confirms URL, confirms no upload then re-approves retry, or abandons |
 | `PUBLISHED` | Publisher sets only after remote verification | `PUBLISHING`, `PUBLISH_VERIFICATION_REQUIRED` | terminal | Immutable terminal record |
@@ -410,8 +420,33 @@ erDiagram
 | `FAILED` | Worker/Dispatcher sets after nonrecoverable failure or exhausted retry limit | active stage, `RECOVERING` | terminal; explicit human repair may create a new job | No implicit retry |
 | `RECOVERING` | Governor/recovery supervisor sets during startup or in-run worker-loss reconciliation | interrupted active state | valid prior stage or `FAILED`; `PUBLISHING` resolves to verification state | Increment attempt before resume; never recover by pretending upload absent |
 | `HOLD_BUDGET_EXCEEDED` | Budget Governor sets when reservation cannot pass caps | queued/active pre-publication work | prior eligible stage after audited budget release, `CANCELLED`, `FAILED` | Preserve checkpoint; exclude elapsed holds from attempt count |
+| `HOLD_ELIGIBILITY_REVIEW` | Governor, Budget Governor, Review Gate or Publisher sets when the eligibility guard fails: plan or package not `APPROVED`/fresh, or (before upload) any used asset is invalid, expired, revoked, in rights review or not cleared for the platform/use | `DRAFT_QUEUED`, `RESEARCHING`, `SCRIPTING`, `VOICING`, `CAPTIONING`, `ASSET_SELECTION`, `RENDERING`, `METADATA`, `QC`, `PENDING_REVIEW`, `APPROVED` | Held stage after eligibility is restored and re-verified (a job held at `PENDING_REVIEW` or `APPROVED` returns to `PENDING_REVIEW` for fresh human approval); earliest affected stage after an authorized rebind to a newly approved plan/package version or asset replacement (revision invalidation applies); `CANCELLED` | Human resolution via authorized Telegram callback only; no paid call, no upload and no automatic retry while held; checkpoints preserved; elapsed hold excluded from attempt count |
 
 Every transition is a `BEGIN IMMEDIATE` compare-and-set on `(current_state, state_version)` and appends one outbox event in the same transaction. `PENDING_REVIEW` requires QC pass plus video, script, cost, metadata, chapters when relevant, and a thumbnail candidate ready for human review. Approval ends at `APPROVED`; only the Phase 4 Publisher moves to `PUBLISHING`. `PUBLISHED` follows verified video and thumbnail outcomes. `REJECTED` and `CANCELLED` are terminal.
+
+##### ResearchPackage & ContentPlan Status Register
+
+Both entities use the same five statuses. Each package version and plan version is an immutable row; edits create a new version. Status changes are `BEGIN IMMEDIATE` compare-and-set writes on `(status, status_version)` with one outbox event, and dependent plan statuses are updated in the same transaction as the package change.
+
+| Status | ResearchPackage meaning | ContentPlan meaning | Allowed outgoing |
+|---|---|---|---|
+| `DRAFT` | Being assembled/verified by Research; package-level research spend (C1, attributed to `research_package_id`) is allowed | Being built from one `APPROVED` package version; no production jobs | `APPROVED`, `REVOKED` |
+| `APPROVED` | Authorized human approval after verification, with no unresolved critical claim; evidence frozen | Authorized human approval (Telegram callback) while its pinned package version is `APPROVED` and fresh, checked in the same transaction; deliverables become admissible | `STALE`, `SUPERSEDED`, `REVOKED` |
+| `STALE` | Freshness TTL expired, a source content hash changed, a claim was invalidated, or a refresh was requested | Its package became `STALE`/`SUPERSEDED`, or a plan revision was requested; ineligible immediately | `APPROVED` (package: only by recorded human freshness exception with a new expiry; plan: only by human re-approval while its package is `APPROVED` and fresh), `SUPERSEDED`, `REVOKED` |
+| `SUPERSEDED` | A newer version of this package was approved (terminal; retained for audit) | A newer version of this plan was approved (terminal; retained) | terminal |
+| `REVOKED` | Evidence or rights withdrawn (terminal; retained); dependent plans become `REVOKED` | Approval withdrawn, or its package was revoked (terminal; retained) | terminal |
+
+`DRAFT`, `STALE`, `SUPERSEDED` and `REVOKED` are all ineligible for production. Job-level targeted revisions (`metadata_only` … `script_revision`) do not change plan status; a change to a deliverable's format, angle or claim set is a plan revision and requires a new approved plan version.
+
+##### Production Admission & Eligibility Guard
+
+Research and preparation (source intake, claim verification, package assembly, plan drafting) run at package/plan level before any job exists and are charged to the package. Expensive production (C2–C8) happens only inside jobs. One guard function is evaluated inside the same `BEGIN IMMEDIATE` transaction as each of these writes, so a concurrent status change cannot slip between check and write:
+1. **Admission:** creating a `DRAFT_QUEUED` job for a deliverable. Requires the plan version `APPROVED`, its pinned package version `APPROVED`, `now < freshness_expires_at` (an expired package is marked `STALE` in the same transaction and admission fails), and no existing non-terminal job for that deliverable revision. The job pins `research_package_id`, `package_version`, `content_plan_id` and `plan_version`. There is no other job-creation path.
+2. **Every stage transition** from `DRAFT_QUEUED` through `QC`, and the `PENDING_REVIEW → APPROVED` approval callback.
+3. **Every paid production reservation** by the Budget Governor (COST_CONTROL §2). Because every paid call requires a reservation, no paid production can bypass the approved-plan requirement.
+4. **The Publisher claim `APPROVED → PUBLISHING`**, together with the asset rights re-check (§2.2.2 step 0).
+
+On failure the job moves to `HOLD_ELIGIBILITY_REVIEW` with the reason; a reservation is refused. An in-flight call that already holds a reservation may finish and settle, and its output is checkpointed, but the job cannot advance. A held job resumes only after an authorized human action: re-approval of the same plan/package version (stale cases only), or rebinding to a newly approved version, which changes the pinned research input hash so revision invalidation (§2.2.3) re-runs only affected stages.
 
 ##### Canonical Task Status Register
 
@@ -476,6 +511,7 @@ To guarantee zero accidental file collisions across parallel workers, the storag
 * The path is not inside any of the `%OneDrive%`, `%OneDriveConsumer%` or `%OneDriveCommercial%` directories, and not inside the repository.
 * The volume is NTFS (needed for hard links and reliable locking), checked with `ctypes` `GetVolumeInformationW`.
 * At least the configured global minimum is free, checked with `shutil.disk_usage`; each render additionally reserves its measured profile-specific scratch/output disk requirement. The default minimum is not a guarantee that a Long-form job fits.
+* **Required host limits fail closed.** The settings loader treats the global free-space floor, `MAX_RECOVERY_ATTEMPTS`, worker/heavy-media concurrency, and each enabled profile's stage timeouts and disk reservation as required, finite, positive values. A missing, zero, negative, non-numeric or unbounded value refuses startup for global limits, and disables dispatch for the affected profile (its jobs stay queued) for profile limits. Values come from host measurements recorded by `TSK-P1-HOST-10`; this document sets no unmeasured numeric threshold. A disk reservation that cannot be satisfied at dispatch leaves the job queued rather than starting the stage.
 
 The repository's versioned `skills/` files are required local inputs. Startup checks that the configured skills are present, readable and hydrated; workers do not trigger cloud retrieval or accept placeholder files during a job. Keep the checkout locally available even when the repository's parent folder is OneDrive-managed.
 
@@ -571,6 +607,7 @@ sequenceDiagram
     CHQ->>RC: Research authorized sources
     RC->>RC: Build versioned ResearchPackage and evidence graph
     RC-->>CHQ: Human-approved ContentPlan with Shorts/Long-form deliverables
+    CHQ->>CHQ: Admission guard: one job per deliverable only if plan and fresh package are APPROVED
     CHQ->>MR: Generate profile-specific script or Long-form outline
     MR-->>CHQ: Script with claim IDs and scenes/chapters
     CHQ->>TTS: Synthesize voice by segment
@@ -582,7 +619,7 @@ sequenceDiagram
     CHQ->>CHQ: QC stage writes qc_report.json
     CHQ->>TG: Send preview, script, QC, costs, metadata and thumbnail
     TG-->>CHQ: Admin reviews and explicitly approves with privacy choice
-    CHQ->>CHQ: Conditional transition APPROVED -> PUBLISHING (+ publish_marker)
+    CHQ->>CHQ: Re-check eligibility and asset rights/expiry, then conditional transition APPROVED -> PUBLISHING (+ publish_marker)
     CHQ->>YT: Explicit privacy + resumable video upload
     YT-->>CHQ: Wait for processing, then upload and verify thumbnail
     CHQ->>CHQ: Transition to PUBLISHED after video/thumbnail verification

@@ -15,7 +15,7 @@ The initial benchmark is at least two quality videos per day, an empirical targe
 
 **Both Shorts and Long-form are first-class MVP outputs.** Each job pins a versioned `shorts_v1` (9:16) or `longform_v1` (16:9) profile. An approved `ResearchPackage` and human-approved multi-deliverable `ContentPlan` can produce one Long-form video and multiple distinct Shorts, sharing evidence and actual research cost without duplicate research. Their scripts, captions, render profiles, QC, metadata, thumbnail requirements and cost measurements remain format-specific. Duration targets are configurable/TBD and distinct from platform eligibility.
 
-**Phase 0 approval is withheld** until the critical commercial-use rights basis for intended monetized GTA VI material is documented and reviewed. This is a release gate, not a claim that user-owned gameplay recordings automatically grant commercial rights.
+**Commercial production and publishing approval is withheld** until the critical commercial-use rights basis for intended monetized GTA VI material is documented and reviewed. Phase 0 approves the technical architecture only and permits restricted engineering with synthetic/mock data; it grants no copyright, licence or commercial permission. Until resolved, the blocker prevents rendering Rockstar or commercially uncleared assets, commercial GTA VI production and live publishing of GTA VI material. User-owned gameplay recordings do not automatically grant commercial rights.
 
 #### 1.1. GTA VI Release Timeline & Phased Content Strategy
 Rockstar Games has officially established the GTA VI release date as **November 19, 2026**. Content production is phased strategically around this milestone:

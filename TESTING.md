@@ -264,6 +264,7 @@ Additionally: `upload_session_uri` never appears in logs or `event_outbox`.
   - **(a) Second instance:** A second backend instance exits non-zero within 2s with a "lock held" message, and the first keeps running.
   - **(b) Stale lock after kill:** After the first instance is hard-killed, a new one starts (the OS released the lock).
   - **(c) Invalid DATA_ROOT:** A `DATA_ROOT` inside OneDrive, a UNC/network path when unsupported, or inside the repo makes startup refuse with a specific error. Non-ASCII paths and length limits are accepted unless an observed Windows/tool constraint justifies a specific limit.
+  - **(d) Fail-closed host limits:** With the free-space floor, `MAX_RECOVERY_ATTEMPTS` or worker concurrency missing, zero, negative, non-numeric or unbounded, startup refuses with a specific error. With one profile's stage timeout or disk reservation missing/invalid, startup succeeds but dispatch for that profile is disabled and its jobs stay queued; the other profile still runs. A disk reservation that cannot be met leaves the job queued without starting the stage.
 
 #### 6.15. UTF-8 Round-Trip Test
 * **Scenario:** Run a script containing curly quotes, an em dash, emoji and `é` through script JSON, the props file, the mock TTS/Whisper captions, and the subprocess log decode, with the process started **without** `PYTHONUTF8`.
@@ -287,7 +288,15 @@ Additionally: `upload_session_uri` never appears in logs or `event_outbox`.
 
 #### 6.20. Asset Reuse, Thumbnail & Targeted Revision
 * **Scenario:** Reuse an eligible asset across deliverables, expire/revoke its rights, omit a timeline interval, reject a thumbnail, and request each revision type (`metadata_only`, `thumbnail_only`, `rerender`, `chapter_specific`, `script_revision`). Simulate YouTube processing before thumbnail attachment and a failed thumbnail readback.
-* **Verification:** Rights are checked at asset and usage level; coverage gap blocks render unless fallback is approved; thumbnail appears in the review package and is attached/read back only after processing; video insert is not repeated for thumbnail retry; unaffected upstream artifacts and costs are reused.
+* **Verification:** Rights are checked at asset and usage level; coverage gap blocks render unless fallback is approved; thumbnail appears in the review package and is attached/read back only after processing; video insert is not repeated for thumbnail retry; unaffected upstream artifacts and costs are reused. Each revision type invalidates exactly the artifacts whose recorded input hashes changed and restarts at the stage defined in ARCHITECTURE §2.2.3; no paid call is repeated for an unchanged input.
+
+#### 6.21. Production Admission & Plan/Package Eligibility
+* **Scenario:** Using synthetic package/plan rows in Phase 1 (real Phase 2 records later), attempt job admission from plans in `DRAFT`, `STALE`, `SUPERSEDED` and `REVOKED`, from an `APPROVED` plan whose package is `STALE`/`REVOKED` or past `freshness_expires_at`, and twice for the same deliverable revision. Then admit a valid job and, while it is mid-pipeline, (a) revoke the plan, (b) let the package TTL expire, (c) request a plan revision, and (d) race a revocation against a stage transition and against a production reservation. Finally re-approve or rebind and resume.
+* **Verification:** Every invalid admission is refused with no job row, no reservation and no outbox event except the refusal audit; the duplicate admission is refused. Mid-pipeline, the next stage transition, approval callback or production reservation moves the job to `HOLD_ELIGIBILITY_REVIEW` and no further paid reservation succeeds; an in-flight reserved call settles and is checkpointed but does not advance the job. Under each race exactly one compare-and-set commits and the guard observes the committed status. `RESEARCHING` makes no paid reservation. Package research cost is booked once to the package. Re-approval resumes at the held stage; rebind to a new version re-runs only stages whose pinned research input hash changed.
+
+#### 6.22. Pre-Upload Rights & Expiry Re-check (mock YouTube)
+* **Scenario:** For an `APPROVED` job, before the Publisher claim: expire one used asset, revoke another, move one to `RIGHTS_REVIEW_REQUIRED`, remove YouTube from one asset's `allowed_platforms`, downgrade one `commercial_use_status`, and revoke the pinned plan. Run each case separately and also one passing case.
+* **Verification:** Each failing case commits `APPROVED → HOLD_ELIGIBILITY_REVIEW` with the failing asset IDs/reason and a Telegram alert; no `publish_marker`, upload session or `videos.insert` call occurs; nothing is retried automatically; resolution returns the job to `PENDING_REVIEW` for fresh approval. The passing case proceeds to `PUBLISHING`.
 
 ---
 
@@ -316,6 +325,9 @@ The following must pass on the Windows 11 host before Phase 1 is accepted. Phase
 | 17 | Long-form segment retries, disk limits and fair queue | §6.19 | `TSK-P3-SEG-14` |
 | 18 | Asset use, thumbnail reconciliation and targeted revisions | §6.20 | `TSK-P3-AST-09`, `TSK-P3-REV-12`, `TSK-P4-PUB-01` |
 | 19 | Windows host runtime, hydrated skills, fonts/libass and disk reservation | Host task / §6.11–§6.15, §6.19 | `TSK-P1-HOST-10` |
+| 20 | Production admission and plan/package eligibility guard (synthetic rows in P1) | §6.21 | `TSK-P1-DB-02`, `TSK-P1-BUD-06`, `TSK-P1-GATE-08`, `TSK-P2-PLAN-09` |
+| 21 | Fail-closed host limit configuration | §6.14 | `TSK-P1-ENG-01`, `TSK-P1-HOST-10` |
+| 22 | Pre-upload rights and expiry re-check (mock YouTube) | §6.22 | `TSK-P4-PUB-01` |
 
 
 ### 8. Reconciliation verification gates
