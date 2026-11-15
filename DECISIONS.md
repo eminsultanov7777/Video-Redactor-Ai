@@ -28,7 +28,7 @@ This document formalizes every major architectural, technical, and operational d
 #### ADR-001: Core Backend Framework — Python 3.11+ and FastAPI
 
 * **Status:** **APPROVED**
-* **Context:** The system requires an asynchronous, highly maintainable central backend capable of coordinating scrapers, executing AI Model Router queries, running mathematical heuristics, invoking CLI tools (FFmpeg, Whisper), and serving WebSocket event streams.
+* **Context:** The system requires an asynchronous, highly maintainable central backend capable of coordinating scrapers, executing AI Model Router queries, running mathematical heuristics, invoking CLI tools (FFmpeg, Whisper), and serving SSE event streams (Phase 5 only).
 * **Considered Alternatives:**
   1. *Node.js (NestJS / Express):* Excellent async I/O, native JavaScript for Remotion integration, but weaker for local data analysis, machine learning libraries, and media processing bindings.
   2. *Go (Golang):* Exceptional performance and minimal memory footprint, but slower development iteration speed for rapid prompt tuning and lacks native Whisper/PyTorch ecosystems.

@@ -9,7 +9,7 @@ Artificial Intelligence in the GTA VI Content Factory is treated as a **speciali
 
 The AI operational philosophy is built on five core tenets:
 1. **Deterministic Precedence:** If a problem can be solved with Python string manipulation, regular expressions, SQLite FTS5 queries, or math heuristics, **no LLM will be invoked.**
-2. **Strict Runtime vs Developer Tool Boundary:** IDE authoring tools (Antigravity, Codex, Claude Code) are restricted to development. Runtime production AI is strictly executed through isolated HTTP client drivers within the `AIModelRouter`.
+2. **Strict Runtime vs Developer Tool Boundary:** IDE authoring tools (Antigravity, Codex, Claude Code) are **developer-time only and are EXCLUDED from the runtime AI infrastructure**. They must never be invoked as part of automated production pipelines. Runtime production AI is strictly executed through isolated HTTP client drivers within the `AIModelRouter`.
 3. **Four-Tier Model Routing:** Tasks are classified into tiers. A \$0.001 model is never used where a \$0.0001 model suffices, and no model is invoked where deterministic code works.
 4. **Shared, Versioned Skills:** Prompts are not hardcoded strings in application code. They are stored in versioned declarative YAML files with strict input/output Pydantic schemas.
 5. **Zero Vendor Lock-In:** All LLM interactions use an OpenAI-compatible unified interface, allowing instant provider switching if rates increase, APIs fail, or superior models emerge.
@@ -23,10 +23,10 @@ graph TD
     REQ[Incoming Task Request] --> T0{Can deterministic code solve it?}
     T0 -- Yes --> D0[Tier 0: Pure Python / Heuristics / Regex<br/>Cost: $0.00 | Latency: <1ms]
     T0 -- No --> T1{Is it classification, tagging, or dedup?}
-    T1 -- Yes --> D1[Tier 1: Ultra-Fast / Low-Cost Model<br/>Groq Llama 3.1 8B / DeepSeek-V3<br/>Cost: ~$0.05 / 1M tokens]
+    T1 -- Yes --> D1["Tier 1 Catalog Model (Fast/Low-Cost)<br/>Provider: verified in config/model_catalog.yaml<br/>Cost: ~$0.05/1M tokens"]
     T1 -- No --> T2{Is it script synthesis or scene timing?}
-    T2 -- Yes --> D2[Tier 2: High-Performance Reasoning Model<br/>Groq Llama 3.3 70B / Poe / GPT-4o-mini<br/>Cost: ~$0.60 / 1M tokens]
-    T2 -- No --> D3[Tier 3: Flagship Creative / Emergency Fallback<br/>Claude 3.5 Sonnet / GPT-4o<br/>Cost: ~$3.00–$15.00 / 1M tokens<br/>*Requires explicit high-tier trigger*]
+    T2 -- Yes --> D2["Tier 2 Catalog Model (High-Performance)<br/>Provider: verified in config/model_catalog.yaml<br/>Cost: ~$0.60/1M tokens"]
+    T2 -- No --> D3["Tier 3 Catalog Model (Flagship/Emergency)<br/>Provider: verified in config/model_catalog.yaml<br/>Cost: ~$3–$15/1M tokens<br/>*Requires explicit high-tier trigger*"]
 ```
 
 #### Detailed Tier Specifications
@@ -75,7 +75,7 @@ models:
 
   - catalog_id: "tier2_scriptwriter_backup"
     provider: "deepseek"
-    model_id: "deepseek-chat"
+    model_id: "verified_tier2_backup_model_id" # Verified at Phase 3 implementation
     availability_status: "ACTIVE"
     tested_at: "2026-11-15T00:00:00Z"
     pricing_snapshot:
