@@ -1,0 +1,33 @@
+[build-system]
+requires = ["hatchling==1.27.0"]
+build-backend = "hatchling.build"
+
+[project]
+name = "gta6-content-factory"
+version = "0.1.0"
+description = "Windows-first application foundation for the GTA VI Content Factory"
+requires-python = ">=3.11,<3.14"
+dependencies = [
+    "fastapi==0.121.0",
+    "filelock==3.20.0",
+    "pydantic-settings==2.11.0",
+    "python-dotenv==1.2.1",
+    "SQLAlchemy==2.0.44",
+    "aiosqlite==0.21.0",
+    "uvicorn[standard]==0.38.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "httpx==0.28.1",
+    "pytest==8.4.2",
+    "pytest-asyncio==1.2.0",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+asyncio_mode = "auto"
+addopts = "-ra"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src"]

@@ -1,0 +1,57 @@
+# Windows host qualification record
+
+Recorded: 2026-11-15 (local host, read-only inventory). These are observations
+from this machine, not recommended defaults or production guarantees.
+
+## Measured host facts
+
+| Item | Observation |
+|---|---|
+| OS | Microsoft Windows 11 Home, version 10.0.26200, build 26200 |
+| CPU | 12th Gen Intel Core i7-12650H, 10 cores / 16 logical processors |
+| Installed / currently free physical memory | 15.71 GiB / 2.11 GiB |
+| Detected GPUs | Intel UHD Graphics; NVIDIA GeForce RTX 4060 Laptop GPU |
+| C: filesystem / capacity / free | NTFS / 406.88 GiB / 31.90 GiB |
+| Python selected for implementation | 3.13.14 at `C:\Users\User\AppData\Local\Programs\Python\Python313\python.exe` |
+| Python on unqualified `python` command | 3.10.11 (unsupported by this project) |
+| FFmpeg / ffprobe on PATH | Not found / not found |
+| `DATA_ROOT` | Not provisioned or qualified |
+| Local skills tree | Repository `skills/` exists; runtime placeholder check is implemented |
+| Subtitle font and FFmpeg libass | Windows Segoe UI exists; FFmpeg/libass cannot be qualified until FFmpeg is installed |
+| TTS / STT prerequisites | Provider/model selection and installed runtime prerequisites are not yet qualified |
+
+## Configuration values and assumptions
+
+The application intentionally has no numeric default for global minimum free
+space, worker concurrency, heavy-media concurrency, recovery-attempt limit,
+stage timeouts, or format disk reservations. Those values must be measured and
+approved before being put in the runtime environment. The observed free space
+is a point-in-time measurement, not a safe floor or a workload benchmark.
+
+The machine has a local NTFS C: volume, but this does not establish that a chosen
+`DATA_ROOT` is outside OneDrive, writable, sufficiently provisioned, or has
+adequate free space after reservations. Runtime startup validates the selected
+root and required tools. Long-form and Shorts dispatch are unavailable until
+their respective profile limits are configured and all global host checks pass.
+
+## Qualification status
+
+**NOT QUALIFIED for media production.** Current blockers include missing
+FFmpeg/ffprobe, unconfigured global and format limits, and unprovisioned
+`DATA_ROOT`. Do not dispatch media jobs. The application scaffold can be
+developed with synthetic/mock data only. No GTA VI rights or commercial
+publishing permission is established by this host record.
+
+## Repeatable checklist
+
+1. Select and record a local fixed NTFS `DATA_ROOT` outside the repository,
+   OneDrive, and network shares; confirm write access and the operator-approved
+   free-space floor.
+2. Select a supported Python runtime and record the exact executable/version.
+3. Install FFmpeg and ffprobe from an approved source; record versions and
+   confirm `--enable-libass` plus the selected subtitle fonts.
+4. Record GPU/driver and TTS/STT provider/model prerequisites after selection.
+5. Measure representative Shorts and Long-form scratch/output usage and stage
+   durations before setting profile reservations/timeouts.
+6. Run `src.host_qualification` and retain its JSON report with the measured
+   values. Do not treat configured values as measured evidence.
