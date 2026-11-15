@@ -49,6 +49,7 @@ def test_missing_mandatory_global_setting_fails(settings_factory):
         ("SHORTS_STAGE_TIMEOUT_SECONDS", "Infinity"),
         ("SHORTS_DISK_RESERVATION_BYTES", "NaN"),
         ("SHORTS_DISK_RESERVATION_BYTES", "-2"),
+        ("SHORTS_DISK_RESERVATION_BYTES", None),
     ],
 )
 def test_invalid_format_settings_disable_only_that_format(settings_factory, field, value):
@@ -56,6 +57,17 @@ def test_invalid_format_settings_disable_only_that_format(settings_factory, fiel
     assert not settings.profile_limits("shorts").enabled
     assert settings.profile_limits("shorts").reason
     assert settings.profile_limits("longform").enabled
+
+
+@pytest.mark.parametrize(
+    "field",
+    ["LONGFORM_STAGE_TIMEOUT_SECONDS", "LONGFORM_DISK_RESERVATION_BYTES"],
+)
+def test_missing_longform_values_are_actual_none_and_disable_longform(settings_factory, field):
+    settings = settings_factory(**{field: None})
+    assert getattr(settings, field.lower()) is None
+    assert not settings.profile_limits("longform").enabled
+    assert settings.profile_limits("shorts").enabled
 
 
 def test_secret_settings_are_secret_str_and_not_exported(settings_factory):

@@ -19,7 +19,7 @@ def settings_factory(tmp_path):
             "LONGFORM_STAGE_TIMEOUT_SECONDS": "120",
             "LONGFORM_DISK_RESERVATION_BYTES": "4194304",
         }
-        values.update({key: str(value) for key, value in overrides.items()})
+        values.update({key: (str(value) if value is not None else None) for key, value in overrides.items()})
         return RuntimeSettings(_env_file=None, **values)
 
     return build

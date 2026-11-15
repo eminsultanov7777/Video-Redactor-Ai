@@ -1,6 +1,7 @@
 # Windows host qualification record
 
-Recorded: 2026-11-15 (local host, read-only inventory). These are observations
+Recorded: 2026-11-15 (local host, read-only inventory; runtime/process smoke
+rechecks performed 2026-11-16). These are observations
 from this machine, not recommended defaults or production guarantees.
 
 ## Measured host facts
@@ -19,6 +20,7 @@ from this machine, not recommended defaults or production guarantees.
 | Local skills tree | Repository `skills/` exists; runtime placeholder check is implemented |
 | Subtitle font and FFmpeg libass | Windows Segoe UI exists; FFmpeg/libass cannot be qualified until FFmpeg is installed |
 | TTS / STT prerequisites | Provider/model selection and installed runtime prerequisites are not yet qualified |
+| Windows child containment smoke | 5 opt-in driver-process tests passed on 2026-11-16; exact child and grandchild process handles/creation times were checked for Job Object close, driver termination, task timeout/cancellation, and direct-child exit cleanup |
 
 ## Configuration values and assumptions
 
@@ -41,6 +43,13 @@ FFmpeg/ffprobe, unconfigured global and format limits, and unprovisioned
 `DATA_ROOT`. Do not dispatch media jobs. The application scaffold can be
 developed with synthetic/mock data only. No GTA VI rights or commercial
 publishing permission is established by this host record.
+
+The host report now captures the active Python version/executable, CPU,
+logical processor count, physical memory, GPU inventory when PowerShell/CIM is
+available, resolved DATA_ROOT volume/filesystem and free-space information,
+available FFmpeg/ffprobe paths and probe/build results, and configured global
+and format limits. TTS and STT are explicitly reported as unqualified until
+their provider/model prerequisites are selected and measured.
 
 ## Repeatable checklist
 

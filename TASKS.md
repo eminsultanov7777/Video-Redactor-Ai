@@ -47,12 +47,12 @@ Every task in this register adheres to a standardized hierarchy:
 
 #### `TSK-P1-ENG-01`: Project Repository & Environment Scaffolding
 * **Subtasks:**
-  - `TSK-P1-ENG-01.1`: Create Python 3.11 virtual environment and project structure (`src/`, `tests/`, `config/`, `skills/`, `storage/`).
+  - `TSK-P1-ENG-01.1`: Pin Python 3.13 with `uv` and create the virtual environment and project structure (`src/`, `tests/`, `config/`, `skills/`; mutable `storage/` remains under `DATA_ROOT`). Python 3.11 and 3.12 remain supported by the declared `>=3.11,<3.14` range.
   - `TSK-P1-ENG-01.2`: Configure `pyproject.toml` with pinned core dependencies (FastAPI, Uvicorn, Pydantic v2, SQLAlchemy 2.0, aiosqlite, python-dotenv, filelock).
   - `TSK-P1-ENG-01.3`: Implement deterministic configuration loader using environment variables and Pydantic `BaseSettings`.
 * **Dependencies:** `TSK-P0-GATE-02`.
 * **MVP vs Future:** **MVP Essential**.
-* **Acceptance Criteria:** `pytest` runs cleanly; settings load with strict validation, and required host limits are rejected when missing, non-positive or unbounded (fail closed); directory structure matches specification.
+* **Acceptance Criteria:** `pytest` runs cleanly; the required host qualification rejects unsupported Python runtimes and records version/executable; settings load with strict validation, and required host limits are rejected when missing, non-positive or unbounded (fail closed); directory structure matches the code/runtime separation in `ARCHITECTURE.md`.
 * **Testing Requirements:** Unit test verifying configuration validation and path resolution.
 * **Estimated Cost Drivers:** $0.00.
 * **Unverified Assumptions (TBD):** None.

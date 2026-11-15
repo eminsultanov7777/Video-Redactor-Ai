@@ -15,6 +15,11 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 
 DEFAULT_DATA_ROOT = Path(r"C:\GTA6CF")
 FORMAT_NAMES = ("shorts", "longform")
+LIMIT_ENV_NAMES = (
+    "MIN_FREE_SPACE_BYTES", "MAX_RECOVERY_ATTEMPTS", "WORKER_CONCURRENCY", "HEAVY_MEDIA_CONCURRENCY",
+    "SHORTS_STAGE_TIMEOUT_SECONDS", "SHORTS_DISK_RESERVATION_BYTES",
+    "LONGFORM_STAGE_TIMEOUT_SECONDS", "LONGFORM_DISK_RESERVATION_BYTES",
+)
 
 
 def _env_files_for_data_root() -> tuple[Path, ...]:
@@ -33,6 +38,19 @@ def _env_files_for_data_root() -> tuple[Path, ...]:
             if second != first and second.is_file():
                 files.append(second)
     return tuple(files)
+
+
+def configured_limit_inputs() -> dict[str, str | None]:
+    """Return only non-secret limit inputs, preserving missing values as null."""
+    values: dict[str, str | None] = {}
+    for env_file in _env_files_for_data_root():
+        for key, value in dotenv_values(env_file).items():
+            if key in LIMIT_ENV_NAMES:
+                values[key] = value
+    for key in LIMIT_ENV_NAMES:
+        if key in os.environ:
+            values[key] = os.environ[key]
+    return {key: values.get(key) for key in LIMIT_ENV_NAMES}
 
 
 class RuntimeSettings(BaseSettings):

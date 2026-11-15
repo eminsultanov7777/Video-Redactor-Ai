@@ -189,15 +189,15 @@ This document formalizes every major architectural, technical, and operational d
   3. *Native Windows with one explicit host-runtime contract:* A small set of stdlib-based rules applied uniformly.
 * **Decision:** Adopt **native Windows 11 with an explicit host-runtime contract** ([ARCHITECTURE.md](ARCHITECTURE.md) §2.1, §3.1–§3.4):
   1. All mutable runtime state lives under a validated, configurable `DATA_ROOT` (default `C:\GTA6CF\`): local NTFS path outside OneDrive and the repository. Do not impose non-ASCII or fixed length restrictions without a demonstrated tool/Windows constraint.
-  2. A single-instance `filelock` on `%DATA_ROOT%\run\backend.lock`, plus a PID file. Exactly one Uvicorn worker, and no `--reload` in production.
-  3. The backend assigns itself to a Job Object with `KILL_ON_JOB_CLOSE` (`ctypes`), so every descendant dies with it. Per-task termination uses `taskkill /PID <pid> /T /F`. Processes are never killed by image name.
-  4. One subprocess helper: absolute executables, `shell=False`, no `.cmd` shims, arguments carry file paths only, stdout/stderr go to log files, `stdin=DEVNULL`, and it is event-loop independent (`Popen` + `asyncio.to_thread`).
+  2. A single-instance lock on `%DATA_ROOT%\run\backend.lock`, plus a PID file. Windows uses a stable non-truncating `msvcrt.locking` file; POSIX uses `filelock`. The Windows lock file is never unlinked on release. Exactly one Uvicorn worker, and no `--reload` in production.
+  3. Each child gets a private Job Object with `KILL_ON_JOB_CLOSE` (`ctypes`). Windows creates it suspended with documented `PROC_THREAD_ATTRIBUTE_JOB_LIST` membership, then resumes it; job membership is atomic with process creation, closing the backend-death gap during launch. Descendants inherit the job; per-task timeout, cancellation, normal-exit cleanup and backend termination close only that task's job. Processes are never killed by image name.
+  4. One subprocess helper: absolute executables, no shell or `.cmd` shims, arguments carry file paths only, stdout/stderr go to log files, `stdin=DEVNULL`, and it is event-loop independent. Windows uses documented `CreateProcessW`/`ResumeThread` APIs; POSIX uses `Popen` plus `asyncio.to_thread` waits.
   5. Staged writes use `<stem>.tmp-<hex><ext>` in the same directory, then fsync, verify, and `os.replace` with a bounded `PermissionError` retry.
   6. UTF-8 everywhere (`-X utf8`, explicit `encoding="utf-8"`).
   7. Secrets live in `%DATA_ROOT%\secrets\`, use `SecretStr`, are redacted from logs, and are not inherited by child processes.
 * **Consequences:**
-  - *Positive:* Uses only the standard library (`ctypes`, `subprocess`, `os`, `stat`, `shutil`, `sqlite3`) plus the already-planned `filelock`. Crash-safe cleanup of FFmpeg/STT process trees. No OneDrive interference with live data.
-  - *Negative:* About Windows-specific `ctypes` code (Job Object, `GlobalMemoryStatusEx`, `SetThreadExecutionState`, volume check) that needs its own tests. POSIX portability needs a small platform shim.
+  - *Positive:* Uses the standard library (`ctypes`, `msvcrt`, `subprocess`, `os`, `stat`, `shutil`, `sqlite3`) plus the already-planned `filelock` for POSIX locking. Crash-safe cleanup of FFmpeg/STT process trees. No OneDrive interference with live data.
+  - *Negative:* Windows-specific `ctypes` code (suspended process creation, Job Objects, `GlobalMemoryStatusEx`, `SetThreadExecutionState`, volume check) needs its own smoke tests. POSIX portability needs a small platform shim.
   - *Trade-off accepted:* The Job Object kills children when the backend exits, which means a deliberate restart also aborts an in-flight render. This is intended: recovery resumes from the last valid checkpoint (ADR-012).
 
 ---

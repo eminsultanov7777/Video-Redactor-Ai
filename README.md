@@ -8,13 +8,15 @@ production workers.
 
 ## Local setup
 
-Use Python 3.11 or 3.12 (3.13 is supported by this environment's dependency
-lock). From PowerShell:
+Python 3.13 is the pinned development/runtime interpreter. Python 3.11 and
+3.12 remain supported by `pyproject.toml`; startup rejects interpreters outside
+the supported range and records the selected executable in the host report.
+From PowerShell, with `uv` installed:
 
 ```powershell
-py -3.13 -m venv .venv
-.\.venv\Scripts\python.exe -m pip install uv
-uv sync --locked --extra dev
+uv python pin 3.13
+uv python install 3.13
+uv sync --python 3.13 --locked --extra dev
 ```
 
 Set the required host measurements before startup. No machine-specific values
@@ -40,9 +42,12 @@ placeholders above as literal values.
 Run host qualification and start the scaffold:
 
 ```powershell
-uv run python -X utf8 -m src.host_qualification --output host-report.json
-uv run uvicorn src.main:app --host 127.0.0.1 --port 8000 --workers 1
+uv run --python 3.13 python -X utf8 -m src.host_qualification --output host-report.json
+uv run --python 3.13 uvicorn src.main:app --host 127.0.0.1 --port 8000 --workers 1
 ```
+
+The default pytest suite skips the isolated Windows process-tree smoke suite.
+See [TESTING.md](TESTING.md) for its opt-in command.
 
 The host report is an operator artifact; keep it outside version control if it
 contains local paths. The app is scaffold-only and binds to loopback by default.

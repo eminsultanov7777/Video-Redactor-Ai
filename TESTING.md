@@ -332,6 +332,19 @@ The following must pass on the Windows 11 host before Phase 1 is accepted. Phase
 
 ### 8. Reconciliation verification gates
 
+The native Windows Job Object smoke suite is opt-in and runs a separate driver
+process. The default suite skips it. On the qualified Windows host, run:
+
+```powershell
+$env:GTA6CF_RUN_WINDOWS_SMOKE = '1'
+uv run --python 3.13 python -m pytest tests/test_windows_job_smoke.py -q
+```
+
+The smoke test tracks only child processes created by its driver, using exact
+process handles and creation times. It verifies job close, driver termination,
+timeout, cancellation, and cleanup after the direct child exits; it does not
+send console events or assign the pytest runner to a Job Object.
+
 - **Research:** Feed endpoint contract fixture, duplicate handling, manual Rockstar URL intake, evidence URL/timestamp traceability, claim uncertainty and rights gate; no website scraping, caption downloading, Reddit or undocumented endpoints.
 - **AI/cost:** One configured provider/model only; missing/stale model price blocks request. Integer micro-dollar reservation checks include outstanding reservations under concurrent calls; all-in report separates developer subscriptions.
 - **TTS quality:** At least three representative scripts, blinded outputs, human rubric set before review, results recorded for intelligibility, pronunciation, pacing, artifacting and preference. Test only one selected TTS candidate at MVP acceptance.
