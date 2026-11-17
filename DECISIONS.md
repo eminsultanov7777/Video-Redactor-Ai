@@ -69,7 +69,7 @@ This document formalizes every major architectural, technical, and operational d
     6. **Backups** use `Connection.backup()`, then `PRAGMA integrity_check` and `foreign_key_check`, then atomic rename. Rotation is 7 daily / 4 weekly / 6 monthly, plus an off-device copy.
     7. **Recovery** is bounded by `recovery_attempts` (ADR-007).
 
-    *Alembic note:* SQLite migrations require `render_as_batch=True`, and every migration is preceded by a verified backup. `alembic check` detects model/migration drift; it is **not** an integrity check.
+    *Alembic note:* SQLite migrations require `render_as_batch=True`, and every migration except the initial `0001` migration on a new, empty database is preceded by a verified backup. Startup never upgrades the schema; it refuses to start unless the database is at the Alembic head revision (ARCHITECTURE §2.2). `alembic check` detects model/migration drift; it is **not** an integrity check.
 
 ---
 
