@@ -257,7 +257,7 @@ Additionally: `upload_session_uri` never appears in logs or `event_outbox`.
 
 #### 6.13. Workspace Isolation & Path Validation Test
 * **Scenario:** Feed the validator this corpus: `..\x`, `../x`, `C:x`, `C:\Windows\x`, `\\?\C:\x`, `\\server\share\x`, `clip.mp4:ads`, `CON`, `nul.txt`, `COM1.mp4`, `x.`, `x ` (trailing space), `JOB_20261115_001` vs `job_20261115_001` (case), a junction inside the workspace pointing to `storage\shared`, and a long name where the host/toolchain actually rejects it (record measured boundary; do not impose an arbitrary limit).
-* **Verification:** Every entry is rejected with `SecurityException`. The junction is not followed by cleanup. Cleanup of a workspace containing a hard link to a shared clip removes the link while the shared file still exists, is unchanged (checksum), and is still read-only. Cleanup refuses to run on jobs with retained user-review or active publishing artifacts; terminal/review states follow explicit retention rules.
+* **Verification:** Every entry is rejected with `SecurityException`. The junction is not followed by cleanup. Cleanup of a workspace containing a hard link to a shared clip removes the link while the shared file still exists, is unchanged (checksum), and is still read-only. Cleanup refuses to run on jobs with retained user-review or active publishing artifacts. `ARCHIVED` workspaces remain read-only and retained; physical deletion is tested only through a separately configured retention pass, with no implicit default duration.
 
 #### 6.14. Single-Instance & DATA_ROOT Validation Test
 * **Scenario & Verification:**

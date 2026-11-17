@@ -333,6 +333,52 @@ def test_read_only_shared_hard_link_cleanup_preserves_source(tmp_path):
         assert source.stat().st_file_attributes & 1
 
 
+def test_link_shared_asset_rejects_writable_source_without_changing_it(tmp_path):
+    manager = _manager(tmp_path)
+    workspace = manager.create_workspace(JOB_ID)
+    source = manager.shared_root / "b_roll" / "writable.mp4"
+    source.parent.mkdir(parents=True)
+    source.write_bytes(b"writable source")
+    before_mode = source.stat().st_mode
+    with pytest.raises(WorkspaceError, match="READONLY attribute"):
+        manager.link_shared_asset(workspace, "b_roll/writable.mp4", "render_public/writable.mp4")
+    assert source.read_bytes() == b"writable source"
+    assert source.stat().st_mode == before_mode
+    assert not (workspace.root / "render_public" / "writable.mp4").exists()
+
+
+def test_cleanup_removes_only_canonical_ephemeral_directories(tmp_path):
+    manager = _manager(tmp_path)
+    workspace = manager.create_workspace(JOB_ID)
+    deliverable = manager.create_workspace(JOB_ID, "deliverable_short_001")
+    canonical = [
+        workspace.root / "frames",
+        workspace.root / "render_public",
+        deliverable.root / "frames",
+        deliverable.root / "render_public",
+    ]
+    protected = [
+        workspace.root / "inputs" / "frames",
+        workspace.root / "inputs" / "render_public",
+        deliverable.root / "inputs" / "frames",
+        deliverable.root / "inputs" / "render_public",
+        deliverable.root / "custom" / "frames",
+    ]
+    for directory in canonical + protected:
+        directory.mkdir(parents=True, exist_ok=True)
+        (directory / "sentinel.bin").write_bytes(b"preserve me")
+
+    result = asyncio.run(manager.cleanup_workspace(JOB_ID, job_state="FAILED", processes=ProcessSupervisor()))
+
+    assert all(not directory.exists() for directory in canonical)
+    assert all((directory / "sentinel.bin").read_bytes() == b"preserve me" for directory in protected)
+    assert {Path(item) for item in result["deleted"]} >= {
+        Path("frames"), Path("render_public"),
+        Path("deliverables/deliverable_short_001/frames"),
+        Path("deliverables/deliverable_short_001/render_public"),
+    }
+
+
 def test_archive_marks_workspace_read_only_and_blocks_future_processes(tmp_path):
     manager = _manager(tmp_path)
     workspace = manager.create_workspace(JOB_ID)

@@ -96,7 +96,7 @@ Every task in this register adheres to a standardized hierarchy:
 * **Testing Requirements:** Security unit test verifying directory traversal attacks (`../../`) are blocked and raise `SecurityException`.
 * **Estimated Cost Drivers:** Local disk I/O only ($0.00).
 * **Unverified Assumptions (TBD):** Windows file lock behavior during rapid rename operations (TBD).
-* **Rollback & Recovery:** Remove generated workspace folders.
+* **Rollback & Recovery:** Roll back the implementation without deleting archived workspaces. Remove only explicitly identified, unarchived development/test workspaces after confirming ownership and recovery-artifact status; production archive deletion belongs to a separately configured retention pass.
 
 #### `TSK-P1-TG-04`: Telegram Bot Control & Review Gateway
 * **Subtasks:**

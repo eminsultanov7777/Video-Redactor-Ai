@@ -536,9 +536,11 @@ Documents and tasks that refer to `storage/...` or `data/factory.db` mean the co
    - **Text encoding:** All text and JSON files are written with `encoding="utf-8"` (JSON with `ensure_ascii=False`). Python 3.11 on Windows otherwise defaults to the ANSI code page (cp1252) and fails or garbles on curly quotes and emoji.
 5. **Safe Cleanup & Archiving:**
    - Cleanup deletes only from an allowlist inside a validated workspace: `*.tmp-*`, `frames\`, `render_public\` (links), and `logs\` older than retention.
-   - Script, voice segments, alignment, ASS captions, timeline, QC report, master and preview artifacts are deleted only by archival under the retention policy.
+   - Cleanup removes only the canonical `frames\` and `render_public\` directories at the job root and directly under each `deliverables\{deliverable_id}\`; same-named nested user directories are preserved.
+   - `ARCHIVED` means read-only and retained. Physical deletion occurs only through a separately configured retention pass. No default retention duration is implied; until retention settings are configured, existing archives are preserved.
+   - Script, voice segments, alignment, ASS captions, timeline, QC report, master and preview artifacts remain in the archive until that separately configured retention pass.
    - Cleanup never runs on a job in an active state or in `PENDING_REVIEW`/`PUBLISHING`.
-   - On Windows, `shutil.rmtree` fails partway on read-only or open files. Use an `onerror` handler that clears the read-only attribute **only for paths inside the workspace** and retries once. Remaining failures are logged and retried by the next maintenance pass, and the job is not marked archived until the directory is gone.
+   - Windows deletion operations must be narrowly scoped to validated owned paths; read-only shared assets and protected recovery artifacts are never made writable or removed by workspace cleanup. Remaining failures are logged and retried only by the applicable cleanup/retention operation.
 6. **OS-Level File Locking:** Where shared state must be updated (knowledge base import, intake), workers acquire an exclusive `filelock.FileLock` with a 5-second timeout. In-process mutual exclusion (the render slot, the DB writer) uses `asyncio` primitives, not file locks.
 7. **Antivirus Interaction:** Windows Defender real-time scanning can briefly lock new media files; this is handled by the retry in rule 4. Adding Defender exclusions is a **user decision** with a security trade-off. If the operator chooses to, exclude only `%DATA_ROOT%\db\` (recommended by SQLite performance practice), never `storage\shared\` or intake folders that receive third-party media.
 

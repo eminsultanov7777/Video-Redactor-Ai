@@ -64,3 +64,26 @@ their provider/model prerequisites are selected and measured.
    durations before setting profile reservations/timeouts.
 6. Run `src.host_qualification` and retain its JSON report with the measured
    values. Do not treat configured values as measured evidence.
+
+## Incomplete workspace recovery
+
+1. Treat a workspace as incomplete when its expected `.workspace.json` or
+   `.deliverable.json` ownership manifest is missing/invalid, a required layout
+   directory is absent, or creation stopped before the ownership manifest was
+   committed. Use the application error and the job ID to locate it under
+   `DATA_ROOT\storage\workspaces\`.
+2. Do not delete it automatically. The files may include verified checkpoints,
+   staged outputs needed for recovery, or evidence needed to diagnose an
+   interrupted operation. Automatic cleanup cannot reliably infer which data
+   is disposable.
+3. Stop the application and confirm no managed child process is using the
+   workspace. Inspect the manifest as UTF-8 JSON, then inventory the workspace
+   and compare file sizes/checksums with task logs and known checkpoints. Do
+   not follow symlinks or junctions; do not alter shared assets under
+   `storage\shared\`.
+4. A human operator decides whether to restore a valid backup/checkpoint,
+   quarantine the workspace outside the active workspace tree for diagnosis,
+   or remove that specific owned workspace after confirming it contains no
+   needed checkpoint/recovery artifact. Never use a broad recursive deletion
+   against `DATA_ROOT`; do not remove shared assets or protected checkpoints as
+   part of workspace disposition. Record the decision and evidence.

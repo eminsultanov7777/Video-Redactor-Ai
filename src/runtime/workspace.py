@@ -28,6 +28,8 @@ RESERVED_NAMES = {"CON", "PRN", "AUX", "NUL", *(f"COM{i}" for i in range(1, 10))
 PROTECTED_DIRS = {"checkpoints", "superseded"}
 WORKSPACE_DIRS = ("inputs", "logs", "frames", "render_public", "superseded", "checkpoints", "deliverables")
 DELIVERABLE_DIRS = ("inputs", "logs", "frames", "render_public", "superseded", "checkpoints")
+REQUIRED_WORKSPACE_DIRS = ("inputs", "logs", "superseded", "checkpoints", "deliverables")
+REQUIRED_DELIVERABLE_DIRS = ("inputs", "logs", "superseded", "checkpoints")
 TERMINAL_STATES = {"PUBLISHED", "REJECTED", "FAILED", "CANCELLED"}
 
 
@@ -145,7 +147,9 @@ class Workspace:
             raise CorruptWorkspaceError("workspace ownership manifest does not match its job")
         if value.get("schema_version") != 1 or value.get("lifecycle") not in {"ACTIVE", "ARCHIVED"}:
             raise CorruptWorkspaceError("workspace lifecycle manifest is invalid")
-        required_dirs = WORKSPACE_DIRS if self.deliverable_id is None else DELIVERABLE_DIRS
+        # frames/ and render_public/ are disposable transient directories and
+        # may be absent after canonical cleanup; durable layout remains required.
+        required_dirs = REQUIRED_WORKSPACE_DIRS if self.deliverable_id is None else REQUIRED_DELIVERABLE_DIRS
         for name in required_dirs:
             required = self.root / name
             _assert_no_reparse(required, self.root)
@@ -389,8 +393,15 @@ class WorkspaceManager:
             source = self.shared_assets._asset_path(shared_relative)
             if not source.is_file():
                 raise FileNotFoundError(source)
+            source_stat = source.stat()
+            if os.name == "nt":
+                readonly = bool(getattr(source_stat, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_READONLY)
+            else:
+                readonly = not bool(source_stat.st_mode & (stat.S_IWUSR | stat.S_IWGRP | stat.S_IWOTH))
+            if not readonly:
+                raise WorkspaceError("shared asset must have the Windows READONLY attribute before linking")
             target = workspace.artifact_path(workspace_relative, create_parents=True)
-            if source.stat().st_dev != workspace.root.stat().st_dev:
+            if source_stat.st_dev != workspace.root.stat().st_dev:
                 raise WorkspaceError("shared assets and job workspaces must be on the same volume for hard links")
             os.link(source, target)
             return target
@@ -450,16 +461,22 @@ class WorkspaceManager:
             preserved: list[str] = []
             files, directories = _walk_workspace(root)
             published_records = self._archive_published_masters(workspace) if archive_state == "PUBLISHED" else []
-            cleanup_dirs = [
-                directory for directory in directories
-                if directory.name.lower() in {"frames", "render_public"}
-                and not any(part.lower() in PROTECTED_DIRS for part in directory.relative_to(root).parts[:-1])
-            ]
-            for target in sorted(cleanup_dirs, key=lambda item: len(item.parts), reverse=True):
-                if target.exists():
+            # Remove only the documented canonical transient directories.
+            # Same-named user-created nested directories are not cleanup targets.
+            cleanup_dirs = [root / name for name in ("frames", "render_public")]
+            deliverables_root = root / "deliverables"
+            if deliverables_root.is_dir():
+                for deliverable_root in sorted(deliverables_root.iterdir(), key=lambda item: item.name):
+                    _assert_no_reparse(deliverable_root, root)
+                    if not deliverable_root.is_dir():
+                        continue
+                    validate_component(deliverable_root.name)
+                    cleanup_dirs.extend(deliverable_root / name for name in ("frames", "render_public"))
+            for target in cleanup_dirs:
+                _assert_no_reparse(target, root)
+                if target.is_dir():
                     _safe_remove_tree(target, root)
                     deleted.append(str(target.relative_to(root)))
-                    target.mkdir()
             cutoff = None if log_retention_seconds is None else time.time() - log_retention_seconds
             for path in files:
                 if not path.exists():
