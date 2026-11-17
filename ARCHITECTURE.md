@@ -105,12 +105,12 @@ To avoid the operational cost and memory footprint of running PostgreSQL and Red
   - **Conditional (compare-and-set) transitions.** Every FSM transition is `UPDATE jobs SET current_state = :to, state_version = state_version + 1, updated_at = :now WHERE job_id = :id AND current_state = :from AND state_version = :expected_version`, and the caller proceeds only if `rowcount == 1`. A zero row count means another actor (a duplicate Telegram callback, the recovery sweep, the watchdog) already moved the job; the caller logs and stops. The matching `event_outbox` insert happens in the same transaction.
   - **WAL size control.** Long-lived read transactions block checkpointing. Readers must not hold transactions open across `await` points (relevant to Phase 5 SSE). When the pipeline is idle, a maintenance task runs `PRAGMA wal_checkpoint(TRUNCATE)`.
 * **Same-Host Requirement:** SQLite WAL relies on shared memory (`.shm`) and OS-level file locks. Therefore, **all accessing processes must reside on the same physical host**. SQLite WAL cannot be safely mounted or accessed across network filesystems (e.g., NFS, SMB, or distributed object mounts). Cloud-sync clients (OneDrive, Dropbox, Google Drive) are treated as network filesystems for this rule.
-* **Migration Safeguard:** All schema definitions utilize SQLAlchemy 2.0 / Alembic models (SQLite migrations use `render_as_batch=True` and are preceded by a verified backup, §2.2.4). If write throughput or multi-host distribution requires it in Phase 5+, the data layer switches to PostgreSQL by updating the connection string without rewriting business logic.
+* **Migration Safeguard:** All schema definitions utilize SQLAlchemy 2.0 / Alembic models (SQLite migrations use `render_as_batch=True`). **Migration policy:** startup never upgrades the schema; it refuses to start unless the database is at the Alembic head revision. The initial migration (`0001`) runs only against a new, empty database and needs no backup. Every later migration is an explicit operator command that first requires a verified backup (§2.2.4, `TSK-P1-BCK-09`). If write throughput or multi-host distribution requires it in Phase 5+, the data layer switches to PostgreSQL by updating the connection string without rewriting business logic.
 
 ##### 2.2.1. Durable Job Recovery After Restarts
 Job persistence is decoupled from in-memory task runners. With `synchronous = FULL`, SQLite requests its strongest WAL durability behavior for committed transitions; actual power-loss guarantees still depend on the Windows host and storage device. However, **work in progress at crash time is uncertain**, so recovery must be conservative. On startup, after acquiring the single-instance lock and before any supervisor starts, the backend runs a recovery reconciliation sweep:
-1. **Orphaned processes:** Reads `tasks.child_pid` / `tasks.child_started_at` for tasks in `RUNNING`. If a live process with that PID *and* matching creation time exists, it terminates that process tree (§3.3). PID matching alone is insufficient because Windows reuses PIDs.
-2. **Orphaned temp files:** Deletes `*.tmp-*` files inside `%DATA_ROOT%\storage\workspaces\*\` (only ones matching the staging naming pattern from §3.2).
+1. **Orphaned processes (verification only):** Every child ran in a private kill-on-close Job Object (§3.3), so backend death already terminated its descendants. Recovery reads `tasks.child_pid` / `tasks.child_started_at` for tasks in `RUNNING` and only *verifies* absence: if a live process with that PID *and* matching creation time still exists, it records an alert and blocks workspace cleanup for that job. It never kills by PID tree or image name. PID matching alone is insufficient because Windows reuses PIDs.
+2. **Orphaned temp files:** Deletes only staged files matching the §3.2 naming pattern that the checkpoint manifest (`TSK-P1-CHK-07`) does not record as verified-staged outputs. A verified staged output preserved after a locked-target failure (§3.2 rule 4) is never deleted by recovery; the normal retry policy promotes or supersedes it.
 3. **Interrupted tasks:** Marks `RUNNING` tasks `FAILED` with `error_message = 'interrupted_by_restart'`.
 4. **Job classification by state:**
 
@@ -190,6 +190,7 @@ erDiagram
     JOBS ||--o{ ASSETS : produces
     JOBS ||--o{ COST_LEDGER : incurs
     JOBS ||--o{ EVENT_OUTBOX : dispatches
+    EVENT_OUTBOX ||--o{ OUTBOX_DELIVERY : delivered_via
     CLAIMS ||--o{ TOPICS : references
     RESEARCH_PACKAGES ||--o{ RESEARCH_PACKAGE_SOURCES : links
     SOURCES ||--o{ RESEARCH_PACKAGE_SOURCES : included_in
@@ -220,14 +221,19 @@ erDiagram
         string content_format
         string profile_version
         string research_package_id FK
-        int package_version
+        int package_version FK
         string content_plan_id FK
-        int plan_version
+        int plan_version FK
         string deliverable_id FK
         string current_state
         int state_version
         int revision
         int recovery_attempts
+        string held_from_state
+        string hold_reason
+        string recovering_from_state
+        datetime workspace_cleaned_at
+        datetime workspace_archived_at
         string approved_by
         string privacy_status
         string review_message_id
@@ -303,8 +309,8 @@ erDiagram
 
     RESEARCH_PACKAGES {
         string research_package_id PK
+        int version PK
         string topic_id FK
-        int version
         string status
         string status_reason
         int status_version
@@ -345,9 +351,9 @@ erDiagram
 
     CONTENT_PLANS {
         string content_plan_id PK
+        int version PK
         string research_package_id FK
-        int package_version
-        int version
+        int package_version FK
         string status
         string status_reason
         int status_version
@@ -358,20 +364,32 @@ erDiagram
     DELIVERABLES {
         string deliverable_id PK
         string content_plan_id FK
+        int plan_version FK
         string content_format
         string angle
         string intended_value
     }
 
     EVENT_OUTBOX {
-        string event_id PK
+        int sequence PK
+        string event_id UK
         string job_id FK
+        string entity_type
+        string entity_id
         string department_id
         string agent_id
         string event_type
+        string from_state
+        string to_state
+        int state_version
         string payload_json
         datetime created_at
-        datetime dispatched_at
+    }
+
+    OUTBOX_DELIVERY {
+        int sequence FK
+        string consumer
+        datetime delivered_at
     }
 
     ASSETS {
@@ -396,11 +414,19 @@ erDiagram
     }
 ```
 
+**Schema rules (authoritative where the diagram is silent):**
+* **Versioned identity:** `research_package_id` and `content_plan_id` are stable identifiers shared by every version of one package or plan. Each version is a row keyed by the composite `(id, version)`. Content plans reference `(research_package_id, package_version)`, deliverables reference `(content_plan_id, plan_version)`, and jobs carry composite foreign keys to both pinned versions.
+* **One active job per deliverable:** a partial unique index allows at most one job per `deliverable_id` whose `current_state` is non-terminal. A new plan version creates new deliverables; a terminal job's deliverable may be re-admitted only through explicit human repair (`FAILED` row below).
+* **Resume targets:** `held_from_state` records the stage a job left when it entered `HOLD_BUDGET_EXCEEDED` or `HOLD_ELIGIBILITY_REVIEW`, with `hold_reason`; `recovering_from_state` records the interrupted stage when it entered `RECOVERING`. Both are written in the same compare-and-set as the transition and cleared when the job leaves the hold or recovery state.
+* **Terminal immutability:** a database trigger rejects any change to `current_state` once it is `PUBLISHED`, `REJECTED`, `FAILED` or `CANCELLED`.
+* **Outbox:** `event_outbox` rows are append-only; database triggers reject `UPDATE` and `DELETE`. `sequence` gives total order. `job_id` is null for ResearchPackage/ContentPlan events, which use `entity_type`/`entity_id`. Delivery to consumers (Phase 5 SSE) is tracked only in `outbox_delivery` and never by modifying an event.
+* **Workspace lifecycle:** `workspace_cleaned_at` and `workspace_archived_at` are set by compare-and-set on an unchanged `state_version` after the filesystem operation succeeds (§3.2 rule 5).
+
 ##### Canonical Job Status Register (authoritative)
 
 | Status | Meaning / setter | Allowed incoming transitions | Allowed outgoing transitions | Failure / recovery |
 |---|---|---|---|---|
-| `DRAFT_QUEUED` | Created **only** by the production admission transaction for one deliverable of an `APPROVED` ContentPlan whose pinned ResearchPackage version is `APPROVED` and fresh (see Production Admission & Eligibility Guard); Governor/Dispatcher queues and claims. Topic intake and research never create jobs. | admission, released budget hold, released eligibility hold | `RESEARCHING`, `HOLD_BUDGET_EXCEEDED`, `HOLD_ELIGIBILITY_REVIEW`, `CANCELLED` | Durable queue; no duplicate claim; one job per deliverable revision |
+| `DRAFT_QUEUED` | Created **only** by the production admission transaction for one deliverable of an `APPROVED` ContentPlan whose pinned ResearchPackage version is `APPROVED` and fresh (see Production Admission & Eligibility Guard); Governor/Dispatcher queues and claims. Topic intake and research never create jobs. | admission, released budget hold, released eligibility hold | `RESEARCHING`, `HOLD_BUDGET_EXCEEDED`, `HOLD_ELIGIBILITY_REVIEW`, `CANCELLED` | Durable queue; no duplicate claim; at most one non-terminal job per deliverable |
 | `RESEARCHING` | Dispatcher sets; evidence-binding step (no paid calls): copies the pinned package claim set and evidence references into the job workspace and re-checks eligibility. Package research itself runs before admission, outside the job FSM. | `DRAFT_QUEUED`, `RECOVERING` | `SCRIPTING`, `FAILED`, `RECOVERING`, `HOLD_ELIGIBILITY_REVIEW`, `CANCELLED` | Resume valid checkpoint, bounded attempts; any paid reservation attempt here is rejected |
 | `SCRIPTING` | Dispatcher sets; Production worker executes | `RESEARCHING`, `RECOVERING`, `REVISION_REQUESTED` | `VOICING`, `FAILED`, `RECOVERING`, `HOLD_BUDGET_EXCEEDED`, `HOLD_ELIGIBILITY_REVIEW`, `CANCELLED` | Resume or fail after limit |
 | `VOICING` | Dispatcher sets; Audio worker executes | `SCRIPTING`, `RECOVERING`, `REVISION_REQUESTED` | `CAPTIONING`, `FAILED`, `RECOVERING`, `HOLD_BUDGET_EXCEEDED`, `HOLD_ELIGIBILITY_REVIEW`, `CANCELLED` | Resume only hash-valid artifacts |
@@ -417,12 +443,14 @@ erDiagram
 | `REVISION_REQUESTED` | Authorized admin callback via Review Gate sets | `PENDING_REVIEW` | Earliest affected stage: `SCRIPTING`, `VOICING`, `CAPTIONING`, `ASSET_SELECTION`, `RENDERING`, or `METADATA` | Invalidate only affected downstream artifacts; retain valid checkpoints |
 | `REJECTED` | Authorized admin callback via Review Gate sets | `PENDING_REVIEW`, `PUBLISH_VERIFICATION_REQUIRED` | terminal | Never silently queued |
 | `CANCELLED` | Authorized administrator sets via cancellation command | any nonterminal state except ambiguous publish without reconciliation | terminal | Never silently queued |
-| `FAILED` | Worker/Dispatcher sets after nonrecoverable failure or exhausted retry limit | active stage, `RECOVERING` | terminal; explicit human repair may create a new job | No implicit retry |
-| `RECOVERING` | Governor/recovery supervisor sets during startup or in-run worker-loss reconciliation | interrupted active state | valid prior stage or `FAILED`; `PUBLISHING` resolves to verification state | Increment attempt before resume; never recover by pretending upload absent |
-| `HOLD_BUDGET_EXCEEDED` | Budget Governor sets when reservation cannot pass caps | queued/active pre-publication work | prior eligible stage after audited budget release, `CANCELLED`, `FAILED` | Preserve checkpoint; exclude elapsed holds from attempt count |
-| `HOLD_ELIGIBILITY_REVIEW` | Governor, Budget Governor, Review Gate or Publisher sets when the eligibility guard fails: plan or package not `APPROVED`/fresh, or (before upload) any used asset is invalid, expired, revoked, in rights review or not cleared for the platform/use | `DRAFT_QUEUED`, `RESEARCHING`, `SCRIPTING`, `VOICING`, `CAPTIONING`, `ASSET_SELECTION`, `RENDERING`, `METADATA`, `QC`, `PENDING_REVIEW`, `APPROVED` | Held stage after eligibility is restored and re-verified (a job held at `PENDING_REVIEW` or `APPROVED` returns to `PENDING_REVIEW` for fresh human approval); earliest affected stage after an authorized rebind to a newly approved plan/package version or asset replacement (revision invalidation applies); `CANCELLED` | Human resolution via authorized Telegram callback only; no paid call, no upload and no automatic retry while held; checkpoints preserved; elapsed hold excluded from attempt count |
+| `FAILED` | Worker/Dispatcher sets after nonrecoverable failure or exhausted retry limit | active stage, `RECOVERING`, `HOLD_BUDGET_EXCEEDED`, `PUBLISHING` (only when failure is proven before upload) | terminal; explicit human repair may create a new job | No implicit retry |
+| `RECOVERING` | Governor/recovery supervisor sets during startup or in-run worker-loss reconciliation | interrupted active state (`RESEARCHING` through `QC`) | `recovering_from_state` after checkpoint validation, or `FAILED`; an interrupted `PUBLISHING` job never enters `RECOVERING` and moves directly to `PUBLISH_VERIFICATION_REQUIRED` (§2.2.1) | Increment attempt before resume; never recover by pretending upload absent |
+| `HOLD_BUDGET_EXCEEDED` | Budget Governor sets when reservation cannot pass caps | queued/active pre-publication work | `held_from_state` after audited budget release, `CANCELLED`, `FAILED` | Preserve checkpoint; exclude elapsed holds from attempt count |
+| `HOLD_ELIGIBILITY_REVIEW` | Governor, Budget Governor, Review Gate or Publisher sets when the eligibility guard fails: plan or package not `APPROVED`/fresh, or (before upload) any used asset is invalid, expired, revoked, in rights review or not cleared for the platform/use | `DRAFT_QUEUED`, `RESEARCHING`, `SCRIPTING`, `VOICING`, `CAPTIONING`, `ASSET_SELECTION`, `RENDERING`, `METADATA`, `QC`, `PENDING_REVIEW`, `APPROVED` | `held_from_state` after eligibility is restored and re-verified (a job held at `PENDING_REVIEW` or `APPROVED` returns to `PENDING_REVIEW` for fresh human approval); earliest affected stage after an authorized rebind to a newly approved plan/package version or asset replacement (revision invalidation applies); `CANCELLED` | Human resolution via authorized Telegram callback only; no paid call, no upload and no automatic retry while held; checkpoints preserved; elapsed hold excluded from attempt count |
 
 Every transition is a `BEGIN IMMEDIATE` compare-and-set on `(current_state, state_version)` and appends one outbox event in the same transaction. `PENDING_REVIEW` requires QC pass plus video, script, cost, metadata, chapters when relevant, and a thumbnail candidate ready for human review. Approval ends at `APPROVED`; only the Phase 4 Publisher moves to `PUBLISHING`. `PUBLISHED` follows verified video and thumbnail outcomes. `REJECTED` and `CANCELLED` are terminal.
+
+The **Allowed outgoing transitions** column is authoritative; the incoming column is derived from it and must agree. `TSK-P1-DB-02` encodes the outgoing column as data and tests that the implementation and this table stay consistent.
 
 ##### ResearchPackage & ContentPlan Status Register
 
@@ -440,8 +468,8 @@ Both entities use the same five statuses. Each package version and plan version 
 
 ##### Production Admission & Eligibility Guard
 
-Research and preparation (source intake, claim verification, package assembly, plan drafting) run at package/plan level before any job exists and are charged to the package. Expensive production (C2–C8) happens only inside jobs. One guard function is evaluated inside the same `BEGIN IMMEDIATE` transaction as each of these writes, so a concurrent status change cannot slip between check and write:
-1. **Admission:** creating a `DRAFT_QUEUED` job for a deliverable. Requires the plan version `APPROVED`, its pinned package version `APPROVED`, `now < freshness_expires_at` (an expired package is marked `STALE` in the same transaction and admission fails), and no existing non-terminal job for that deliverable revision. The job pins `research_package_id`, `package_version`, `content_plan_id` and `plan_version`. There is no other job-creation path.
+Research and preparation (source intake, claim verification, package assembly, plan drafting) run at package/plan level before any job exists and are charged to the package. Expensive production (C2–C8) happens only inside jobs. One guard function is evaluated inside the same `BEGIN IMMEDIATE` transaction as each of these writes, so a concurrent status change cannot slip between check and write. Every freshness and expiry comparison within one transaction uses a single UTC timestamp captured once at the start of that transaction; the database clock is not used for eligibility. The same guard function serves state transitions, admission, the approval callback, the Publisher claim and Budget Governor reservations:
+1. **Admission:** creating a `DRAFT_QUEUED` job for a deliverable. Requires the plan version `APPROVED`, its pinned package version `APPROVED`, `now < freshness_expires_at` (an expired package is marked `STALE` in the same transaction and admission fails), and no existing non-terminal job for that deliverable (enforced by the partial unique index). The job pins `research_package_id`, `package_version`, `content_plan_id` and `plan_version`. There is no other job-creation path.
 2. **Every stage transition** from `DRAFT_QUEUED` through `QC`, and the `PENDING_REVIEW → APPROVED` approval callback.
 3. **Every paid production reservation** by the Budget Governor (COST_CONTROL §2). Because every paid call requires a reservation, no paid production can bypass the approved-plan requirement.
 4. **The Publisher claim `APPROVED → PUBLISHING`**, together with the asset rights re-check (§2.2.2 step 0).
@@ -633,7 +661,7 @@ sequenceDiagram
 ### 6. Event Persistence & Streaming Architecture for Babylon.js (Phase 5)
 
 #### 6.1. Phase 1 Persistent Event Outbox
-From Phase 1 onward, every backend state transition writes an immutable `AgentCityEvent` directly to the SQLite `event_outbox` table. This decouples business logic from external transports and guarantees an audit trail.
+From Phase 1 onward, every backend state transition writes an immutable `AgentCityEvent` directly to the SQLite `event_outbox` table in the same transaction. Events are append-only (triggers reject `UPDATE`/`DELETE`) and ordered by `sequence`. Consumer delivery is recorded separately in `outbox_delivery`, so marking an event delivered never modifies it. This decouples business logic from external transports and guarantees an audit trail.
 
 #### 6.2. Phase 5 Real-Time Transport: Server-Sent Events (SSE)
 Real-time streaming to the Babylon.js client is **implemented in Phase 5 only**:

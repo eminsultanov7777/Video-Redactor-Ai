@@ -141,12 +141,12 @@ Every generated media artifact is inspected using `qc_report.json` and FFprobe/d
 Automated test scenarios simulate catastrophic operational failures:
 
 #### 6.1. Worker Crash Recovery Test
-* **Scenario:** Hard-kill the media-renderer child process tree halfway through an FFmpeg render. Windows has no `SIGKILL` (`signal.SIGKILL` raises `AttributeError`); use `taskkill /PID <child_pid> /T /F` or `Popen.kill()` (`TerminateProcess`). A fake renderer fixture (`python -c` that spawns two grandchildren and writes a partial `raw_render.tmp-*.mp4`) is used in Phase 1, and the selected FFmpeg path in Phase 3.
+* **Scenario:** Hard-kill the media-renderer child process tree halfway through an FFmpeg render. Windows has no `SIGKILL` (`signal.SIGKILL` raises `AttributeError`); terminate the exact child through the process handle the supervisor owns (`TerminateProcess`); never kill by PID tree or image name. A fake renderer fixture (`python -c` that spawns two grandchildren and writes a partial `raw_render.tmp-*.mp4`) is used in Phase 1, and the selected FFmpeg path in Phase 3.
 * **Verification:**
   1. The backend watchdog detects the dead task within 15 seconds.
   2. The job state is updated from `RENDERING` to `RECOVERING` (`recovery_attempts` incremented) and requeued.
-  3. Only staged partial files (`*.tmp-*`) in `%DATA_ROOT%\storage\workspaces\{job_id}\` are pruned. Valid script, voice-segment, alignment, ASS, timeline and chapter checkpoints retain their checksums.
-  4. No grandchild process from the killed tree is still alive (checked with `tasklist /FI "PID eq <pid>"` for each recorded PID).
+  3. Only staged partial files (`*.tmp-*`) in `%DATA_ROOT%\storage\workspaces\{job_id}\` that the checkpoint manifest does not record as verified-staged outputs are pruned. Valid script, voice-segment, alignment, ASS, timeline and chapter checkpoints retain their checksums.
+  4. No grandchild process from the killed tree is still alive (checked through exact process handles opened with verified creation times for each recorded PID).
   5. The job restarts from the rendering stage without re-running scriptwriting or voiceover.
 
 #### 6.2. SQLite Concurrency & Single-Writer Stress Test
@@ -174,7 +174,7 @@ Automated test scenarios simulate catastrophic operational failures:
   1. Coroutine state managed by `asyncio.TaskGroup` terminates, but SQLite durable job records remain intact.
   2. **Job Object containment:** Within 5s of the backend's death, every descendant (fake renderer and its grandchildren) is gone, before any restart.
   3. The single-instance lock is released by the OS, so the restarted backend acquires it immediately.
-  4. The startup recovery sweep queries SQLite, discovers the unfinished job, marks the interrupted task `FAILED (interrupted_by_restart)`, and deletes orphaned `*.tmp-*` files.
+  4. The startup recovery sweep queries SQLite, discovers the unfinished job, marks the interrupted task `FAILED (interrupted_by_restart)`, and deletes only orphaned staged files that are not recorded as verified-staged outputs.
   5. The interrupted job is transitioned to `RECOVERING` (`recovery_attempts = 1`) and requeued from its last valid checkpoint without re-running completed scriptwriting or audio generation.
 
 #### 6.5. Poison-Job Crash Loop Test
@@ -306,9 +306,9 @@ The following must pass on the Windows 11 host before Phase 1 is accepted. Phase
 
 | # | Test | Section | Blocks Task |
 |---|---|---|---|
-| 1 | Process-tree kill & Job Object containment | §6.1, §6.4, §6.12 | `TSK-P1-HOST-10`, `TSK-P1-DB-02` |
+| 1 | Process-tree kill & Job Object containment | §6.1, §6.4, §6.12 | `TSK-P1-HOST-10`, `TSK-P1-REC-11` |
 | 2 | Cross-process `BEGIN IMMEDIATE` stress + negative control | §6.2 | `TSK-P1-DB-02` |
-| 3 | Restart recovery + poison-job ceiling | §6.4, §6.5 | `TSK-P1-DB-02` |
+| 3 | Restart recovery + poison-job ceiling | §6.4, §6.5 | `TSK-P1-REC-11` |
 | 4 | Worker exception isolation | §6.6 | `TSK-P1-DB-02` |
 | 5 | Telegram duplicate/stale/unauthorized callbacks | §6.8 | `TSK-P1-TG-04` |
 | 6 | Checkpoint integrity & revision invalidation (mock media) | §6.9 | `TSK-P1-FS-03` |
