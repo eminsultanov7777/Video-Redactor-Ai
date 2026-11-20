@@ -1,4 +1,5 @@
 import { Link } from "react-router";
+import { useAiProviders } from "../api/aiQueries";
 import { useDiagnostics, useStartJob } from "../api/queries";
 import { StatusBadge } from "./StatusBadge";
 
@@ -22,6 +23,38 @@ function BackupNow() {
   );
 }
 
+function AiProvidersSummary() {
+  const providers = useAiProviders();
+  return (
+    <>
+      <h2>AI providers</h2>
+      <p className="muted">
+        API keys are stored in Windows Credential Manager and are never shown. Manage providers, keys and the default
+        model in the <Link to="/providers">AI Provider Manager</Link>.
+      </p>
+      {providers.isError && <p className="error">AI provider status is unavailable.</p>}
+      {providers.data && (
+        <table className="facts" aria-label="AI providers">
+          <tbody>
+            {providers.data.map((provider) => (
+              <tr key={provider.id}>
+                <th>{provider.display_name}</th>
+                <td>
+                  <StatusBadge ok={provider.enabled ? true : undefined} label={provider.enabled ? "enabled" : "disabled"} />{" "}
+                  <StatusBadge
+                    ok={provider.key_configured ? true : undefined}
+                    label={provider.key_configured ? "key configured" : "no key"}
+                  />
+                </td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      )}
+    </>
+  );
+}
+
 export function SettingsPage() {
   const { data, isError, refetch, isFetching } = useDiagnostics();
   return (
@@ -32,6 +65,7 @@ export function SettingsPage() {
         Writes a verified copy of the studio database to the backups folder. Media files are not included.
       </p>
       <BackupNow />
+      <AiProvidersSummary />
       <h2>Diagnostics</h2>
       <button type="button" onClick={() => void refetch()} disabled={isFetching}>
         {isFetching ? "Checking…" : "Run checks again"}

@@ -4,11 +4,16 @@ import { BrowserRouter, Route, Routes } from "react-router";
 import { DashboardPage } from "../pages/DashboardPage";
 import { JobDetailPage } from "../pages/JobDetailPage";
 import { PlannedPage } from "../pages/PlannedPage";
+import { AiSection } from "../pages/ai/AiSection";
+import { ModelsPage } from "../pages/ai/ModelsPage";
+import { ProvidersPage } from "../pages/ai/ProvidersPage";
+import { UsagePage } from "../pages/ai/UsagePage";
 import { SettingsPage } from "../pages/SettingsPage";
 import { Layout } from "./Layout";
 import { MODULES } from "./modules";
 
-const PLANNED = MODULES.filter((module) => module.path !== "/" && module.path !== "/settings");
+const BUILT = new Set(["/", "/settings", "/providers"]);
+const PLANNED = MODULES.filter((module) => !BUILT.has(module.path));
 
 export function AppRoutes() {
   return (
@@ -17,6 +22,11 @@ export function AppRoutes() {
         <Route index element={<DashboardPage />} />
         <Route path="settings" element={<SettingsPage />} />
         <Route path="jobs/:jobId" element={<JobDetailPage />} />
+        <Route path="providers" element={<AiSection />}>
+          <Route index element={<ProvidersPage />} />
+          <Route path="models" element={<ModelsPage />} />
+          <Route path="usage" element={<UsagePage />} />
+        </Route>
         {PLANNED.map((module) => (
           <Route
             key={module.path}

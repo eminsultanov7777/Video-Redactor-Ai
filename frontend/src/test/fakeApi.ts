@@ -1,5 +1,13 @@
 import { vi } from "vitest";
 
+/** Return from a handler to answer with a non-200 status. */
+export class Reply {
+  constructor(
+    readonly status: number,
+    readonly body: unknown,
+  ) {}
+}
+
 type Handler = (url: URL, init: RequestInit | undefined) => unknown;
 
 export interface FakeApi {
@@ -32,7 +40,9 @@ export function installFakeApi(): FakeApi {
           r.method === method && (typeof r.path === "string" ? r.path === url.pathname : r.path.test(url.pathname)),
       );
       if (!match) return new Response(JSON.stringify({ detail: "not found" }), { status: 404 });
-      return new Response(JSON.stringify(match.handler(url, init)), { status: 200 });
+      const result = match.handler(url, init);
+      if (result instanceof Reply) return new Response(JSON.stringify(result.body), { status: result.status });
+      return new Response(JSON.stringify(result), { status: 200 });
     }),
   );
   return api;

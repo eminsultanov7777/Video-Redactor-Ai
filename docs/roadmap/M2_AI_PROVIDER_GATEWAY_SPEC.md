@@ -377,8 +377,11 @@ Each batch should be a reviewable PR-sized unit. Keep the documented branch plan
 - **Tests:** Vitest UI states, never retain key, API client contract, generated schema sync, typecheck/lint/build.
 - **Acceptance:** configured state is shown without a credential hint; sensitive values never enter frontend persistent storage; unknown cost is clearly differentiated.
 - **Security implications:** write-only password input cleared on submit, no key in query/mutation result cache or browser console.
+- **Status (Batch 7, implemented):** the AI Provider Manager module (`/providers`, `/providers/models`, `/providers/usage`; `frontend/src/pages/ai/`) uses the Batch 6 endpoints through `api/client.ts` and generated types. Keys are entered in a password input, sent by a plain request (not a React Query mutation, so no cached variables), and cleared after every attempt. Connection tests show the M1 job (polled with `useJob`), never retry automatically, and state that model availability is not checked. Models show availability exactly as returned (`unknown` after enabling); a default can be selected where the backend allows it and is shown as not usable until availability is `available`. Usage shows unknown tokens/costs as "unknown", totals per currency with exact fixed-point formatting. Settings links to the manager. Details: `M2_BATCH_7_IMPLEMENTATION_REPORT.md`.
 
 ### Batch 8 — Hardening and release gate
+
+- **Carried in (from the independent Batch 6 audit, medium):** in `backend/app/jobs/ai_jobs.py` the provider's last-test status can be written after the gateway probe returns but before cancellation is checked, so a cancelled job may leave a recorded success/failure. Fix narrowly with a regression test. Also required before M2 release: full `scripts/check.ps1` and the schema/API-contract freshness check.
 
 - **Scope:** end-to-end mocked workflow, threat review, performance bounds, migration/backup docs and M2 operational notes.
 - **Expected files:** focused tests, `docs/ARCHITECTURE.md`, testing/security docs and remediation notes as needed.

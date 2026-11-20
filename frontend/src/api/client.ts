@@ -1,4 +1,4 @@
-import type { components } from "./schema";
+import type { components, operations } from "./schema";
 
 export type Health = components["schemas"]["HealthOut"];
 export type Worker = components["schemas"]["WorkerOut"];
@@ -10,6 +10,17 @@ export type LogPage = components["schemas"]["LogPageOut"];
 export type LogLine = components["schemas"]["LogLineOut"];
 export type Dashboard = components["schemas"]["DashboardOut"];
 export type JobType = components["schemas"]["JobTypeOut"];
+export type AiProvider = components["schemas"]["ProviderOut"];
+export type AiKeyStatus = components["schemas"]["KeyStatusOut"];
+export type AiModel = components["schemas"]["ModelOut"];
+export type AiDefaultModel = components["schemas"]["DefaultModelOut"];
+export type AiProviderTest = components["schemas"]["ProviderTestOut"];
+export type AiUsage = components["schemas"]["UsageOut"];
+export type AiUsageList = components["schemas"]["UsageListOut"];
+export type AiUsageSummary = components["schemas"]["UsageSummaryOut"];
+export type AiUsageGroup = components["schemas"]["UsageGroupOut"];
+export type AiUsageQuery = NonNullable<operations["list_usage_api_v1_ai_usage_get"]["parameters"]["query"]>;
+export type AiUsageOutcome = NonNullable<AiUsageQuery["outcome"]>;
 
 export class ApiError extends Error {
   readonly status: number;
@@ -73,4 +84,14 @@ export function apiGet<T>(path: string, retry = true): Promise<T> {
 /** POST JSON with the studio token (write requests must be application/json). */
 export function apiPost<T>(path: string, body: unknown = {}): Promise<T> {
   return request<T>(path, { method: "POST", body: JSON.stringify(body) }, true);
+}
+
+/** PUT JSON with the studio token. */
+export function apiPut<T>(path: string, body: unknown): Promise<T> {
+  return request<T>(path, { method: "PUT", body: JSON.stringify(body) }, true);
+}
+
+/** DELETE with the studio token; sends an empty JSON body because every write must be application/json. */
+export function apiDelete<T>(path: string): Promise<T> {
+  return request<T>(path, { method: "DELETE", body: "{}" }, true);
 }

@@ -31,7 +31,9 @@ export function JobDetailPage() {
   if (!data) return <p className="muted">Loading…</p>;
 
   const canCancel = (data.status === "queued" || data.status === "running") && !data.cancel_requested;
-  const canRetry = data.status === "failed" || data.status === "cancelled";
+  // A connection test is never retried as the same job: the user starts a new test from the provider page.
+  const isProviderTest = data.type === "ai.provider_test";
+  const canRetry = (data.status === "failed" || data.status === "cancelled") && !isProviderTest;
 
   return (
     <section>
@@ -69,6 +71,11 @@ export function JobDetailPage() {
           >
             Retry as a new job
           </button>
+        )}
+        {isProviderTest && (data.status === "failed" || data.status === "cancelled") && (
+          <span className="muted">
+            Connection tests are not retried. Start a new one from the <Link to="/providers">AI Provider Manager</Link>.
+          </span>
         )}
         {(cancel.error || retry.error) && <span className="error">{(cancel.error ?? retry.error)?.message}</span>}
       </div>
