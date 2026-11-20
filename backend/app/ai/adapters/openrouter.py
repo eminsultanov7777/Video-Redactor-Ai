@@ -16,6 +16,9 @@ Rules enforced here (same policy as the Gemini adapter):
   ``provider.require_parameters`` is ``true`` (OpenRouter otherwise silently ignores
   parameters an upstream provider does not support). A response naming a different model
   than the one requested is rejected.
+* **Privacy:** every request also sets ``provider.data_collection: "deny"`` and
+  ``provider.zdr: true``, so only upstream providers that do not store/train on prompts and
+  offer Zero Data Retention may serve it.
 * **Credential only in ``Authorization: Bearer``**, never in the URL; no attribution or
   telemetry headers are sent.
 * **One attempt:** no redirects, no retries, ``trust_env=False``, TLS verification, an
@@ -65,6 +68,16 @@ MAX_RESPONSE_BYTES = 4 * 1024 * 1024
 MAX_ERROR_BYTES = 64 * 1024
 MAX_CONNECT_SECONDS = 10.0
 MAX_RETRY_AFTER_SECONDS = 3600.0
+
+#: Sent with every chat request. ``data_collection: "deny"`` excludes upstream providers that
+#: store or train on user data; ``zdr: true`` restricts routing to Zero Data Retention endpoints.
+#: If no allowed provider can serve the model, OpenRouter returns an error (no silent fallback).
+PROVIDER_PREFERENCES = {
+    "allow_fallbacks": False,
+    "require_parameters": True,
+    "data_collection": "deny",
+    "zdr": True,
+}
 
 _FINISH_REASONS = {
     "stop": FinishReason.STOP,
@@ -165,8 +178,9 @@ class OpenRouterAdapter:
             "model": slug,
             "messages": [{"role": message.role.value, "content": message.content} for message in request.messages],
             "stream": False,
-            # Never let OpenRouter swap the upstream provider or drop a parameter silently.
-            "provider": {"allow_fallbacks": False, "require_parameters": True},
+            # Never let OpenRouter swap the upstream provider or drop a parameter silently, and only
+            # route to upstream providers that neither store nor train on the request (privacy).
+            "provider": dict(PROVIDER_PREFERENCES),
         }
         if request.max_output_tokens is not None:
             body["max_completion_tokens"] = request.max_output_tokens

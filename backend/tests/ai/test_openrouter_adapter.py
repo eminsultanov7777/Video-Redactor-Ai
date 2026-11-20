@@ -136,7 +136,7 @@ async def test_successful_generation_maps_request_and_normalizes_response():
             {"role": "user", "content": "follow-up"},
         ],
         "stream": False,
-        "provider": {"allow_fallbacks": False, "require_parameters": True},
+        "provider": {"allow_fallbacks": False, "require_parameters": True, "data_collection": "deny", "zdr": True},
         "max_completion_tokens": 300,
         "temperature": 0.3,
     }
@@ -160,6 +160,25 @@ async def test_free_model_is_requested_by_its_exact_free_variant():
     recorder = Recorder(lambda req: json_response(200, ok_body(model=FREE)))
     response = await generate(recorder, request(FREE), model(FREE))
     assert json.loads(recorder.requests[0].content)["model"] == FREE and response.text == ANSWER
+
+
+@pytest.mark.parametrize("kwargs", [{}, {"max_output_tokens": 10}, {"temperature": 0.0},
+                                    {"max_output_tokens": 5, "temperature": 1.5}])
+@pytest.mark.parametrize("slug", [PAID, FREE])
+async def test_privacy_restrictions_are_always_sent(slug, kwargs):
+    """data_collection=deny and zdr=true on every request, for free and paid models alike."""
+    recorder = Recorder(lambda req: json_response(200, ok_body(model=slug)))
+    await generate(recorder, request(slug, **kwargs), model(slug))
+    provider = json.loads(recorder.requests[0].content)["provider"]
+    assert provider["data_collection"] == "deny" and provider["zdr"] is True
+    assert provider["allow_fallbacks"] is False and provider["require_parameters"] is True
+
+
+def test_privacy_preferences_constant_cannot_drift():
+    from app.ai.adapters.openrouter import PROVIDER_PREFERENCES
+
+    assert PROVIDER_PREFERENCES == {"allow_fallbacks": False, "require_parameters": True,
+                                    "data_collection": "deny", "zdr": True}
 
 
 @pytest.mark.parametrize("raw, expected", [

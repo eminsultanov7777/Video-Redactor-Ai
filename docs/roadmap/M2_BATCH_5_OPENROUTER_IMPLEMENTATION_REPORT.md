@@ -43,7 +43,7 @@ dependency after part 1.
 | Endpoint | `POST https://openrouter.ai/api/v1/chat/completions` (fixed) | Production server `https://openrouter.ai/api/v1` |
 | Auth | `Authorization: Bearer <key>` only | Authentication page |
 | Attribution headers | Not sent | `HTTP-Referer`, `X-OpenRouter-Title`/`X-Title` and categories are optional |
-| Request | `model`, `messages[{role, content}]`, `stream:false`, `max_completion_tokens` (when set; `max_tokens` is deprecated), `temperature` (when set), `provider:{allow_fallbacks:false, require_parameters:true}` | Chat completion and provider-routing pages |
+| Request | `model`, `messages[{role, content}]`, `stream:false`, `max_completion_tokens` (when set; `max_tokens` is deprecated), `temperature` (when set), `provider:{allow_fallbacks:false, require_parameters:true, data_collection:"deny", zdr:true}` (privacy fields added in §9) | Chat completion and provider-routing pages |
 | Response | `id` → provider request ID; `model`; `choices[0].message.content`; `choices[0].finish_reason` | ChatResult schema; normalized finish reasons are `stop`, `length`, `content_filter`, `tool_calls`, `error` |
 | Usage | `prompt_tokens` → input, `completion_tokens` → output, `prompt_tokens_details.cached_tokens` → cached input | Always returned for non-streaming. `usage.include` is deprecated and has no effect |
 | Errors | HTTP status classification; `{"error": {...}}` in a 200 body and `choices[].error` detected | Errors page: a 200 can carry an error |
@@ -177,12 +177,42 @@ was read from website/doc pages only; no `https://openrouter.ai/api/...` endpoin
   OpenRouter reports models differently, valid answers are rejected visibly, never accepted silently.
 - **`require_parameters:true` and `allow_fallbacks:false`** can make requests fail when no single upstream
   provider supports every parameter or is available. That is the intended trade-off for no silent changes.
-- **Data collection.** `provider.data_collection` is left at OpenRouter's default (`allow`). Free variants
-  may depend on providers that log or train on prompts. Exposing this as a user-visible privacy setting is
-  a Batch 6/7 decision; it is not silently changed here.
+- **Data collection.** Resolved by the privacy fix (§9): every request now denies data collection and
+  requires Zero Data Retention.
 - **`GET /api/v1/key` billing.** It is a key-metadata call that performs no generation, but its
   billability is not stated in the docs.
 - **No live verification.** No live call was permitted. An opt-in, explicitly named live smoke test
   remains future work.
 - **Carried over.** The Batch 6 question about ledgering a model-less connectivity test (`ai_usage.model_id`
   is NOT NULL) still applies to both adapters.
+
+## 9. Privacy fix (after Codex review)
+
+**Finding:** OpenRouter's `provider.data_collection` defaults to `allow`, so a request could be served by
+an upstream provider that stores or trains on prompts.
+
+**Change** (`backend/app/ai/adapters/openrouter.py` only; Gemini, gateway and ledger untouched): every
+chat-completions request now sends a copy of the module constant `PROVIDER_PREFERENCES`:
+
+```json
+{"allow_fallbacks": false, "require_parameters": true, "data_collection": "deny", "zdr": true}
+```
+
+- `data_collection: "deny"` restricts routing to upstream providers that do not collect/store user data
+  (documented `provider` field, values `"allow" | "deny"`).
+- `zdr: true` restricts routing to Zero Data Retention endpoints (documented `provider` field).
+- The existing `allow_fallbacks: false` and `require_parameters: true` are unchanged.
+
+**Effect:** if no permitted upstream provider can serve a model (free variants in particular may rely on
+providers that log or train), OpenRouter returns an error, which the adapter maps to a safe category. It
+never silently falls back to a non-private provider. Free availability under these restrictions is
+therefore not guaranteed.
+
+**Tests** (`backend/tests/ai/test_openrouter_adapter.py`):
+- the exact-body test now expects both fields;
+- `test_privacy_restrictions_are_always_sent` covers free and paid models × four combinations of optional
+  settings;
+- `test_privacy_preferences_constant_cannot_drift` pins the constant.
+
+Focused run: `uv run --frozen --extra dev pytest -q -p no:cacheprovider tests/ai/test_openrouter_adapter.py`
+→ **107 passed**. All HTTP is mocked; no real API call was made.
