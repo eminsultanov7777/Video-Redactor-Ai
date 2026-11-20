@@ -34,3 +34,20 @@ def no_real_network(monkeypatch):
 
     monkeypatch.setattr(httpx.HTTPTransport, "handle_request", refuse)
     monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", refuse)
+
+
+@pytest.fixture(autouse=True)
+def no_real_ownership_registry(request, monkeypatch):
+    """Tests never touch the real per-user ownership registry (HKCU).
+
+    Every test gets one fresh in-memory registry, shared by all installations in that test. The
+    opt-in Windows integration tests use their own temporary registry keys instead.
+    """
+    from tests.ai.fakes import InMemoryOwnershipRegistry
+
+    registry = InMemoryOwnershipRegistry()
+    if request.node.get_closest_marker("real_ownership_registry") is None:
+        import app.ai.ownership as ownership
+
+        monkeypatch.setattr(ownership, "create_ownership_registry", lambda: registry)
+    return registry

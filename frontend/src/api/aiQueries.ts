@@ -4,6 +4,7 @@ import {
   apiGet,
   apiPost,
   apiPut,
+  type AiCredentialOwnership,
   type AiCredentialReport,
   type AiDefaultModel,
   type AiKeyStatus,
@@ -37,8 +38,31 @@ export const useAiDefaultModel = () =>
   useQuery({ queryKey: ["ai", "default-model"], queryFn: () => apiGet<AiDefaultModel>(`${AI}/default-model`) });
 
 /** Read-only credential inventory (counts only). Opening the page never deletes anything. */
-export const useAiCredentials = () =>
-  useQuery({ queryKey: ["ai", "credentials"], queryFn: () => apiGet<AiCredentialReport>(`${AI}/credentials`) });
+export const useAiCredentials = (enabled = true) =>
+  useQuery({
+    queryKey: ["ai", "credentials"],
+    queryFn: () => apiGet<AiCredentialReport>(`${AI}/credentials`),
+    enabled,
+  });
+
+/** Whether this installation owns its AI credentials (no identifiers or paths are returned). */
+export const useAiCredentialOwnership = () =>
+  useQuery({
+    queryKey: ["ai", "credential-ownership"],
+    queryFn: () => apiGet<AiCredentialOwnership>(`${AI}/credentials/ownership`),
+  });
+
+export type OwnershipAction = "confirm" | "register-independent" | "transfer";
+
+/** An explicit ownership change, sent only after the user confirmed it in a dialog. */
+export const useOwnershipAction = () => {
+  const invalidate = useInvalidateAi();
+  return useMutation({
+    mutationFn: (action: OwnershipAction) =>
+      apiPost<AiCredentialOwnership>(`${AI}/credentials/ownership/${action}`, { confirm: true }),
+    onSettled: invalidate,
+  });
+};
 
 export const useAiUsage = (filters: AiUsageQuery) =>
   useQuery({

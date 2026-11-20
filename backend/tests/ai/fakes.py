@@ -37,6 +37,8 @@ class InMemorySecretStore:
         self._fail_next: set[str] = set()
         self.written_at: dict[SecretReference, datetime | None] = {}
         self.unrecognized = 0
+        #: Mirrors ``WindowsCredentialManagerSecretStore(legacy_access=...)``: the verified legacy owner only.
+        self.legacy_access = True
         self.clock = lambda: datetime.now(UTC)
         #: Called with the reference just before ``delete``/``delete_owned`` removes it (to simulate races).
         self.before_delete = None
@@ -70,6 +72,8 @@ class InMemorySecretStore:
             return self._items[reference]
         except KeyError:
             pass
+        if not self.legacy_access:
+            raise SecretNotFoundError()
         try:
             return self.legacy[reference]
         except KeyError:
@@ -81,8 +85,9 @@ class InMemorySecretStore:
             self.before_delete(reference)
         self._items.pop(reference, None)
         self.written_at.pop(reference, None)
-        self.legacy.pop(reference, None)
-        self.legacy_written_at.pop(reference, None)
+        if self.legacy_access:
+            self.legacy.pop(reference, None)
+            self.legacy_written_at.pop(reference, None)
 
     def delete_owned(self, reference: SecretReference) -> None:
         self._maybe_fail("delete")
@@ -93,7 +98,7 @@ class InMemorySecretStore:
 
     def contains(self, reference: SecretReference) -> bool:
         self._maybe_fail("contains")
-        return reference in self._items or reference in self.legacy
+        return reference in self._items or (self.legacy_access and reference in self.legacy)
 
     def list_references(self) -> SecretListing:
         self._maybe_fail("list")
@@ -101,6 +106,7 @@ class InMemorySecretStore:
             references=tuple(StoredReference(ref, self.written_at.get(ref)) for ref in self._items),
             legacy=tuple(StoredReference(ref, self.legacy_written_at.get(ref)) for ref in self.legacy),
             unrecognized=self.unrecognized,
+            legacy_access=self.legacy_access,
         )
 
     def references(self) -> set[SecretReference]:
@@ -170,3 +176,51 @@ class FakeWin32Cred:
             del self.items[target]
         except KeyError:
             raise SimulatedWindowsError(1168, "not found") from None
+
+
+class InMemoryOwnershipRegistry:
+    """A fake per-user ownership registry (HKCU) shared by every installation in a test."""
+
+    def __init__(self) -> None:
+        import threading
+
+        self.values: dict[str, str] = {}
+        self._lock = threading.Lock()
+        self.fail_next: set[str] = set()
+        self.writes: list[str] = []
+
+    def lock(self):
+        from contextlib import contextmanager
+
+        from app.ai.ownership import OwnershipRegistryError
+
+        @contextmanager
+        def held():
+            if "lock" in self.fail_next:
+                self.fail_next.discard("lock")
+                raise OwnershipRegistryError()
+            if not self._lock.acquire(timeout=10):
+                raise OwnershipRegistryError()
+            try:
+                yield
+            finally:
+                self._lock.release()
+
+        return held()
+
+    def read(self, name: str) -> str | None:
+        from app.ai.ownership import OwnershipRegistryError
+
+        if "read" in self.fail_next:
+            self.fail_next.discard("read")
+            raise OwnershipRegistryError()
+        return self.values.get(name)
+
+    def write(self, name: str, value: str) -> None:
+        from app.ai.ownership import OwnershipRegistryError
+
+        if "write" in self.fail_next:
+            self.fail_next.discard("write")
+            raise OwnershipRegistryError()
+        self.values[name] = value
+        self.writes.append(name)

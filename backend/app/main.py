@@ -55,7 +55,7 @@ def create_app(settings: Settings | None = None, *, frontend_dist: Path | None =
             app.state.database = database
             app.state.queue = JobQueue(database, lease_seconds=settings.job_lease_seconds)
             app.state.registry = default_registry(settings)
-            app.state.ai_runtime = create_ai_runtime(database, adapters=default_adapters())
+            app.state.ai_runtime = create_ai_runtime(database, adapters=default_adapters(), data_root=layout.root)
             app.state.ai_gateway = app.state.ai_runtime.gateway
             app.state.token = load_or_create_token(layout.folder("run"))
             yield

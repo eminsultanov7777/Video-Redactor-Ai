@@ -17,6 +17,7 @@ export type AiDefaultModel = components["schemas"]["DefaultModelOut"];
 export type AiProviderTest = components["schemas"]["ProviderTestOut"];
 export type AiCredentialReport = components["schemas"]["CredentialReportOut"];
 export type AiProviderCredentials = components["schemas"]["ProviderCredentialsOut"];
+export type AiCredentialOwnership = components["schemas"]["CredentialOwnershipOut"];
 export type AiUsage = components["schemas"]["UsageOut"];
 export type AiUsageList = components["schemas"]["UsageListOut"];
 export type AiUsageSummary = components["schemas"]["UsageSummaryOut"];

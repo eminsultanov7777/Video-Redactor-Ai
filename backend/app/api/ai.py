@@ -165,6 +165,30 @@ class CredentialCleanupIn(_Strict):
     confirm: Literal[True]
 
 
+class ConfirmIn(_Strict):
+    #: Must be ``true``: ownership changes are never made without an explicit confirmation.
+    confirm: Literal[True]
+
+
+class CredentialOwnershipOut(_Strict):
+    """Never contains a namespace, a registry path or a data folder path."""
+
+    status: Literal["owned", "unconfirmed", "foreign", "invalid"] = Field(description=(
+        "owned: this installation owns its AI credentials. unconfirmed: a custom data folder whose credentials were "
+        "never registered (confirm it is the original, or register it as independent). foreign: another "
+        "installation owns these credentials (this folder is a copy, or the original moved). invalid: ownership "
+        "could not be verified. Credential operations, including cleanup, require owned."))
+    legacy_access: bool = Field(description="This installation may use credentials saved by older versions.")
+    standard_location: bool
+    original_present: bool = Field(description="foreign only: the owning installation still has a database.")
+    can_confirm: bool
+    can_register_independent: bool
+    can_transfer: bool
+    legacy_claimable: bool = Field(description=(
+        "owned custom installation that may confirm it is the original to use credentials saved by older versions."))
+    message: str
+
+
 class UsageOut(_Strict):
     id: str
     provider_id: str
@@ -344,6 +368,45 @@ def cleanup_credentials(request: Request, response: Response, body: CredentialCl
     except (UnsafePayloadError, InvalidJobInputError):
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, "invalid credential cleanup request") from None
     return ProviderTestOut(job_id=job.id, status=job.status, status_url=f"/api/v1/jobs/{job.id}")
+
+
+def _ownership_out(access) -> CredentialOwnershipOut:
+    return CredentialOwnershipOut(
+        status=access.status.value, legacy_access=access.legacy_access, standard_location=access.standard_location,
+        original_present=access.original_present, can_confirm=access.can_confirm,
+        can_register_independent=access.can_register_independent, can_transfer=access.can_transfer,
+        legacy_claimable=access.legacy_claimable, message=access.reason,
+    )
+
+
+@router.get("/credentials/ownership", response_model=CredentialOwnershipOut)
+def credential_ownership(request: Request, response: Response) -> CredentialOwnershipOut:
+    """Whether this installation owns its AI credentials. Never deletes or transfers anything implicitly."""
+    _no_store(response)
+    return _ownership_out(_call(_admin(request).credential_ownership))
+
+
+@router.post("/credentials/ownership/confirm", response_model=CredentialOwnershipOut)
+def confirm_credential_ownership(request: Request, response: Response, body: ConfirmIn) -> CredentialOwnershipOut:
+    """Confirm that this custom-location installation is the original one (refused for a known copy)."""
+    _no_store(response)
+    return _ownership_out(_call(_admin(request).confirm_credential_ownership))
+
+
+@router.post("/credentials/ownership/register-independent", response_model=CredentialOwnershipOut)
+def register_independent_installation(request: Request, response: Response,
+                                      body: ConfirmIn) -> CredentialOwnershipOut:
+    """Give this installation its own credentials. Its API keys are cleared and must be added again; no
+    credential is deleted."""
+    _no_store(response)
+    return _ownership_out(_call(_admin(request).register_independent_installation))
+
+
+@router.post("/credentials/ownership/transfer", response_model=CredentialOwnershipOut)
+def transfer_credential_ownership(request: Request, response: Response, body: ConfirmIn) -> CredentialOwnershipOut:
+    """Move ownership here from a registered location that no longer holds a studio database."""
+    _no_store(response)
+    return _ownership_out(_call(_admin(request).transfer_credential_ownership))
 
 
 CURSOR_SEPARATOR = "~"

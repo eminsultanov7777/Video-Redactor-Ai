@@ -12,6 +12,7 @@ import { formatTime } from "../JobsTable";
 import { CredentialsPanel } from "./CredentialsPanel";
 import { errorCategoryLabel, withoutSecret } from "./format";
 import { JobProgress } from "./JobProgress";
+import { OwnershipNotice } from "./OwnershipNotice";
 
 function LastTest({ provider }: { provider: AiProvider }) {
   if (provider.last_test_status === null) return <span className="badge badge-neutral">Not tested</span>;
@@ -222,6 +223,7 @@ export function ProvidersPage() {
   if (providers.data.length === 0) return <p className="muted">No AI providers are registered.</p>;
   return (
     <div className="provider-list">
+      <OwnershipNotice />
       {providers.data.map((provider) => (
         <ProviderCard key={provider.id} provider={provider} />
       ))}

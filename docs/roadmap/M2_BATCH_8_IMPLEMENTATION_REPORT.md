@@ -8,7 +8,7 @@ section per sub-batch. **M2 is not released:** 8.6 is still open, and 8.3 is evi
 | 8.1 Provider-test cancellation race | Done | `3b932607e3fee63e54e0a0b28683108c68bc27a9` |
 | 8.2 Gemini model availability check | Done; audit findings M1/M2 remediated (see the remediation section) | `29effbe7e5b5fdbb8804ae9e0df45377d679d0af`, remediation in the commit that adds that section |
 | 8.3 OpenRouter availability | Resolved as a documented limitation; no check implemented | `57a11b95fe4c70d5641bfeb1e13b910a84c6b1ec` |
-| 8.4 Credential cleanup | Done; per-installation namespace hardening added; awaiting independent audit | `2ff07c2`, hardening `2b0f57b` |
+| 8.4 Credential cleanup | Done; namespace hardening and canonical installation ownership added; awaiting independent audit | `2ff07c2`, `2b0f57b`, ownership in the commit that adds that section |
 | 8.5 Frontend | Done; awaiting independent audit | the commit that adds the 8.5 section |
 | 8.6 Release gate | Not started | — |
 
@@ -618,8 +618,8 @@ is therefore not a breaking credential format change.
 
 ### Remaining limitations
 
-* **Cloned data roots.** A copy of a whole data root (database included) has the same namespace and is
-  treated as the same installation.
+* **Cloned data roots** (resolved by canonical installation ownership below). A copy of a whole data root
+  (database included) had the same namespace and was treated as the same installation.
 * **Deleted databases.** Credentials of a deleted database's namespace stay in Credential Manager and are
   invisible to every installation. They have to be removed manually.
 * **Legacy ownership.** Legacy credentials that are not the configured key stay until the user removes them
@@ -728,3 +728,168 @@ Frontend type check and lint passed. Frontend tests: 51 passed in 5 files.
 * The 10-minute cleanup window is shown as a constant in the UI copy, matching `CLEANUP_MIN_AGE`. It is not
   read from the API.
 * Release verification (Batch 8.6) is not done.
+
+## 8.4 security remediation — canonical installation ownership
+
+**Starting commit:** `f618d2ef3910fc642e37066606058a92a1ff9616`. No migration.
+
+**Confirmed problem (Codex):** the credential namespace lives in the installation's SQLite database. A copied
+data folder therefore carried the same `ai.credential_namespace` and addressed the same Credential Manager
+entries. Key replacement, key removal and cleanup in one copy could break the other, and the legacy v1
+fallback had no ownership check at all.
+
+### Design
+
+* **Ownership registry outside the data root** (`app/ai/ownership.py`):
+  * Location: `HKEY_CURRENT_USER\Software\GTA6MediaStudio\CredentialOwnership`.
+  * Value `<namespace>` (REG_SZ) holds `{"v": 1, "root": "<canonical data root>"}`. Value `legacy-v1` holds the
+    same record for the one installation allowed to use legacy credentials.
+  * Every record is a single `RegSetValueEx`, so writes are atomic.
+  * Claims run under the named mutex `Local\GTA6MediaStudio.CredentialOwnership`, with a 15 s timeout that
+    fails closed. An abandoned mutex is safe, because every claim re-checks under the lock. A per-process
+    lock is held as well.
+  * The registry holds no key or credential value.
+* **Canonical data-root identity:** `canonical_root` uses the real path (`os.path.realpath`, strict) and folds
+  case with `normcase`.
+  * Junctions and symbolic links anywhere in the configured path are rejected (`check_configured_root`).
+  * Other aliases (case, 8.3 names, `subst`) resolve to the same directory and are treated as the same
+    installation. A copy is a different directory.
+* **Resolution** (`CredentialOwnership.resolve`). It applies only claims that are always safe and never
+  depend on which installation starts first:
+  * **No namespace yet:** a new random namespace is claimed in the registry *before* it is stored in the
+    database. A crash in between leaves only an unused registry value.
+  * **Standard location** (`%LOCALAPPDATA%\GTA6MediaStudio`, from `app.config.default_data_root`): an
+    unregistered namespace is claimed automatically. So is legacy v1 ownership when nobody holds it.
+  * **Custom location with an unregistered namespace:** status `unconfirmed`, credentials locked.
+  * **Namespace registered to another root:** status `foreign`, credentials locked. `original_present` says
+    whether the owner's root still has a studio database.
+  * **Damaged or unreadable records, a malformed stored namespace, an unusable path, or a lock timeout:**
+    status `invalid`, fail closed, no automatic repair. A damaged legacy record only removes legacy access.
+* **Enforcement:**
+  * `create_ai_runtime(..., data_root=layout.root)` is now used by both the API and the worker. Its only
+    store factory resolves ownership and builds `WindowsCredentialManagerSecretStore(namespace,
+    legacy_access=…)`.
+  * Unless the status is `owned`, the factory raises `CredentialOwnershipError`. That error is a
+    `SecretStoreUnavailableError`, so every existing path fails closed: key save, replace and remove,
+    provider test, model check, generation, inventory and cleanup.
+  * `AIAdmin` maps the error to `409`, "AI credentials are locked …".
+  * `POST /credentials/cleanup` checks ownership before queuing. The cleanup job fails with "AI credentials
+    are locked: credential ownership is not resolved".
+* **Legacy v1 enforced on every path:**
+  * `get` falls back to v1 only with `legacy_access`. `delete` (key replacement and removal) removes the v1
+    target only with `legacy_access`. Cleanup never touches v1 at all.
+  * A store without legacy access cannot read, overwrite or delete a v1 credential, even when its database
+    references that credential's ID.
+  * The inventory counts a v1 credential as the configured key only for the legacy owner. Every other v1
+    credential is `legacy_uncertain`.
+* **Explicit actions.** Each needs `{"confirm": true}`, runs under the lock, re-checks the state there, and
+  never deletes a credential:
+  * `POST /api/v1/ai/credentials/ownership/confirm`: confirms an `unconfirmed` custom installation as the
+    original.
+    * It is refused when the standard installation's database (opened read-only) holds the same namespace,
+      because the folder is then its copy. It is also refused when the standard database cannot be read.
+    * It also claims legacy ownership, but only if nobody holds it and the standard location has no
+      database.
+    * It is offered to an owned custom installation as `legacy_claimable` under the same conditions.
+  * `POST …/ownership/register-independent`: claims a new namespace, then stores it, clears every
+    provider's `secret_ref` and test status, and resets model availability. The user re-enters the keys.
+  * `POST …/ownership/transfer`: allowed only for `foreign` when the registered root no longer holds a studio
+    database (a moved installation). The legacy record moves only if it pointed at the old root.
+  * `GET …/ownership` returns the status, the flags and a fixed message. It never returns a namespace,
+    registry path or folder path.
+* **Backup, restore and relocation:**
+  * A restore at the same canonical path keeps ownership.
+  * A copy, or a restore into another folder, is `foreign` and must register independently.
+  * A moved original needs an explicit transfer. A transfer is refused while the old location still has a
+    database.
+* **UI** (`OwnershipNotice.tsx`, `CredentialsPanel.tsx`):
+  * A notice at the top of the Providers tab explains a locked state. It offers only the actions the backend
+    allows, each behind the accessible `ConfirmDialog`.
+  * The stored-credentials panel does not request the inventory and offers no cleanup unless ownership is
+    `owned`, including when ownership cannot be checked.
+  * An owned custom installation with claimable legacy keys gets a separate notice.
+  * Model checks and availability wording are unchanged.
+
+### How existing originals keep their keys
+
+* **Standard installation:** its existing namespace and legacy record are claimed automatically on the
+  first resolution. Its v2 and v1 keys keep working without being re-entered.
+* **Custom-location original:** stays locked until the user confirms it. Then it keeps its namespace, its
+  v2 keys and (when the standard location has no database) its v1 keys.
+
+### Files
+
+* **Backend:** `app/ai/ownership.py` (new), `app/ai/secrets.py`, `app/ai/credentials.py`, `app/ai/service.py`,
+  `app/ai/gateway.py` (`reset_secret_store`), `app/ai/admin.py`, `app/api/ai.py`, `app/jobs/ai_jobs.py`,
+  `app/main.py`, `app/worker.py`, `pyproject.toml` (a pytest marker).
+* **Backend tests:** `tests/conftest.py` (autouse in-memory ownership registry, so the suite never touches
+  HKCU), `tests/ai/fakes.py`, `tests/ai/test_credential_ownership.py` (new),
+  `tests/ai/test_windows_ownership_integration.py` (new, opt-in), `test_credential_cleanup.py`,
+  `test_secrets.py`, `test_gateway.py`, `test_gemini_adapter.py`.
+* **Frontend:** `src/api/aiQueries.ts`, `src/api/client.ts`, `src/api/schema.d.ts`,
+  `src/pages/ai/OwnershipNotice.tsx` (new), `CredentialsPanel.tsx`, `ProvidersPage.tsx`, `credentials.test.tsx`.
+
+### Tests
+
+`tests/ai/test_credential_ownership.py` has 23 tests:
+
+1. Standard upgrade keeps the namespace, the v2 and v1 keys, and the registry records, with no key in the
+   registry.
+2. A copy started before the original stays `unconfirmed`. Its confirmation is refused as a copy of the
+   standard installation, it is locked for set, remove, report and cleanup, and it becomes `foreign` once the
+   original starts.
+3. A copy started after the original is `foreign` and locked.
+4. Six simultaneous resolutions of one installation agree on one namespace. Four simultaneous new
+   installations get distinct namespaces.
+5. Two databases share one fake Credential Manager.
+6. to 8. A copy cannot replace, remove or clean up the original's credentials, and nothing changes on either
+   side. After independent registration, replacement and removal in either installation never affect the
+   other.
+9. A copied pre-namespace database cannot read, overwrite or delete the v1 key. The standard original keeps
+   it.
+10. A custom original is locked until confirmed and then keeps its namespace and keys. A second copy of it is
+    `foreign` and cannot confirm. A custom installation cannot take legacy ownership from the standard one.
+11. Transfer is refused while the old location exists and allowed after a move. A backup restored in place
+    keeps ownership; restored elsewhere it is `foreign`.
+12. A failed registry claim stores no namespace and the next attempt succeeds. A lock failure fails closed. An
+    independent registration interrupted after the claim changes nothing and can be retried.
+13. Damaged records fail closed and are never repaired. A damaged legacy record removes legacy access only.
+    Unresolved ownership blocks the inventory (`409`), cleanup (`409`) and key saves (`409`). The cleanup job
+    fails without deleting. Ownership actions need `confirm: true`. The ownership response contains no
+    namespace, registry path or folder path.
+14. All existing provider, model-check, cleanup and secrets tests pass. `test_secrets.py` adds: without legacy
+    access, a store never reads, deletes or replaces a v1 credential.
+
+**Frontend** (`credentials.test.tsx`, 5 new tests):
+
+* A locked panel does not request the inventory, offers no cleanup, and shows no identifier.
+* Independent registration happens only after confirmation; Escape sends nothing.
+* Confirmation and transfer are offered only when the backend allows them, and refusals are shown.
+* An owned custom installation with legacy keys gets its own notice.
+* An ownership check that fails keeps the panel locked.
+
+**Opt-in Windows integration** (`STUDIO_RUN_WINDOWS_CREDENTIAL_INTEGRATION=1`, run on this machine with a
+temporary HKCU key, a temporary mutex and throwaway credentials): **5 passed**, 3 ownership and 2 Credential
+Manager.
+
+* The real registry reads and writes records and rejects non-REG_SZ values.
+* The real mutex serializes five simultaneous registrations into one namespace.
+* A real copied data folder is `foreign` and locked. After independent registration it stores its key in its
+  own namespace, while the original's key is unchanged.
+* No temporary registry key was left behind, and the production key was not created.
+
+**Full `scripts/check.ps1`:** all checks passed. Backend 707 passed, 11 skipped (the opt-in Windows tests, now including the 3 ownership tests, and one symlink test that needs privileges). API contract current. Frontend type check and lint passed. Frontend tests: 56 passed in 5 files.
+
+### Remaining limitations
+
+* **Wiped registry.** If HKCU is wiped (another Windows profile, a reset), the standard location re-claims
+  automatically and a custom location needs confirmation again.
+* **Something placed at the standard path.** A copy put at the standard path while the original is elsewhere
+  and unregistered would be treated as the standard installation.
+* **Mutex scope.** The mutex is per logon session (`Local\`). Two sessions of the same user registering at the
+  same instant rely on the re-check and atomic writes instead.
+* **Old namespaces.** Credentials of a namespace whose database is gone stay in Credential Manager, invisible
+  to every installation. Remove them manually.
+* **Registry cleanup.** No action deletes registry records. Unused records are harmless and contain no
+  secrets.
+* **Browser.** The UI was verified with Vitest and jsdom only, not in a browser against a running API.

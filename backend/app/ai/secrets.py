@@ -8,15 +8,16 @@ Credential target names (Batch 8.4 hardening):
 
 * ``GTA6MediaStudio:ai:v2:{namespace}:{provider}:{opaque hex}``: every credential
   written now. ``namespace`` is this installation's credential namespace (32
-  lowercase hex characters, created once and kept in the installation's own
-  database), so installations with different data roots under the same Windows
-  user never enumerate, clean up or overwrite each other's credentials.
+  lowercase hex characters kept in the installation's database). A store is only
+  ever built for a namespace this data root verifiably owns according to the
+  per-user ownership registry outside the data root (``app.ai.ownership``), so a
+  copied data root never addresses the original's credentials.
 * ``GTA6MediaStudio:ai:v1:{provider}:{opaque hex}``: the earlier, shared
-  format. Such credentials are still *read* (a key configured before namespaces
-  existed keeps working) and are removed only by an explicit key replacement or
-  key removal of the configured reference. Their ownership is otherwise
-  uncertain, so enumeration reports them separately and cleanup never deletes
-  them. Nothing migrates them automatically.
+  format. Only a store built with ``legacy_access=True`` (the installation the
+  ownership registry records as the legacy owner) reads them as a fallback or
+  removes them on an explicit key replacement or removal. Every other store never
+  reads, overwrites or deletes them; enumeration reports them separately and
+  cleanup never deletes them. Nothing migrates them automatically.
 """
 
 from __future__ import annotations
@@ -175,6 +176,8 @@ class SecretListing:
     #: Targets under either prefix that are not exactly in the expected format or are not Generic
     #: credentials. They are reported, never parsed further and never deleted.
     unrecognized: int
+    #: Whether this store may read and remove legacy credentials (the verified legacy owner only).
+    legacy_access: bool = False
 
 
 def _parse_reference(rest: str) -> SecretReference | None:
@@ -215,7 +218,8 @@ class SecretStore(Protocol):
 
     def delete(self, reference: SecretReference) -> None:
         """Remove the credential of a reference this installation configured (key replacement or
-        removal): this installation's credential and a legacy one with the same reference."""
+        removal): this installation's credential and, only with legacy access, a legacy one with the
+        same reference."""
         ...
 
     def delete_owned(self, reference: SecretReference) -> None:
@@ -275,8 +279,10 @@ class WindowsCredentialManagerSecretStore:
     target name. Raw pywin32 exceptions are never propagated.
     """
 
-    def __init__(self, namespace: str) -> None:
+    def __init__(self, namespace: str, *, legacy_access: bool = False) -> None:
         self._namespace = validate_namespace(namespace)
+        #: Only the installation recorded as the legacy owner may read or remove legacy v1 credentials.
+        self._legacy_access = legacy_access is True
         if sys.platform != "win32":
             raise SecretStoreUnavailableError()
         try:
@@ -325,10 +331,12 @@ class WindowsCredentialManagerSecretStore:
             raise SecretStoreOperationError() from None
 
     def get(self, reference: SecretReference) -> SecretStr:
-        """This installation's credential, or else a legacy one with the same reference."""
+        """This installation's credential, or else (legacy owner only) a legacy one with the same reference."""
         try:
             return self._read(self._target(reference))
         except SecretNotFoundError:
+            if not self._legacy_access:
+                raise
             return self._read(self._legacy_target(reference))
 
     def _read(self, target: str) -> SecretStr:
@@ -355,7 +363,8 @@ class WindowsCredentialManagerSecretStore:
 
     def delete(self, reference: SecretReference) -> None:
         self._delete_target(self._target(reference))
-        self._delete_target(self._legacy_target(reference))
+        if self._legacy_access:
+            self._delete_target(self._legacy_target(reference))
 
     def delete_owned(self, reference: SecretReference) -> None:
         self._delete_target(self._target(reference))
@@ -372,7 +381,8 @@ class WindowsCredentialManagerSecretStore:
         owned, bad_owned = self._enumerate(f"{TARGET_PREFIX}:{self._namespace}:",
                                            lambda target: parse_target(target, self._namespace))
         legacy, bad_legacy = self._enumerate(f"{LEGACY_TARGET_PREFIX}:", parse_legacy_target)
-        return SecretListing(references=owned, legacy=legacy, unrecognized=bad_owned + bad_legacy)
+        return SecretListing(references=owned, legacy=legacy, unrecognized=bad_owned + bad_legacy,
+                             legacy_access=self._legacy_access)
 
     def _enumerate(
         self, prefix: str, parse: Callable[[object], SecretReference | None],
@@ -413,9 +423,13 @@ def _utc_or_none(value: object) -> datetime | None:
         return None
 
 
-def create_secret_store(namespace: str) -> SecretStore:
-    """Create the one explicitly supported production backend for this installation, or fail closed."""
-    return WindowsCredentialManagerSecretStore(namespace)
+def create_secret_store(namespace: str, *, legacy_access: bool = False) -> SecretStore:
+    """Create the one explicitly supported production backend for this installation, or fail closed.
+
+    Production callers obtain ``namespace`` and ``legacy_access`` only from a verified ownership
+    resolution (``app.ai.ownership``); see ``create_ai_runtime``.
+    """
+    return WindowsCredentialManagerSecretStore(namespace, legacy_access=legacy_access)
 
 
 class SecretLifecycle:

@@ -63,7 +63,16 @@ beforeEach(() => {
   providers = [provider(), provider({ id: "openrouter", display_name: "OpenRouter", key_configured: false })];
   api.route("GET", "/api/v1/ai/providers", () => providers);
   api.route("GET", "/api/v1/ai/default-model", () => ({ model_id: null, provider_id: null, updated_at: null, usable: false }));
+  api.route("GET", "/api/v1/ai/credentials/ownership", () => ownership());
 });
+
+function ownership(overrides: Record<string, unknown> = {}) {
+  return {
+    status: "owned", legacy_access: true, standard_location: true, original_present: false, can_confirm: false,
+    can_register_independent: false, can_transfer: false, legacy_claimable: false,
+    message: "This installation owns its AI credentials.", ...overrides,
+  };
+}
 
 afterEach(() => {
   cleanup();
@@ -333,5 +342,99 @@ describe("stored credentials", () => {
     fireEvent.click(await within(await panel()).findByRole("button", { name: "Clean up 1…" }));
     fireEvent.click(within(await screen.findByRole("dialog")).getByRole("button", { name: "Delete unused credentials" }));
     expect(await screen.findByText(/The cleanup could not start: the OS credential store is unavailable/)).toBeTruthy();
+  });
+});
+
+// --------------------------------------------------------------------------- credential ownership
+
+describe("credential ownership", () => {
+  const COPY_MESSAGE =
+    "This data folder is a copy of another installation, which still owns these AI credentials. Register this " +
+    "copy as an independent installation and add its API keys again.";
+
+  it("locks the panel and never offers cleanup while ownership is unresolved", async () => {
+    const current = ownership({ status: "foreign", original_present: true, can_register_independent: true,
+                              legacy_access: false, standard_location: false, message: COPY_MESSAGE });
+    api.route("GET", "/api/v1/ai/credentials/ownership", () => current);
+    api.route("GET", "/api/v1/ai/credentials", () => report({
+      providers: [providerCredentials({ unused: 2, unused_cleanable: 2 })],
+    }));
+    renderAt("/providers");
+    const notice = await screen.findByRole("alert");
+    expect(within(notice).getByRole("heading", { name: "AI credentials are locked" })).toBeTruthy();
+    expect(within(notice).getByText(COPY_MESSAGE)).toBeTruthy();
+    expect(within(notice).queryByRole("button", { name: /original installation/ })).toBeNull();
+    expect(within(notice).queryByRole("button", { name: /Transfer/ })).toBeNull();
+    expect(await screen.findByText(/Locked: this installation's credential ownership is not resolved/)).toBeTruthy();
+    expect(screen.queryByRole("button", { name: /Clean up/ })).toBeNull();
+    expect(gets("/api/v1/ai/credentials")).toHaveLength(0);   // the inventory is not even requested
+    expect(document.body.innerHTML).not.toMatch(/GTA6MediaStudio|HKEY|Software\|[0-9a-f]{32}/);
+    expect(api.calls.filter((c) => c.method !== "GET")).toHaveLength(0);
+  });
+
+  it("registers a copy independently only after confirmation, then unlocks", async () => {
+    let current = ownership({ status: "foreign", original_present: true, can_register_independent: true,
+                              legacy_access: false, message: COPY_MESSAGE });
+    api.route("GET", "/api/v1/ai/credentials/ownership", () => current);
+    api.route("GET", "/api/v1/ai/credentials", () => report());
+    api.route("POST", "/api/v1/ai/credentials/ownership/register-independent", () => {
+      current = ownership({ legacy_access: false });
+      return current;
+    });
+    renderAt("/providers");
+    const notice = await screen.findByRole("alert");
+    fireEvent.click(within(notice).getByRole("button", { name: "Register as an independent installation…" }));
+    const dialog = await screen.findByRole("dialog", { name: "Register as an independent installation?" });
+    expect(dialog.textContent).toMatch(/cleared and must be added again/);
+    expect(dialog.textContent).toMatch(/No credential is deleted/);
+    fireEvent.keyDown(dialog, { key: "Escape" });
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    expect(posts("/api/v1/ai/credentials/ownership/register-independent")).toHaveLength(0);
+
+    fireEvent.click(within(notice).getByRole("button", { name: "Register as an independent installation…" }));
+    fireEvent.click(within(await screen.findByRole("dialog")).getByRole("button", { name: "Register independently" }));
+    expect(await screen.findByText(/Add this installation's API keys again/)).toBeTruthy();
+    expect(posts("/api/v1/ai/credentials/ownership/register-independent")[0].body).toEqual({ confirm: true });
+    await waitFor(() => expect(gets("/api/v1/ai/credentials").length).toBeGreaterThan(0));
+  });
+
+  it("offers confirmation and transfer only when the backend allows them, and shows refusals", async () => {
+    api.route("GET", "/api/v1/ai/credentials/ownership", () => ownership({
+      status: "unconfirmed", can_confirm: true, can_register_independent: true, legacy_access: false,
+      standard_location: false, message: "This installation uses a custom data folder whose AI credentials were never registered.",
+    }));
+    api.route("POST", "/api/v1/ai/credentials/ownership/confirm", () => new Reply(409, {
+      detail: "The standard installation's database uses the same credentials, so this folder is its copy.",
+    }));
+    renderAt("/providers");
+    const notice = await screen.findByRole("alert");
+    expect(within(notice).queryByRole("button", { name: /Transfer/ })).toBeNull();
+    fireEvent.click(within(notice).getByRole("button", { name: "This is the original installation…" }));
+    const dialog = await screen.findByRole("dialog", { name: "Confirm this is the original installation?" });
+    expect(dialog.textContent).toMatch(/not a copy of it/);
+    expect(document.activeElement).toBe(within(dialog).getByRole("button", { name: "Cancel" }));
+    fireEvent.click(within(dialog).getByRole("button", { name: "Yes, this is the original" }));
+    expect(await screen.findByText(/Ownership was not changed: The standard installation's database/)).toBeTruthy();
+  });
+
+  it("explains keys from an older version for an owned custom installation", async () => {
+    api.route("GET", "/api/v1/ai/credentials/ownership", () => ownership({
+      legacy_access: false, legacy_claimable: true, can_confirm: true, standard_location: false,
+    }));
+    api.route("GET", "/api/v1/ai/credentials", () => report());
+    renderAt("/providers");
+    expect(await screen.findByRole("heading", { name: "Keys from an older version" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "This is the original installation…" })).toBeTruthy();
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
+
+  it("fails closed when ownership cannot be checked", async () => {
+    api.route("GET", "/api/v1/ai/credentials/ownership", () => new Reply(503, { detail: "the OS credential store is unavailable" }));
+    api.route("GET", "/api/v1/ai/credentials", () => report({
+      providers: [providerCredentials({ unused: 1, unused_cleanable: 1 })],
+    }));
+    renderAt("/providers");
+    expect(await screen.findByText(/Credential ownership could not be checked/)).toBeTruthy();
+    expect(screen.queryByRole("button", { name: /Clean up/ })).toBeNull();
   });
 });

@@ -1,6 +1,6 @@
 import { useQueryClient } from "@tanstack/react-query";
 import { useCallback, useState } from "react";
-import { useAiCredentials, useStartCredentialCleanup } from "../../api/aiQueries";
+import { useAiCredentialOwnership, useAiCredentials, useStartCredentialCleanup } from "../../api/aiQueries";
 import type { AiProvider, AiProviderCredentials, JobDetail } from "../../api/client";
 import { formatTime } from "../JobsTable";
 import { ConfirmDialog } from "./ConfirmDialog";
@@ -46,12 +46,14 @@ export function cleanupOutcome(job: JobDetail) {
 }
 
 function ProviderRow({
-  item, name, onStarted, running,
+  item, name, onStarted, running, locked,
 }: {
   item: AiProviderCredentials;
   name: string;
   onStarted: (providerId: string, jobId: string) => void;
   running: boolean;
+  /** Ownership unresolved: no destructive action is offered. */
+  locked: boolean;
 }) {
   const [confirming, setConfirming] = useState(false);
   const start = useStartCredentialCleanup();
@@ -73,7 +75,9 @@ function ProviderRow({
       <td>{item.unused_unknown_time}</td>
       <td>{item.oldest_unused_written_at ? formatTime(item.oldest_unused_written_at) : "—"}</td>
       <td>
-        {item.unused_cleanable > 0 ? (
+        {locked ? (
+          <span className="muted">Locked until ownership is resolved</span>
+        ) : item.unused_cleanable > 0 ? (
           <button type="button" className="danger" disabled={running || start.isPending}
                   onClick={() => setConfirming(true)}>
             Clean up {item.unused_cleanable}…
@@ -120,7 +124,9 @@ function ProviderRow({
  * credential name, reference or namespace is ever shown. Opening the page only reads the inventory.
  */
 export function CredentialsPanel({ providers }: { providers: AiProvider[] }) {
-  const report = useAiCredentials();
+  const ownership = useAiCredentialOwnership();
+  const owned = ownership.data?.status === "owned";
+  const report = useAiCredentials(owned);
   const client = useQueryClient();
   const [cleanup, setCleanup] = useState<{ providerId: string; jobId: string } | null>(null);
   const [running, setRunning] = useState(false);
@@ -131,7 +137,16 @@ export function CredentialsPanel({ providers }: { providers: AiProvider[] }) {
   }, [client]);
 
   let body;
-  if (report.isError) {
+  if (!ownership.data && !ownership.isError) {
+    body = <p className="muted">Checking credential ownership…</p>;
+  } else if (!owned) {
+    body = (
+      <p className="warning">
+        Locked: this installation&apos;s credential ownership is not resolved (see the notice at the top of this
+        page). Stored credentials are not listed and cannot be cleaned up until it is.
+      </p>
+    );
+  } else if (report.isError) {
     body = <p className="error">The credential inventory is unavailable: {report.error.message}</p>;
   } else if (!report.data) {
     body = <p className="muted">Checking stored credentials…</p>;
@@ -165,6 +180,7 @@ export function CredentialsPanel({ providers }: { providers: AiProvider[] }) {
                     item={item}
                     name={names.get(item.provider_id) ?? item.provider_id}
                     running={running}
+                    locked={!owned}
                     onStarted={(providerId, jobId) => {
                       setRunning(true);
                       setCleanup({ providerId, jobId });
@@ -201,7 +217,7 @@ export function CredentialsPanel({ providers }: { providers: AiProvider[] }) {
     <article className="card" aria-labelledby="credentials-heading">
       <header className="provider-header">
         <h2 id="credentials-heading">Stored credentials</h2>
-        <button type="button" onClick={() => void report.refetch()} disabled={report.isFetching}>
+        <button type="button" onClick={() => void report.refetch()} disabled={!owned || report.isFetching}>
           {report.isFetching ? "Refreshing…" : "Refresh"}
         </button>
       </header>

@@ -427,7 +427,7 @@ def test_worker_starts_without_provider_configuration(settings):
 @pytest.mark.asyncio
 async def test_worker_job_context_receives_the_shared_gateway(database, layout):
     queue = JobQueue(database)
-    runtime = create_ai_runtime(database)
+    runtime = create_ai_runtime(database, data_root=layout.root)
     captured = []
 
     async def handler(context):

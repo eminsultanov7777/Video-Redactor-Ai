@@ -1,21 +1,16 @@
-"""Credential namespace, inventory and explicit cleanup of unused AI credentials (M2 Batch 8.4).
+"""Credential inventory and explicit cleanup of unused AI credentials (M2 Batch 8.4).
 
-**Namespace.** Every installation (data root) has its own credential namespace: 32
-random lowercase hex characters, created once and kept in that installation's
-``settings`` table under :data:`NAMESPACE_SETTING`. It is never regenerated or
-overwritten; a malformed stored value fails closed. New credentials are written
-under ``GTA6MediaStudio:ai:v2:{namespace}:…``, and enumeration lists only this
-namespace, so installations with different data roots under the same Windows user
-never see, report or delete each other's credentials. The namespace travels with the
-database (backups and restores keep it). A copy of the whole data root is the same
-installation.
+**Namespace and ownership.** Credentials are written under
+``GTA6MediaStudio:ai:v2:{namespace}:…``. A store is only built for a namespace this data root
+owns according to the per-user ownership registry outside the data root (``app.ai.ownership``),
+and enumeration lists only that namespace, so a copied data root never sees, reports or deletes
+the original's credentials.
 
 **Legacy credentials** (the shared ``GTA6MediaStudio:ai:v1:…`` format written before
-namespaces existed) are still read, so a configured key keeps working. Unless one is
-this installation's configured key, its ownership is uncertain: it is counted as
-``legacy_uncertain`` and is never deleted by cleanup. Nothing migrates or removes
-legacy credentials automatically; an explicit key replacement or removal of the
-configured key removes that key's credential in either format, as before.
+namespaces existed) count as this installation's configured key only for the verified legacy
+owner (``SecretListing.legacy_access``). Every other legacy credential is counted as
+``legacy_uncertain`` and is never deleted by cleanup. Nothing migrates or removes legacy
+credentials automatically.
 
 Two sources of truth are compared: ``ai_providers.secret_ref`` in SQLite (the one
 active credential per provider) and Windows Credential Manager. Nothing is persisted
@@ -44,53 +39,19 @@ about the comparison; it is recomputed on every request.
 
 from __future__ import annotations
 
-import json
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from datetime import datetime, timedelta
-from uuid import uuid4
 
 from sqlalchemy import exists, select
-from sqlalchemy.dialects.sqlite import insert
 
-from app.ai.secrets import SecretListing, SecretStore, StoredReference, validate_namespace
+from app.ai.secrets import SecretListing, SecretStore, StoredReference
 from app.db.engine import Database
-from app.db.models import AIProvider, Job, Setting, utc_now
+from app.db.models import AIProvider, Job, utc_now
 
 #: An unused credential younger than this is never deleted: it may belong to a key change whose
 #: database activation has not committed yet. Generous, to tolerate clock adjustments.
 CLEANUP_MIN_AGE = timedelta(minutes=10)
-
-#: ``settings`` key holding this installation's credential namespace (a JSON string; not a secret).
-NAMESPACE_SETTING = "ai.credential_namespace"
-
-
-def credential_namespace(database: Database) -> str:
-    """This installation's credential namespace, created on first use and stable afterwards.
-
-    Creation is ``INSERT … ON CONFLICT DO NOTHING`` followed by a read in the same write
-    transaction, so the API and the worker always agree on one value. An existing value is never
-    replaced; a malformed one raises ``SecretStoreUnavailableError`` (fail closed).
-    """
-    with database.read() as session:
-        stored = session.get(Setting, NAMESPACE_SETTING)
-        if stored is not None:
-            return _decode_namespace(stored.value_json)
-    with database.write() as session:
-        session.execute(insert(Setting).values(
-            key=NAMESPACE_SETTING, value_json=json.dumps(uuid4().hex), updated_at=utc_now(),
-        ).on_conflict_do_nothing(index_elements=["key"]))
-        value = session.scalar(select(Setting.value_json).where(Setting.key == NAMESPACE_SETTING))
-    return _decode_namespace(value)
-
-
-def _decode_namespace(value_json: object) -> str:
-    try:
-        value = json.loads(value_json) if isinstance(value_json, str) else None
-    except ValueError:
-        value = None
-    return validate_namespace(value)
-
 
 @dataclass(frozen=True)
 class ProviderCredentials:
@@ -167,7 +128,8 @@ def credential_inventory(
     legacy_uncertain = 0
     for item in listing.legacy:
         key = (item.reference.provider_id, item.reference.opaque_id.hex)
-        if active.get(item.reference.provider_id) == key[1]:
+        # Only the verified legacy owner's store may treat a legacy credential as its configured key.
+        if listing.legacy_access and active.get(item.reference.provider_id) == key[1]:
             legacy_active.add(key)
         else:
             legacy_uncertain += 1
@@ -230,6 +192,6 @@ def delete_unused_credentials(
 
 
 __all__ = [
-    "CLEANUP_MIN_AGE", "NAMESPACE_SETTING", "CleanupCounts", "CredentialInventory", "ProviderCredentials",
-    "credential_inventory", "credential_namespace", "delete_unused_credentials",
+    "CLEANUP_MIN_AGE", "CleanupCounts", "CredentialInventory", "ProviderCredentials", "credential_inventory",
+    "delete_unused_credentials",
 ]

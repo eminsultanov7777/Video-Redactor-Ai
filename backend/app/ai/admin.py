@@ -34,6 +34,13 @@ from app.ai.adapters.base import ModelAvailabilityChecker, ProviderAdapter
 from app.ai.catalog import CuratedModel, curated_models
 from app.ai.contracts import ModelCapability
 from app.ai.credentials import CredentialInventory, credential_inventory
+from app.ai.ownership import (
+    CredentialAccess,
+    CredentialOwnership,
+    CredentialOwnershipError,
+    OwnershipActionError,
+    OwnershipStatus,
+)
 from app.ai.secrets import (
     SecretCleanupPendingError,
     SecretCleanupState,
@@ -76,6 +83,10 @@ def _not_found(what: str) -> AdminError:
 
 
 _STORE_UNAVAILABLE = AdminError(AdminErrorKind.UNAVAILABLE, "the OS credential store is unavailable")
+_OWNERSHIP_UNRESOLVED = AdminError(
+    AdminErrorKind.CONFLICT,
+    "AI credentials are locked: this installation's credential ownership is not resolved (see Stored credentials)",
+)
 
 
 def _store_error() -> AdminError:
@@ -182,6 +193,9 @@ class AIAdmin:
         database: Database,
         adapters: Mapping[str, ProviderAdapter],
         secret_store: Callable[[], SecretStore],
+        *,
+        ownership: CredentialOwnership | None = None,
+        reset_secret_store: Callable[[], None] | None = None,
     ) -> None:
         self._database = database
         self._provider_ids = tuple(sorted(adapters))
@@ -190,6 +204,9 @@ class AIAdmin:
             provider_id for provider_id, adapter in adapters.items() if isinstance(adapter, ModelAvailabilityChecker)
         )
         self._secret_store = secret_store
+        #: ``None`` only in test runtimes with an injected store (treated as owned).
+        self._ownership = ownership
+        self._reset_secret_store = reset_secret_store
 
     # -- providers -------------------------------------------------------------------------
 
@@ -287,6 +304,8 @@ class AIAdmin:
     def _lifecycle(self) -> SecretLifecycle:
         try:
             return SecretLifecycle(self._secret_store())
+        except CredentialOwnershipError:
+            raise _OWNERSHIP_UNRESOLVED from None
         except SecretStoreUnavailableError:
             raise _STORE_UNAVAILABLE from None
         except Exception:
@@ -408,6 +427,8 @@ class AIAdmin:
         """Compare stored credentials with configured keys. Read-only; no reference or value is returned."""
         try:
             listing = self._secret_store().list_references()
+        except CredentialOwnershipError:
+            raise _OWNERSHIP_UNRESOLVED from None
         except SecretStoreUnavailableError:
             raise _STORE_UNAVAILABLE from None
         except Exception:
@@ -415,8 +436,50 @@ class AIAdmin:
         return credential_inventory(self._database, listing, self._provider_ids)
 
     def ensure_cleanable(self, provider_id: str) -> None:
-        """Raise unless an explicit credential cleanup can be queued for this provider."""
+        """Raise unless an explicit credential cleanup can be queued: registered provider, owned credentials."""
         self._require_registered(provider_id)
+        if self._ownership is not None and self.credential_ownership().status is not OwnershipStatus.OWNED:
+            raise _OWNERSHIP_UNRESOLVED
+
+    # -- credential ownership (Batch 8.4 security remediation) ---------------------------
+
+    def credential_ownership(self) -> CredentialAccess:
+        """This data root's credential ownership (performs only the always-safe automatic claims)."""
+        if self._ownership is None:
+            return CredentialAccess(OwnershipStatus.OWNED, None, False, False, False, False, False, False, False,
+                                    "This installation owns its AI credentials.")
+        try:
+            return self._ownership.resolve()
+        except SecretStoreUnavailableError:
+            raise _STORE_UNAVAILABLE from None
+        except Exception:
+            raise AdminError(AdminErrorKind.INTERNAL, "credential ownership could not be checked") from None
+
+    def _ownership_action(self, action: str) -> CredentialAccess:
+        if self._ownership is None:
+            raise AdminError(AdminErrorKind.CONFLICT, "credential ownership is not managed in this configuration")
+        try:
+            result = getattr(self._ownership, action)()
+        except OwnershipActionError as exc:
+            raise AdminError(AdminErrorKind.CONFLICT, str(exc)) from None
+        except SecretStoreUnavailableError:
+            raise _STORE_UNAVAILABLE from None
+        except Exception:
+            raise AdminError(AdminErrorKind.INTERNAL, "credential ownership could not be updated") from None
+        finally:
+            if self._reset_secret_store is not None:
+                self._reset_secret_store()
+        log.info("AI credential ownership action %s: status=%s", action, result.status.value)
+        return result
+
+    def confirm_credential_ownership(self) -> CredentialAccess:
+        return self._ownership_action("confirm_original")
+
+    def register_independent_installation(self) -> CredentialAccess:
+        return self._ownership_action("register_independent")
+
+    def transfer_credential_ownership(self) -> CredentialAccess:
+        return self._ownership_action("transfer")
 
     # -- models and default ----------------------------------------------------------------
 

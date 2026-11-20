@@ -452,7 +452,9 @@ def test_default_adapters_include_gemini_and_are_wired_into_api_and_worker():
     adapters = default_adapters()
     assert sorted(adapters) == ["gemini", "openrouter"] and isinstance(adapters["gemini"], GeminiAdapter)
     for module in (main, worker):
-        assert "create_ai_runtime(database, adapters=default_adapters())" in inspect.getsource(module)
+        # Production runtimes always resolve credential ownership for their own data root.
+        assert ("create_ai_runtime(database, adapters=default_adapters(), data_root=layout.root)"
+                in inspect.getsource(module))
 
 
 async def test_the_test_suite_cannot_reach_the_real_network():

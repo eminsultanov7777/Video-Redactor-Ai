@@ -373,6 +373,87 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/ai/credentials/ownership": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Credential Ownership
+         * @description Whether this installation owns its AI credentials. Never deletes or transfers anything implicitly.
+         */
+        get: operations["credential_ownership_api_v1_ai_credentials_ownership_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/ai/credentials/ownership/confirm": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Confirm Credential Ownership
+         * @description Confirm that this custom-location installation is the original one (refused for a known copy).
+         */
+        post: operations["confirm_credential_ownership_api_v1_ai_credentials_ownership_confirm_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/ai/credentials/ownership/register-independent": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Register Independent Installation
+         * @description Give this installation its own credentials. Its API keys are cleared and must be added again; no
+         *     credential is deleted.
+         */
+        post: operations["register_independent_installation_api_v1_ai_credentials_ownership_register_independent_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/ai/credentials/ownership/transfer": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Transfer Credential Ownership
+         * @description Move ownership here from a registered location that no longer holds a studio database.
+         */
+        post: operations["transfer_credential_ownership_api_v1_ai_credentials_ownership_transfer_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/ai/usage": {
         parameters: {
             query?: never;
@@ -419,6 +500,14 @@ export interface components {
              */
             api_key: string;
         };
+        /** ConfirmIn */
+        ConfirmIn: {
+            /**
+             * Confirm
+             * @constant
+             */
+            confirm: true;
+        };
         /** CostTotalOut */
         CostTotalOut: {
             /** Currency */
@@ -437,6 +526,43 @@ export interface components {
              * @constant
              */
             confirm: true;
+        };
+        /**
+         * CredentialOwnershipOut
+         * @description Never contains a namespace, a registry path or a data folder path.
+         */
+        CredentialOwnershipOut: {
+            /**
+             * Status
+             * @description owned: this installation owns its AI credentials. unconfirmed: a custom data folder whose credentials were never registered (confirm it is the original, or register it as independent). foreign: another installation owns these credentials (this folder is a copy, or the original moved). invalid: ownership could not be verified. Credential operations, including cleanup, require owned.
+             * @enum {string}
+             */
+            status: "owned" | "unconfirmed" | "foreign" | "invalid";
+            /**
+             * Legacy Access
+             * @description This installation may use credentials saved by older versions.
+             */
+            legacy_access: boolean;
+            /** Standard Location */
+            standard_location: boolean;
+            /**
+             * Original Present
+             * @description foreign only: the owning installation still has a database.
+             */
+            original_present: boolean;
+            /** Can Confirm */
+            can_confirm: boolean;
+            /** Can Register Independent */
+            can_register_independent: boolean;
+            /** Can Transfer */
+            can_transfer: boolean;
+            /**
+             * Legacy Claimable
+             * @description owned custom installation that may confirm it is the original to use credentials saved by older versions.
+             */
+            legacy_claimable: boolean;
+            /** Message */
+            message: string;
         };
         /**
          * CredentialReportOut
@@ -1619,6 +1745,125 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["ProviderTestOut"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    credential_ownership_api_v1_ai_credentials_ownership_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CredentialOwnershipOut"];
+                };
+            };
+        };
+    };
+    confirm_credential_ownership_api_v1_ai_credentials_ownership_confirm_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ConfirmIn"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CredentialOwnershipOut"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    register_independent_installation_api_v1_ai_credentials_ownership_register_independent_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ConfirmIn"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CredentialOwnershipOut"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    transfer_credential_ownership_api_v1_ai_credentials_ownership_transfer_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ConfirmIn"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CredentialOwnershipOut"];
                 };
             };
             /** @description Validation Error */

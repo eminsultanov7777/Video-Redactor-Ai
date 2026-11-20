@@ -422,11 +422,14 @@ def test_a_configured_key_in_the_legacy_format_is_active_and_protected(app_clien
 
 @pytest.fixture
 def two_installations(tmp_path, monkeypatch):
-    """Two data roots with their own databases and namespaces, sharing one (fake) Credential Manager."""
+    """Two data roots with their own databases and owned namespaces, sharing one (fake) Credential Manager.
+
+    Ownership is resolved through the (in-memory) per-user ownership registry, as in production.
+    """
     import importlib
 
     import app.ai.secrets as secrets_module
-    from app.ai.credentials import credential_namespace
+    from app.ai.ownership import CredentialOwnership, OwnershipStatus
     from app.ai.secrets import WindowsCredentialManagerSecretStore
     from app.db.engine import Database
     from app.db.schema import ensure_database
@@ -439,14 +442,16 @@ def two_installations(tmp_path, monkeypatch):
                         lambda name, *a, **k: api if name == "win32cred" else original_import(name, *a, **k))
     installations = []
     for name in ("a", "b"):
-        path = tmp_path / name / "studio.sqlite"
-        path.parent.mkdir()
-        ensure_database(path)
-        database = Database(path)
-        namespace = credential_namespace(database)
-        installations.append((database, WindowsCredentialManagerSecretStore(namespace), namespace))
-    yield api, installations
-    for database, _store, _ns in installations:
+        root = tmp_path / name
+        (root / "db").mkdir(parents=True)
+        ensure_database(root / "db" / "studio.sqlite")
+        database = Database(root / "db" / "studio.sqlite")
+        access = CredentialOwnership(database, root, standard_root=tmp_path / "standard").resolve()
+        assert access.status is OwnershipStatus.OWNED
+        store = WindowsCredentialManagerSecretStore(access.namespace, legacy_access=access.legacy_access)
+        installations.append((database, store, access.namespace, root))
+    yield api, [item[:3] for item in installations], [item[3] for item in installations]
+    for database, *_rest in installations:
         database.dispose()
 
 
@@ -478,24 +483,26 @@ def _enqueue(database):
     return HandlerRegistry([AI_CREDENTIAL_CLEANUP]).enqueue(queue, "ai.credential_cleanup", {"provider_id": "gemini"})
 
 
-def test_each_installation_gets_a_distinct_stable_namespace(two_installations):
-    from app.ai.credentials import credential_namespace
+def test_each_installation_gets_a_distinct_stable_namespace(two_installations, tmp_path):
+    from app.ai.ownership import CredentialOwnership, read_namespace
 
-    _api, ((db_a, _s, ns_a), (db_b, _t, ns_b)) = two_installations
+    _api, ((db_a, _s, ns_a), (db_b, _t, ns_b)), (root_a, _root_b) = two_installations
     assert ns_a != ns_b
-    assert credential_namespace(db_a) == ns_a and credential_namespace(db_b) == ns_b  # stable across calls
+    assert read_namespace(db_a) == ns_a and read_namespace(db_b) == ns_b
+    again = CredentialOwnership(db_a, root_a, standard_root=tmp_path / "standard").resolve()
+    assert again.namespace == ns_a  # stable across resolutions and restarts
 
 
-def test_a_malformed_stored_namespace_fails_closed_and_is_never_replaced(two_installations):
-    from app.ai.credentials import NAMESPACE_SETTING, credential_namespace
+def test_a_malformed_stored_namespace_fails_closed_and_is_never_replaced(two_installations, tmp_path):
+    from app.ai.ownership import NAMESPACE_SETTING, CredentialOwnership, OwnershipStatus
 
-    _api, ((database, _s, _ns), _b) = two_installations
+    _api, ((database, _s, _ns), _b), (root, _root_b) = two_installations
     connection = sqlite3.connect(database.path)
     with connection:
         connection.execute("UPDATE settings SET value_json = ? WHERE key = ?", ('"not-hex"', NAMESPACE_SETTING))
     connection.close()
-    with pytest.raises(SecretStoreUnavailableError):
-        credential_namespace(database)
+    access = CredentialOwnership(database, root, standard_root=tmp_path / "standard").resolve()
+    assert access.status is OwnershipStatus.INVALID and access.namespace is None
     assert db_value(database, NAMESPACE_SETTING) == '"not-hex"'
 
 
@@ -507,8 +514,8 @@ def db_value(database, key):
         connection.close()
 
 
-def test_installation_a_cleanup_never_deletes_installation_b_credentials(two_installations, monkeypatch):
-    api, ((db_a, store_a, _), (db_b, store_b, _)) = two_installations
+def test_installation_a_cleanup_never_deletes_installation_b_credentials(two_installations):
+    api, ((db_a, store_a, _), (db_b, store_b, _)), _roots = two_installations
     active_a = _configure_key(db_a, store_a)
     active_b = _configure_key(db_b, store_b)
     unused_a = SecretReference.new("gemini")
@@ -536,7 +543,7 @@ def test_installation_a_cleanup_never_deletes_installation_b_credentials(two_ins
 
 
 def test_two_installations_leave_shared_legacy_credentials_untouched(two_installations):
-    api, ((db_a, store_a, _), (db_b, store_b, _)) = two_installations
+    api, ((db_a, store_a, _), (db_b, store_b, _)), _roots = two_installations
     _configure_key(db_a, store_a)
     legacy = SecretReference.new("gemini")
     api.items[legacy.legacy_target_name] = {"TargetName": legacy.legacy_target_name, "Type": 1,
@@ -549,7 +556,7 @@ def test_two_installations_leave_shared_legacy_credentials_untouched(two_install
 
 
 def test_cancellation_still_prevents_deletions_with_namespaces(two_installations):
-    api, ((db_a, store_a, _), _b) = two_installations
+    api, ((db_a, store_a, _), _b), _roots = two_installations
     _configure_key(db_a, store_a)
     from pydantic import SecretStr
 
@@ -567,12 +574,11 @@ def test_cancellation_still_prevents_deletions_with_namespaces(two_installations
     assert all(store_a.contains(reference) for reference in orphans)
 
 
-def test_the_production_runtime_uses_this_installations_namespace(two_installations):
-    from app.ai.credentials import credential_namespace
+def test_the_production_runtime_uses_this_installations_owned_namespace(two_installations, tmp_path):
     from app.ai.secrets import WindowsCredentialManagerSecretStore
 
-    _api, ((database, _s, namespace), _b) = two_installations
-    runtime = create_ai_runtime(database, adapters={})
+    _api, ((database, _s, namespace), _b), (root, _root_b) = two_installations
+    runtime = create_ai_runtime(database, adapters={}, data_root=root, standard_root=tmp_path / "standard")
     store = runtime.gateway.secret_store()
     assert isinstance(store, WindowsCredentialManagerSecretStore)
-    assert store._namespace == namespace == credential_namespace(database)
+    assert store._namespace == namespace

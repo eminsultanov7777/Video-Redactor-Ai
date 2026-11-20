@@ -28,6 +28,7 @@ dev = [
 testpaths = ["tests"]
 asyncio_mode = "auto"
 addopts = "-ra"
+markers = ["real_ownership_registry: uses a temporary real HKCU ownership registry key (opt-in Windows tests)"]
 
 [tool.hatch.build.targets.wheel]
 packages = ["app"]

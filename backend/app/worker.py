@@ -73,7 +73,7 @@ def run(
         configure_logging(layout.folder("logs"), filename="worker.log")
         ensure_database(layout.database_path)
         database = Database(layout.database_path)
-        ai_runtime = create_ai_runtime(database, adapters=default_adapters())
+        ai_runtime = create_ai_runtime(database, adapters=default_adapters(), data_root=layout.root)
         heartbeat = Heartbeat(database, new_worker_id())
         log.info("worker %s started (pid %s)", heartbeat.worker_id, os.getpid())
         queue = JobQueue(database, lease_seconds=settings.job_lease_seconds)

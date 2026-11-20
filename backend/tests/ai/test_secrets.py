@@ -38,8 +38,8 @@ def assert_secret_absent(secret: str, rendered: str) -> None:
         raise AssertionError("secret canary appeared in safe output")
 
 
-def _windows_store(monkeypatch, api: FakeWin32Cred | None = None, namespace: str = TEST_NAMESPACE,
-                   ) -> tuple[WindowsCredentialManagerSecretStore, FakeWin32Cred]:
+def _windows_store(monkeypatch, api: FakeWin32Cred | None = None, namespace: str = TEST_NAMESPACE, *,
+                   legacy_access: bool = False) -> tuple[WindowsCredentialManagerSecretStore, FakeWin32Cred]:
     api = api or FakeWin32Cred()
     monkeypatch.setattr(secrets.sys, "platform", "win32")
     original_import = importlib.import_module
@@ -50,7 +50,7 @@ def _windows_store(monkeypatch, api: FakeWin32Cred | None = None, namespace: str
         return original_import(name, *args, **kwargs)
 
     monkeypatch.setattr(secrets.importlib, "import_module", fake_import)
-    return WindowsCredentialManagerSecretStore(namespace), api
+    return WindowsCredentialManagerSecretStore(namespace, legacy_access=legacy_access), api
 
 
 def test_test_fake_implements_the_same_protocol_and_basic_operations():
@@ -455,7 +455,7 @@ def test_installations_cannot_enumerate_read_or_delete_each_others_credentials(m
 
 
 def test_legacy_credentials_are_read_listed_separately_and_never_deleted_by_owned_delete(monkeypatch):
-    store, api = _windows_store(monkeypatch)
+    store, api = _windows_store(monkeypatch, legacy_access=True)
     legacy = SecretReference.new("gemini")
     _legacy_write(api, legacy, CANARY_OLD)
 
@@ -473,9 +473,29 @@ def test_legacy_credentials_are_read_listed_separately_and_never_deleted_by_owne
 
 
 def test_replacing_a_legacy_key_writes_the_new_key_in_the_namespace(monkeypatch):
-    store, api = _windows_store(monkeypatch)
+    store, api = _windows_store(monkeypatch, legacy_access=True)
     legacy = SecretReference.new("gemini")
     _legacy_write(api, legacy, CANARY_OLD)
     new = SecretLifecycle(store).replace(legacy, SecretStr(CANARY_NEW), activate_reference=lambda _ref: True)
     assert set(api.items) == {new.target_in(TEST_NAMESPACE)}
     assert_secret_matches(store.get(new).get_secret_value(), CANARY_NEW)
+
+
+def test_without_legacy_access_a_store_never_reads_overwrites_or_deletes_legacy_credentials(monkeypatch):
+    """Only the verified legacy owner may fall back to, or remove, a shared v1 credential."""
+    store, api = _windows_store(monkeypatch)  # legacy_access=False is the default
+    legacy = SecretReference.new("gemini")
+    _legacy_write(api, legacy, CANARY_OLD)
+
+    with pytest.raises(SecretNotFoundError):
+        store.get(legacy)
+    assert not store.contains(legacy)
+    store.delete(legacy)
+    store.delete_owned(legacy)
+    assert legacy.legacy_target_name in api.items
+    listing = store.list_references()
+    assert listing.legacy_access is False and [item.reference for item in listing.legacy] == [legacy]
+    # A replacement started from such a reference is refused instead of touching the legacy entry.
+    with pytest.raises(SecretNotFoundError):
+        SecretLifecycle(store).replace(legacy, SecretStr(CANARY_NEW), activate_reference=lambda _ref: True)
+    assert set(api.items) == {legacy.legacy_target_name}

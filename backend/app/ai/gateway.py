@@ -81,6 +81,11 @@ class SQLAlchemyModelGateway:
         """The process's lazily created SecretStore, shared with key administration."""
         return self._get_secret_store()
 
+    def reset_secret_store(self) -> None:
+        """Forget the cached SecretStore (after an ownership change); the next use resolves it again."""
+        with self._secret_store_lock:
+            self._secret_store = None
+
     def _get_secret_store(self) -> SecretStore:
         if self._secret_store is None:
             with self._secret_store_lock:

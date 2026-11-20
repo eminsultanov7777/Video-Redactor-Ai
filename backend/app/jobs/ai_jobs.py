@@ -32,6 +32,7 @@ from app.ai.contracts import ModelId, ModelReference, ProviderId, UsageAttributi
 from app.ai.credentials import CLEANUP_MIN_AGE, CleanupCounts, delete_unused_credentials
 from app.ai.errors import ProviderError, ProviderErrorCategory
 from app.ai.ledger import MODEL_CHECK_PURPOSE, PROVIDER_TEST_PURPOSE
+from app.ai.ownership import CredentialOwnershipError
 from app.ai.secrets import SecretStore, SecretStoreUnavailableError
 from app.db.engine import Database
 from app.db.models import AIModel, AIProvider, Job, utc_now
@@ -324,6 +325,8 @@ async def credential_cleanup(ctx: JobContext) -> CredentialCleanupResult:
         counts = await run_owned_thread(
             delete_unused_credentials, ctx.queue.database, store, options.provider_id, job_id=ctx.job.id,
         )
+    except CredentialOwnershipError:
+        raise CredentialCleanupFailed("AI credentials are locked: credential ownership is not resolved") from None
     except SecretStoreUnavailableError:
         raise CredentialCleanupFailed("the OS credential store is unavailable") from None
     except Exception:
