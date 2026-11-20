@@ -12,8 +12,8 @@ import pytest
 
 
 pytestmark = pytest.mark.skipif(
-    os.name != "nt" or os.environ.get("GTA6CF_RUN_WINDOWS_SMOKE") != "1",
-    reason="set GTA6CF_RUN_WINDOWS_SMOKE=1 on Windows to run isolated Job Object smoke tests",
+    os.name != "nt" or os.environ.get("STUDIO_RUN_WINDOWS_SMOKE") != "1",
+    reason="set STUDIO_RUN_WINDOWS_SMOKE=1 on Windows to run isolated Job Object smoke tests",
 )
 
 

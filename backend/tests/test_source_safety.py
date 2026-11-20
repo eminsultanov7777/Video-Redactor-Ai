@@ -4,7 +4,7 @@ import ast
 from pathlib import Path
 
 
-SOURCE_ROOT = Path(__file__).parents[1] / "src"
+SOURCE_ROOT = Path(__file__).parents[1] / "app"
 SUBPROCESS_NAMES = {"Popen", "run", "call", "check_call", "check_output"}
 
 

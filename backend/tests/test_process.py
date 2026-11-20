@@ -9,7 +9,7 @@ from pathlib import Path
 
 import pytest
 
-from src.runtime.process import ProcessSupervisor, SubprocessFailure, SubprocessTimeout, child_environment
+from app.runtime.process import ProcessSupervisor, SubprocessFailure, SubprocessTimeout, child_environment
 
 
 def test_subprocess_nonzero_exit_is_reported_and_logged(tmp_path):
@@ -81,7 +81,7 @@ def test_large_child_output_is_file_backed_and_does_not_deadlock(tmp_path):
 
 
 def test_timeout_termination_does_not_block_the_event_loop(tmp_path, monkeypatch):
-    from src.runtime import process as process_module
+    from app.runtime import process as process_module
 
     original = process_module._RunningChild.terminate_tree
     finished = threading.Event()
@@ -121,7 +121,7 @@ def test_timeout_termination_does_not_block_the_event_loop(tmp_path, monkeypatch
 
 
 def test_cancellation_termination_does_not_block_event_loop_or_leave_managed_child(tmp_path, monkeypatch):
-    from src.runtime import process as process_module
+    from app.runtime import process as process_module
 
     original = process_module._RunningChild.terminate_tree
     finished = threading.Event()
@@ -191,7 +191,7 @@ def test_subprocess_rejects_shims_and_workspaces_outside_scope(tmp_path):
 
 
 def test_double_cancellation_during_launch_collects_and_closes_child(tmp_path, monkeypatch):
-    from src.runtime import process as process_module
+    from app.runtime import process as process_module
 
     launched = threading.Event()
     release = threading.Event()
@@ -283,7 +283,7 @@ def test_supported_windows_selector_event_loop(tmp_path):
 
 
 def test_per_task_job_closes_even_when_direct_child_already_exited():
-    from src.runtime.process import _RunningChild
+    from app.runtime.process import _RunningChild
 
     class ExitedProcess:
         pid = 123456
@@ -307,7 +307,7 @@ def test_per_task_job_closes_even_when_direct_child_already_exited():
 
 
 def test_tree_termination_waits_for_job_accounting_to_reach_zero():
-    from src.runtime.process import _RunningChild
+    from app.runtime.process import _RunningChild
 
     calls = []
 
@@ -334,7 +334,7 @@ def test_tree_termination_waits_for_job_accounting_to_reach_zero():
 
 
 def test_job_accounting_cleanup_timeout_is_explicit(monkeypatch):
-    from src.runtime import process as process_module
+    from app.runtime import process as process_module
 
     job = object.__new__(process_module.WindowsJobObject)
     job.enabled = True

@@ -8,7 +8,7 @@ from pathlib import Path
 
 import pytest
 
-from src.runtime.instance import AlreadyRunningError, SingleInstance
+from app.runtime.instance import AlreadyRunningError, SingleInstance
 
 
 def test_single_instance_lock_and_pid_cleanup(tmp_path):
@@ -32,7 +32,7 @@ def test_single_instance_cross_process_and_stale_lock_after_hard_termination(tmp
     project_root = Path(__file__).resolve().parents[1]
     code = (
         "import sys,time; from pathlib import Path; "
-        "from src.runtime.instance import SingleInstance; "
+        "from app.runtime.instance import SingleInstance; "
         "lock=SingleInstance(Path(sys.argv[1])); lock.acquire(); "
         "Path(sys.argv[2]).write_text('ready',encoding='utf-8'); time.sleep(60)"
     )

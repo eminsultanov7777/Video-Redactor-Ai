@@ -8,7 +8,7 @@ import sys
 import time
 from pathlib import Path
 
-from src.runtime.process import ProcessSupervisor, SubprocessFailure, SubprocessTimeout
+from app.runtime.process import ProcessSupervisor, SubprocessFailure, SubprocessTimeout
 
 
 CHILD_SCRIPT = r"""

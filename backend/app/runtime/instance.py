@@ -12,7 +12,7 @@ else:
 
 from filelock import FileLock, Timeout
 
-from src.runtime.atomic import atomic_write_text
+from app.runtime.atomic import atomic_write_text
 
 
 class AlreadyRunningError(RuntimeError):

@@ -3,7 +3,7 @@ from __future__ import annotations
 import asyncio
 import threading
 
-from src.runtime.power import ES_CONTINUOUS, ES_SYSTEM_REQUIRED, PowerManagement
+from app.runtime.power import ES_CONTINUOUS, ES_SYSTEM_REQUIRED, PowerManagement
 
 
 def test_power_request_is_set_and_cleared_on_same_owner_thread():

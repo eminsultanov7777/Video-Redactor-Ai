@@ -4,7 +4,7 @@ import os
 
 import pytest
 
-from src.runtime.atomic import AtomicReplaceError, atomic_write_json, atomic_write_text
+from app.runtime.atomic import AtomicReplaceError, atomic_write_json, atomic_write_text
 
 
 def test_atomic_text_write_replaces_existing_target_and_uses_utf8(tmp_path):
@@ -43,7 +43,7 @@ def test_atomic_replace_preserves_verified_temp_when_target_is_locked(tmp_path, 
     target = tmp_path / "output.mp4"
     monkeypatch.setattr(os, "replace", lambda *_args: (_ for _ in ()).throw(PermissionError("locked")))
     with pytest.raises(AtomicReplaceError) as exc:
-        from src.runtime.atomic import atomic_write_bytes
+        from app.runtime.atomic import atomic_write_bytes
 
         atomic_write_bytes(target, b"valid output", replace_attempts=1)
     assert exc.value.temporary_path.exists()
@@ -58,7 +58,7 @@ def test_atomic_replace_with_genuinely_open_target_handle(tmp_path):
     with target.open("rb") as held_open:
         assert held_open.read(1) == b"p"
         with pytest.raises(AtomicReplaceError) as exc:
-            from src.runtime.atomic import atomic_write_bytes
+            from app.runtime.atomic import atomic_write_bytes
 
             atomic_write_bytes(target, b"replacement", replace_attempts=1)
         assert exc.value.temporary_path.exists()

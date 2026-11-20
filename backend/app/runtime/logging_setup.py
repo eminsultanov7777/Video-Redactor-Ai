@@ -71,11 +71,11 @@ def configure_logging(log_dir: Path, secrets: Iterable[str] = ()) -> logging.Log
     root.setLevel(logging.INFO)
     # Avoid duplicate handlers when test lifespans are repeatedly entered.
     for existing in list(root.handlers):
-        if getattr(existing, "_gta6cf_handler", False):
+        if getattr(existing, "_studio_handler", False):
             root.removeHandler(existing)
             existing.close()
-    handler._gta6cf_handler = True  # type: ignore[attr-defined]
+    handler._studio_handler = True  # type: ignore[attr-defined]
     root.addHandler(handler)
     logging.getLogger("httpx").setLevel(logging.WARNING)
     logging.getLogger("httpcore").setLevel(logging.WARNING)
-    return logging.getLogger("gta6cf")
+    return logging.getLogger("studio")

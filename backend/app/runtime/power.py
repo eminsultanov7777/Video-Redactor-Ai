@@ -29,7 +29,7 @@ class PowerManagement:
 
     def __init__(self, setter: Callable[[int], int] = _native_set_state) -> None:
         self._setter = setter
-        self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="gta6cf-power-owner")
+        self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="studio-power-owner")
         self._lock = asyncio.Lock()
         self._active = 0
         self._closed = False

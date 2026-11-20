@@ -28,3 +28,5 @@ frontend/dist/
 
 # Generated OpenAPI document (types are generated into frontend/src/api)
 backend/openapi.json
+
+*.tsbuildinfo
