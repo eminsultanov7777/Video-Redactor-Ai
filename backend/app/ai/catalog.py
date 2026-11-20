@@ -32,6 +32,9 @@ class CuratedModel:
     stability: str
     source_url: str
     verified_on: str
+    #: ``"free"`` or ``"paid"`` as listed by the provider on ``verified_on``; ``None`` if not
+    #: classified. Informational only: no price is stored, and free availability can change.
+    pricing_tier: str | None = None
 
     def model_info(self) -> ModelInfo:
         return ModelInfo(
@@ -77,11 +80,43 @@ GEMINI_MODELS: tuple[CuratedModel, ...] = (
     ),
 )
 
+#: OpenRouter. A small verified selection: one listed free model and one paid model. Limits the
+#: model pages do not state stay ``None``. OpenRouter's routers (``openrouter/auto``,
+#: ``openrouter/free``) are excluded because they pick the model themselves.
+OPENROUTER_MODELS: tuple[CuratedModel, ...] = (
+    CuratedModel(
+        provider_id="openrouter",
+        model_id="nvidia/nemotron-3-ultra-550b-a55b:free",
+        provider_model_id="nvidia/nemotron-3-ultra-550b-a55b:free",
+        display_name="NVIDIA Nemotron 3 Ultra (free)",
+        context_window_tokens=None,  # listed as "1M"; exact value not stated
+        max_output_tokens=None,
+        temperature_supported=True,
+        stability="listed",
+        source_url="https://openrouter.ai/collections/free-models",
+        verified_on="2026-11-20",
+        pricing_tier="free",
+    ),
+    CuratedModel(
+        provider_id="openrouter",
+        model_id="openai/gpt-4o-mini",
+        provider_model_id="openai/gpt-4o-mini",
+        display_name="OpenAI GPT-4o mini (via OpenRouter)",
+        context_window_tokens=None,
+        max_output_tokens=None,
+        temperature_supported=True,
+        stability="listed",
+        source_url="https://openrouter.ai/openai/gpt-4o-mini",
+        verified_on="2026-11-20",
+        pricing_tier="paid",
+    ),
+)
+
 _GEMINI_BY_CODE = {model.provider_model_id: model for model in GEMINI_MODELS}
 
 
 def curated_models(provider_id: str) -> tuple[CuratedModel, ...]:
-    return tuple(model for model in GEMINI_MODELS if model.provider_id == provider_id)
+    return tuple(model for model in (*GEMINI_MODELS, *OPENROUTER_MODELS) if model.provider_id == provider_id)
 
 
 def gemini_temperature_supported(provider_model_id: str) -> bool:
@@ -90,4 +125,4 @@ def gemini_temperature_supported(provider_model_id: str) -> bool:
     return True if entry is None else entry.temperature_supported
 
 
-__all__ = ["CuratedModel", "GEMINI_MODELS", "curated_models", "gemini_temperature_supported"]
+__all__ = ["CuratedModel", "GEMINI_MODELS", "OPENROUTER_MODELS", "curated_models", "gemini_temperature_supported"]

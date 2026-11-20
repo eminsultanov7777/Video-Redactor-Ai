@@ -21,11 +21,12 @@ class AIRuntime:
 
 
 def default_adapters() -> dict[str, ProviderAdapter]:
-    """Built-in provider adapters. Gemini only; OpenRouter is a later batch."""
+    """Built-in provider adapters (Gemini and OpenRouter). No network I/O on construction."""
     from app.ai.adapters.gemini import GeminiAdapter
+    from app.ai.adapters.openrouter import OpenRouterAdapter
 
-    adapter = GeminiAdapter()
-    return {adapter.provider_id: adapter}
+    adapters: tuple[ProviderAdapter, ...] = (GeminiAdapter(), OpenRouterAdapter())
+    return {adapter.provider_id: adapter for adapter in adapters}
 
 
 def create_ai_runtime(

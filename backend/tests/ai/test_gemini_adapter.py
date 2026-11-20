@@ -443,14 +443,14 @@ def test_curated_catalog_has_verified_stable_models_and_no_prices():
     assert all("2.5" not in entry.provider_model_id for entry in GEMINI_MODELS), "deprecated models are auto-routed"
 
 
-def test_default_adapters_are_gemini_only_and_wired_into_api_and_worker():
+def test_default_adapters_include_gemini_and_are_wired_into_api_and_worker():
     import inspect
 
     from app import main, worker
     from app.ai.service import default_adapters
 
     adapters = default_adapters()
-    assert list(adapters) == ["gemini"] and isinstance(adapters["gemini"], GeminiAdapter)
+    assert sorted(adapters) == ["gemini", "openrouter"] and isinstance(adapters["gemini"], GeminiAdapter)
     for module in (main, worker):
         assert "create_ai_runtime(database, adapters=default_adapters())" in inspect.getsource(module)
 
