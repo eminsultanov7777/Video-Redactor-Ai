@@ -97,7 +97,7 @@ full downgrade/upgrade cycle.
 
 ## 7. Head
 
-- Code verified at `4270e4fdf1d8f7d9fd75b8cdf7a01c9acc6d42cd` (all results in §4).
+- Code verified at `4270e4f7e4eb4e176bc1d34a8104782899231074` (all results in §4).
 - This report and the architecture update are committed on top of it (documentation only); the final
   pushed SHA is given in the PR description.
 
