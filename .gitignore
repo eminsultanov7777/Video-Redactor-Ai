@@ -16,7 +16,7 @@ build/
 *.db
 *.db-*
 secrets/
-storage/
+/storage/
 *.zip
 
 # Local host report scratch data
