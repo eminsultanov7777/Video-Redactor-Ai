@@ -359,3 +359,28 @@ model whose metadata does not list `generateContent`. That model was stored as `
 **Limitation:** the stored state does not keep the reason, so the model list shows only "Not available
 for text generation". The specific reason is in the check's job result and log. Keeping it in the list
 would need a new column (a migration), which was deliberately not added.
+
+## 8.2 result-invariant remediation (Codex latest audit, medium)
+
+**Starting commit:** `e347cceba2f260f531a86e0c010faf20da2ddcc5`.
+
+**Finding:** the `ai.model_check` job result (`ModelCheckResult`) did not enforce the invariant that
+`ModelAvailability` already enforces.
+
+**Change:** `ModelCheckResult` (`backend/app/jobs/ai_jobs.py`) now has a model validator. An `unavailable`
+result requires `reason` to be `not_found` or `no_text_generation`, and an `available` result must have no
+reason. If a handler returned an inconsistent result, the M1 runner would already fail the job, because
+handler results are validated against the job's strict result model.
+
+**API contract (unchanged, now stated explicitly in the spec):** `GET /api/v1/ai/models` exposes only the
+generic `availability`. The specific reason appears only in the model-check job result and its log. There
+is no migration, no new stored state, and no OpenRouter change.
+
+**Files:** `backend/app/jobs/ai_jobs.py`, `backend/tests/ai/test_model_check.py`,
+`docs/roadmap/M2_AI_PROVIDER_GATEWAY_SPEC.md`, and this report.
+
+**Tests:** three valid combinations are accepted. Five invalid combinations are rejected: unavailable with
+no reason, unavailable with `None`, available with either reason, and an unknown reason. Focused run (model
+check and provider-test cancellation): **65 passed**. Full `scripts/check.ps1`: **all checks passed**. The
+backend had 618 passed and 7 skipped (opt-in Windows tests and one symlink test that needs privileges). The
+API contract is current. The frontend type check and lint passed, and the frontend tests had 36 passed.

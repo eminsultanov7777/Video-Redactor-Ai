@@ -523,3 +523,31 @@ def test_openrouter_privacy_preferences_are_unchanged_by_model_checks():
     assert PROVIDER_PREFERENCES == {
         "allow_fallbacks": False, "require_parameters": True, "data_collection": "deny", "zdr": True}
     assert not hasattr(OpenRouterAdapter, "check_model")
+
+
+@pytest.mark.parametrize("values", [
+    {"availability": "available", "reason": None},
+    {"availability": "unavailable", "reason": "not_found"},
+    {"availability": "unavailable", "reason": "no_text_generation"},
+])
+def test_model_check_result_accepts_consistent_reasons(values):
+    from app.jobs.ai_jobs import ModelCheckResult
+
+    result = ModelCheckResult(model_id=FLASH, recorded=True, **values)
+    assert (result.availability, result.reason) == (values["availability"], values["reason"])
+
+
+@pytest.mark.parametrize("values", [
+    {"availability": "unavailable"},
+    {"availability": "unavailable", "reason": None},
+    {"availability": "available", "reason": "not_found"},
+    {"availability": "available", "reason": "no_text_generation"},
+    {"availability": "unavailable", "reason": "missing"},
+])
+def test_model_check_result_rejects_inconsistent_reasons(values):
+    from pydantic import ValidationError
+
+    from app.jobs.ai_jobs import ModelCheckResult
+
+    with pytest.raises(ValidationError):
+        ModelCheckResult(model_id=FLASH, recorded=True, **values)

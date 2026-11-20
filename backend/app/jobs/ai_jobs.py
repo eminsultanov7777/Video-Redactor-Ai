@@ -25,7 +25,7 @@ from __future__ import annotations
 from typing import Literal
 from uuid import uuid4
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 from sqlalchemy import exists, select, update
 
 from app.ai.contracts import ModelId, ModelReference, ProviderId, UsageAttribution
@@ -161,6 +161,14 @@ class ModelCheckResult(BaseModel):
     reason: Literal["not_found", "no_text_generation"] | None = None
     #: False when the key changed during the check, so the answer was not stored.
     recorded: bool
+
+    @model_validator(mode="after")
+    def reason_matches_availability(self) -> "ModelCheckResult":
+        # Same invariant as ``ModelAvailability``: the specific reason lives in this job result
+        # (and log); ``GET /api/v1/ai/models`` exposes only the generic availability.
+        if (self.availability == "unavailable") != (self.reason is not None):
+            raise ValueError("an unavailable result needs a reason; an available result has none")
+        return self
 
 
 class ModelCheckFailed(Exception):
