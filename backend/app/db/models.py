@@ -5,7 +5,9 @@ from __future__ import annotations
 from datetime import datetime, timezone
 from typing import Any
 
-from sqlalchemy import CheckConstraint, Float, ForeignKey, Index, Integer, MetaData, String, Text, text
+from sqlalchemy import (
+    CHAR, CheckConstraint, Float, ForeignKey, Index, Integer, MetaData, String, Text, UniqueConstraint, text,
+)
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 from sqlalchemy.types import TypeDecorator
 
@@ -158,4 +160,215 @@ class JobLog(Base):
     __table_args__ = (
         CheckConstraint(f"level IN ({sql_in(LogLevel)})", name="level"),
         Index(None, "job_id", "id"),
+    )
+
+
+# AI gateway registry values are deliberately bounded. Changing one of these sets
+# is a schema migration decision, not an invitation to persist arbitrary strings.
+AI_PROVIDER_TEST_STATUSES = ("succeeded", "failed")
+AI_MODEL_AVAILABILITY = ("available", "unavailable", "unknown")
+AI_MODEL_METADATA_SOURCES = ("curated", "provider_metadata")
+AI_USAGE_OUTCOMES = ("started", "succeeded", "failed", "cancelled", "timeout", "unknown")
+AI_USAGE_SOURCES = ("provider_reported", "unavailable")
+AI_COST_SOURCES = ("configured_price", "provider_reported", "unavailable")
+
+
+def _sql_values(values: tuple[str, ...]) -> str:
+    return ", ".join("'" + value.replace("'", "''") + "'" for value in values)
+
+
+_CURRENCY_CHECK = "{column} IS NULL OR {column} GLOB '[A-Z][A-Z][A-Z]'"
+_PRICE_COMPONENTS = (
+    "input_price_nano_units_per_million",
+    "output_price_nano_units_per_million",
+    "cached_input_price_nano_units_per_million",
+)
+
+
+class AIProvider(Base):
+    """Non-secret provider configuration and opaque OS credential reference."""
+
+    __tablename__ = "ai_providers"
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    enabled: Mapped[int] = mapped_column(Integer)
+    config_json: Mapped[str] = mapped_column(Text)
+    #: UUID hex only; never a Credential Manager target name or credential value.
+    secret_ref: Mapped[str | None] = mapped_column(String(32), unique=True)
+    key_updated_at: Mapped[datetime | None] = mapped_column(UTCDateTime)
+    last_test_status: Mapped[str | None] = mapped_column(String(16))
+    last_tested_at: Mapped[datetime | None] = mapped_column(UTCDateTime)
+    last_test_error_code: Mapped[str | None] = mapped_column(String(64))
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime)
+    updated_at: Mapped[datetime] = mapped_column(UTCDateTime)
+    __table_args__ = (
+        CheckConstraint("enabled IN (0, 1)", name="enabled_bool"),
+        CheckConstraint("json_valid(config_json)", name="config_json_valid"),
+        CheckConstraint(
+            "secret_ref IS NULL OR (length(secret_ref) = 32 AND secret_ref NOT GLOB '*[^0-9a-f]*')",
+            name="secret_ref_opaque_uuid_hex",
+        ),
+        CheckConstraint(
+            f"last_test_status IS NULL OR last_test_status IN ({_sql_values(AI_PROVIDER_TEST_STATUSES)})",
+            name="last_test_status",
+        ),
+        CheckConstraint(
+            "(last_test_status IS NULL AND last_tested_at IS NULL AND last_test_error_code IS NULL) OR "
+            "(last_test_status = 'succeeded' AND last_tested_at IS NOT NULL AND last_test_error_code IS NULL) OR "
+            "(last_test_status = 'failed' AND last_tested_at IS NOT NULL AND last_test_error_code IS NOT NULL)",
+            name="last_test_error_consistency",
+        ),
+    )
+
+
+class AIModel(Base):
+    """Curated provider model metadata and optional fixed-point price catalog."""
+
+    __tablename__ = "ai_models"
+    id: Mapped[str] = mapped_column(String(128), primary_key=True)
+    provider_id: Mapped[str] = mapped_column(ForeignKey("ai_providers.id"))
+    provider_model_id: Mapped[str] = mapped_column(String(256))
+    display_name: Mapped[str] = mapped_column(String(256))
+    enabled: Mapped[int] = mapped_column(Integer)
+    availability: Mapped[str] = mapped_column(String(16))
+    capabilities_json: Mapped[str] = mapped_column(Text)
+    context_limit: Mapped[int | None] = mapped_column(Integer)
+    max_output_tokens: Mapped[int | None] = mapped_column(Integer)
+    metadata_source: Mapped[str] = mapped_column(String(32))
+    last_validated_at: Mapped[datetime | None] = mapped_column(UTCDateTime)
+    #: Integer nano-currency-units per 1,000,000 tokens; NULL means unknown.
+    input_price_nano_units_per_million: Mapped[int | None] = mapped_column(Integer)
+    output_price_nano_units_per_million: Mapped[int | None] = mapped_column(Integer)
+    cached_input_price_nano_units_per_million: Mapped[int | None] = mapped_column(Integer)
+    price_currency: Mapped[str | None] = mapped_column(CHAR(3))
+    price_source: Mapped[str | None] = mapped_column(String(128))
+    price_effective_at: Mapped[datetime | None] = mapped_column(UTCDateTime)
+    __table_args__ = (
+        CheckConstraint("enabled IN (0, 1)", name="enabled_bool"),
+        CheckConstraint(
+            f"availability IN ({_sql_values(AI_MODEL_AVAILABILITY)})", name="availability",
+        ),
+        CheckConstraint("json_valid(capabilities_json)", name="capabilities_json_valid"),
+        CheckConstraint("context_limit IS NULL OR context_limit >= 0", name="context_limit_nonnegative"),
+        CheckConstraint("max_output_tokens IS NULL OR max_output_tokens >= 0", name="max_output_tokens_nonnegative"),
+        CheckConstraint(
+            f"metadata_source IN ({_sql_values(AI_MODEL_METADATA_SOURCES)})", name="metadata_source",
+        ),
+        *(CheckConstraint(f"{column} IS NULL OR {column} >= 0", name=f"{column}_nonnegative")
+          for column in _PRICE_COMPONENTS),
+        CheckConstraint(_CURRENCY_CHECK.format(column="price_currency"), name="price_currency_format"),
+        CheckConstraint(
+            "(input_price_nano_units_per_million IS NULL AND "
+            "output_price_nano_units_per_million IS NULL AND "
+            "cached_input_price_nano_units_per_million IS NULL AND price_currency IS NULL AND "
+            "price_source IS NULL AND price_effective_at IS NULL) OR "
+            "((input_price_nano_units_per_million IS NOT NULL OR "
+            "output_price_nano_units_per_million IS NOT NULL OR "
+            "cached_input_price_nano_units_per_million IS NOT NULL) AND price_currency IS NOT NULL AND "
+            "price_source IS NOT NULL AND length(price_source) > 0 AND price_effective_at IS NOT NULL)",
+            name="price_metadata_consistency",
+        ),
+        UniqueConstraint("provider_id", "provider_model_id"),
+        Index(None, "provider_id", "enabled"),
+    )
+
+
+class AIDefault(Base):
+    """Optional single configured model; absence intentionally means unconfigured."""
+
+    __tablename__ = "ai_defaults"
+    singleton_id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    model_id: Mapped[str] = mapped_column(ForeignKey("ai_models.id"))
+    updated_at: Mapped[datetime] = mapped_column(UTCDateTime)
+    __table_args__ = (CheckConstraint("singleton_id = 1", name="singleton"),)
+
+
+class AIUsage(Base):
+    """Durable one-row-per-outbound-attempt accounting ledger; no prompt content."""
+
+    __tablename__ = "ai_usage"
+    id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    idempotency_key: Mapped[str] = mapped_column(String(128), unique=True)
+    provider_id: Mapped[str] = mapped_column(ForeignKey("ai_providers.id"))
+    model_id: Mapped[str] = mapped_column(ForeignKey("ai_models.id"))
+    provider_request_id: Mapped[str | None] = mapped_column(String(256))
+    requested_at: Mapped[datetime] = mapped_column(UTCDateTime)
+    completed_at: Mapped[datetime | None] = mapped_column(UTCDateTime)
+    outcome: Mapped[str] = mapped_column(String(16))
+    error_category: Mapped[str | None] = mapped_column(String(32))
+    input_tokens: Mapped[int | None] = mapped_column(Integer)
+    output_tokens: Mapped[int | None] = mapped_column(Integer)
+    cached_input_tokens: Mapped[int | None] = mapped_column(Integer)
+    usage_source: Mapped[str] = mapped_column(String(24))
+    #: Integer billionths (10^-9) of currency; NULL means unknown, not zero.
+    cost_nano_units: Mapped[int | None] = mapped_column(Integer)
+    currency: Mapped[str | None] = mapped_column(CHAR(3))
+    cost_source: Mapped[str] = mapped_column(String(24))
+    #: Immutable dispatch-time snapshot; rates are integer nano-units per million tokens.
+    price_input_nano_units_per_million: Mapped[int | None] = mapped_column(Integer)
+    price_output_nano_units_per_million: Mapped[int | None] = mapped_column(Integer)
+    price_cached_input_nano_units_per_million: Mapped[int | None] = mapped_column(Integer)
+    price_currency: Mapped[str | None] = mapped_column(CHAR(3))
+    price_effective_at: Mapped[datetime | None] = mapped_column(UTCDateTime)
+    price_source: Mapped[str | None] = mapped_column(String(128))
+    job_id: Mapped[str | None] = mapped_column(ForeignKey("jobs.id"))
+    project_id: Mapped[str | None] = mapped_column(String(40))
+    purpose: Mapped[str] = mapped_column(String(64))
+    gateway_request_id: Mapped[str] = mapped_column(String(64))
+    __table_args__ = (
+        CheckConstraint(f"outcome IN ({_sql_values(AI_USAGE_OUTCOMES)})", name="outcome"),
+        CheckConstraint(
+            "(outcome = 'started' AND completed_at IS NULL) OR "
+            "(outcome <> 'started' AND completed_at IS NOT NULL)",
+            name="outcome_completion_consistency",
+        ),
+        CheckConstraint(
+            "input_tokens IS NULL OR input_tokens >= 0", name="input_tokens_nonnegative",
+        ),
+        CheckConstraint(
+            "output_tokens IS NULL OR output_tokens >= 0", name="output_tokens_nonnegative",
+        ),
+        CheckConstraint(
+            "cached_input_tokens IS NULL OR cached_input_tokens >= 0", name="cached_input_tokens_nonnegative",
+        ),
+        CheckConstraint(f"usage_source IN ({_sql_values(AI_USAGE_SOURCES)})", name="usage_source"),
+        CheckConstraint(
+            "(usage_source = 'unavailable' AND input_tokens IS NULL AND output_tokens IS NULL AND "
+            "cached_input_tokens IS NULL) OR (usage_source = 'provider_reported' AND "
+            "(input_tokens IS NOT NULL OR output_tokens IS NOT NULL OR cached_input_tokens IS NOT NULL))",
+            name="usage_source_counts_consistency",
+        ),
+        CheckConstraint("cost_nano_units IS NULL OR cost_nano_units >= 0", name="cost_nonnegative"),
+        CheckConstraint(_CURRENCY_CHECK.format(column="currency"), name="currency_format"),
+        CheckConstraint(f"cost_source IN ({_sql_values(AI_COST_SOURCES)})", name="cost_source"),
+        *(CheckConstraint(f"{column} IS NULL OR {column} >= 0", name=f"{column}_nonnegative")
+          for column in (
+              "price_input_nano_units_per_million",
+              "price_output_nano_units_per_million",
+              "price_cached_input_nano_units_per_million",
+          )),
+        CheckConstraint(_CURRENCY_CHECK.format(column="price_currency"), name="price_currency_format"),
+        CheckConstraint(
+            "(price_input_nano_units_per_million IS NULL AND price_output_nano_units_per_million IS NULL AND "
+            "price_cached_input_nano_units_per_million IS NULL AND price_currency IS NULL AND "
+            "price_effective_at IS NULL AND price_source IS NULL) OR "
+            "((price_input_nano_units_per_million IS NOT NULL OR price_output_nano_units_per_million IS NOT NULL OR "
+            "price_cached_input_nano_units_per_million IS NOT NULL) AND price_currency IS NOT NULL AND "
+            "price_effective_at IS NOT NULL AND price_source IS NOT NULL AND length(price_source) > 0)",
+            name="price_snapshot_consistency",
+        ),
+        CheckConstraint(
+            "(cost_source = 'unavailable' AND cost_nano_units IS NULL AND currency IS NULL) OR "
+            "(cost_source IN ('configured_price', 'provider_reported') AND cost_nano_units IS NOT NULL AND "
+            "currency IS NOT NULL)",
+            name="cost_source_consistency",
+        ),
+        CheckConstraint(
+            "cost_source <> 'configured_price' OR (price_currency IS NOT NULL AND price_effective_at IS NOT NULL "
+            "AND price_source IS NOT NULL AND currency = price_currency)",
+            name="configured_cost_has_price_snapshot",
+        ),
+        Index(None, "requested_at"),
+        Index(None, "provider_id", "requested_at"),
+        Index(None, "job_id", "requested_at"),
+        Index(None, "project_id", "requested_at"),
     )

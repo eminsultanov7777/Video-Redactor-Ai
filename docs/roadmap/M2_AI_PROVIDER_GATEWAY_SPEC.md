@@ -184,6 +184,8 @@ Add one Alembic revision after `0002`; update `backend/app/db/models.py` in the 
 - `last_test_status TEXT NULL CHECK (...)`, `last_tested_at TEXT NULL`, `last_test_error_code TEXT NULL`
 - `created_at`, `updated_at` UTC timestamps
 
+The initial schema bounds `last_test_status` to `succeeded` or `failed`; a null status means no recorded test. A recorded result requires `last_tested_at`, and only a failed result carries `last_test_error_code`. `secret_ref` stores only the 32-character lowercase hex UUID component from `SecretReference.opaque_id`, not its Credential Manager target name or serialized object.
+
 ### `ai_models`
 
 - `id TEXT PRIMARY KEY` (app-stable ID) and `provider_id TEXT NOT NULL REFERENCES ai_providers(id)`
@@ -193,6 +195,8 @@ Add one Alembic revision after `0002`; update `backend/app/db/models.py` in the 
 - `metadata_source TEXT NOT NULL CHECK (...)`, `last_validated_at TEXT NULL`
 - nullable `input_price_nano_units_per_million`, `output_price_nano_units_per_million`, and `cached_input_price_nano_units_per_million` as SQLite `INTEGER`; `price_currency CHAR(3) NULL` containing an uppercase ISO 4217 code; `price_source TEXT NULL`; `price_effective_at TEXT NULL`
 - `UNIQUE(provider_id, provider_model_id)` and index on `(provider_id, enabled)`
+
+The initial allowed values are `availability IN ('available', 'unavailable', 'unknown')` and `metadata_source IN ('curated', 'provider_metadata')`. Price components may be independently unknown; if any component is present (including explicit zero), currency, non-empty source and effective timestamp are all required. If all components are unknown, all price metadata is null. The schema does not seed provider prices.
 
 ### `ai_defaults`
 
@@ -211,6 +215,8 @@ Append-only per outbound attempt:
 - immutable price snapshot fields copied from configured model metadata at dispatch: input/output/cached unit price, currency, `price_effective_at`; never infer price from vendor identity
 - `job_id TEXT NULL REFERENCES jobs(id)`, `project_id TEXT NULL` until a real projects table exists, `purpose TEXT NOT NULL`, `gateway_request_id TEXT NOT NULL`
 - indexes `(requested_at)`, `(provider_id, requested_at)`, `(job_id, requested_at)`, `(project_id, requested_at)`
+
+The schema bounds outcomes to `started`, `succeeded`, `failed`, `cancelled`, `timeout` or `unknown`; usage source to `provider_reported` or `unavailable`; and cost source to `configured_price`, `provider_reported` or `unavailable`. A `started` attempt has no completion timestamp; terminal outcomes have one. `unavailable` usage has null token counts; `provider_reported` usage has at least one explicit count, where zero remains a valid reported value. Unavailable cost has null amount and currency; a known cost has a non-negative integer amount and currency. A configured-price cost also requires its dispatch-time price snapshot and matching currency. Price snapshots follow the same all-metadata-or-all-null rule as model prices. Provider/model/default/usage/job foreign keys use SQLite's default restrictive delete behavior to preserve referenced configuration and audit history; there are no cascading deletes. The `project_id` attribution intentionally has no foreign key until a project table exists.
 
 Use per-attempt idempotency key uniqueness to prevent duplicate local charging if a database write is retried. A provider may have processed a request even if the client timed out; that attempt is recorded as outcome `unknown`/`timeout` with usage unavailable and no invented zero-cost assertion. If usage arrives on a later provider reconciliation flow, add a linked adjustment/update with explicit source and timestamp. Do not automatically resubmit non-idempotent generation after an ambiguous timeout.
 
