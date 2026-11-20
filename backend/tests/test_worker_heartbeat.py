@@ -11,6 +11,7 @@ from pathlib import Path
 
 import pytest
 from sqlalchemy import select
+from sqlalchemy.exc import OperationalError
 
 from app.db.engine import Database
 from app.db.models import WorkerHeartbeat, utc_now
@@ -29,6 +30,16 @@ def _rows(layout) -> list[WorkerHeartbeat]:
         database.dispose()
 
 
+def _safe_rows(layout) -> list[WorkerHeartbeat]:
+    """Rows once the schema exists; the worker under test may still be creating it."""
+    if not layout.database_path.exists():
+        return []
+    try:
+        return _rows(layout)
+    except OperationalError:
+        return []
+
+
 def test_run_beats_then_records_a_clean_stop(settings, layout):
     assert run(settings, threading.Event(), max_beats=2) == 0
     (row,) = _rows(layout)
@@ -45,7 +56,7 @@ def test_stop_event_ends_the_loop_promptly(settings, layout):
     thread = threading.Thread(target=run, args=(settings, stop))
     thread.start()
     deadline = time.monotonic() + 20
-    while not (layout.database_path.exists() and _rows(layout)):
+    while not _safe_rows(layout):
         assert time.monotonic() < deadline
         time.sleep(0.05)
     started = time.monotonic()
@@ -74,10 +85,9 @@ def _kill_tree(process: subprocess.Popen[bytes]) -> None:
 def _wait_online(layout, timeout: float = 30) -> WorkerHeartbeat:
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
-        if layout.database_path.exists():
-            rows = [row for row in _rows(layout) if row.status == "running"]
-            if rows:
-                return rows[0]
+        rows = [row for row in _safe_rows(layout) if row.status == "running"]
+        if rows:
+            return rows[0]
         time.sleep(0.1)
     raise AssertionError("worker never reported a heartbeat")
 

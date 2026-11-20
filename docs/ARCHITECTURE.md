@@ -79,7 +79,7 @@ system.
 
 | # | Milestone | Status |
 |---|---|---|
-| M0 | Skeleton: layout, API + worker + SPA, SQLite baseline, local security, backup | in progress |
+| M0 | Skeleton: layout, API + worker + SPA, SQLite baseline, local security, backup | done |
 | M1 | Job queue, worker lifecycle, job logs, Dashboard v0 | planned |
 | M2 | AI Provider Manager, secrets, cost ledger | planned |
 | M3 | Research Hub, Script Studio | planned |
