@@ -65,6 +65,15 @@ system.
   bootstrap requires the per-install `X-Studio-Token`; the Host header must be
   a loopback name and a present `Origin` must be an allowed local origin.
   There is no CORS.
+* The data root holds the database, backups, logs and the session token. A
+  data root the studio creates gets a private access list (current user,
+  SYSTEM, Administrators) that its folders inherit; the default location under
+  `%LOCALAPPDATA%` is already user-only. The studio never changes the access
+  list of an existing folder: Settings → Diagnostics warns if `db`, `backups`,
+  `logs` or `run` are readable by Everyone, Users or Authenticated Users. A
+  custom `STUDIO_DATA_ROOT` should be a private folder, not a shared one.
+* Child processes (FFmpeg, the dev servers) start inside a Windows Job Object
+  atomically at creation, so none can outlive the process that started it.
 * Long-running jobs run only in the worker. A job interrupted by a restart is
   resumed after its last verified step if it is idempotent and within its
   attempt limit, otherwise it fails with a visible reason. Uploads are never
@@ -80,7 +89,7 @@ system.
 | # | Milestone | Status |
 |---|---|---|
 | M0 | Skeleton: layout, API + worker + SPA, SQLite baseline, local security, backup | done |
-| M1 | Job queue, worker lifecycle, job logs, Dashboard v0 | planned |
+| M1 | Job queue, worker lifecycle, job logs, Dashboard v0 | in progress |
 | M2 | AI Provider Manager, secrets, cost ledger | planned |
 | M3 | Research Hub, Script Studio | planned |
 | M4 | Asset library, Production Studio (FFmpeg, subtitles, handoff) | planned |

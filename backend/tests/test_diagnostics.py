@@ -31,6 +31,7 @@ def test_diagnostics_report_database_disk_tools_and_worker(client, settings):
     assert body["database"]["ok"] is True and body["database"]["revision"] == body["database"]["head"]
     assert body["disk"]["data_root"] == str(settings.data_root.resolve()) and body["disk"]["free_bytes"] > 0
     assert set(body["tools"]) == {"ffmpeg", "ffprobe"}
+    assert body["disk"]["access_warnings"] == {}
     assert body["worker"]["online"] is False and body["worker"]["worker_id"] is None
 
 

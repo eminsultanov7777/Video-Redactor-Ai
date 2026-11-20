@@ -28,6 +28,21 @@ export function SettingsPage() {
               </td>
             </tr>
             <tr>
+              <th>Data folder access</th>
+              <td>
+                {Object.keys(data.disk.access_warnings).length === 0 ? (
+                  <StatusBadge ok label="private (only your account, SYSTEM and Administrators)" />
+                ) : (
+                  <StatusBadge
+                    ok={false}
+                    label={`readable by others: ${Object.entries(data.disk.access_warnings)
+                      .map(([folder, groups]) => `${folder} (${groups.join(", ")})`)
+                      .join("; ")}`}
+                  />
+                )}
+              </td>
+            </tr>
+            <tr>
               <th>Database</th>
               <td>
                 <StatusBadge

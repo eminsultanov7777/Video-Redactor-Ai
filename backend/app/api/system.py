@@ -40,6 +40,8 @@ class DatabaseOut(BaseModel):
 class DiskOut(BaseModel):
     data_root: str
     free_bytes: int
+    #: Sensitive folders (db, backups, logs, run) that broad groups can access, e.g. {"db": ["Everyone"]}.
+    access_warnings: dict[str, list[str]]
 
 
 class ToolsOut(BaseModel):

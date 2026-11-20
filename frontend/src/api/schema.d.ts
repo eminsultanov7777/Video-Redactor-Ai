@@ -104,6 +104,10 @@ export interface components {
             data_root: string;
             /** Free Bytes */
             free_bytes: number;
+            /** Access Warnings */
+            access_warnings: {
+                [key: string]: string[];
+            };
         };
         /** HealthOut */
         HealthOut: {
