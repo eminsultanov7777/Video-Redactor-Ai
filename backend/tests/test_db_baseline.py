@@ -49,19 +49,52 @@ def test_every_connection_reads_back_the_required_pragmas(db_path):
     assert {**values, "journal_mode": str(values["journal_mode"]).lower()} == expected
 
 
-def test_migration_matches_the_model_metadata(db_path):
-    engine = create_engine(f"sqlite:///{db_path.as_posix()}")
+def schema_differences(path) -> list:
+    """Every difference Alembic can detect between the models and a migrated database:
+    tables, columns, types, nullability, server defaults, indexes, unique and foreign keys."""
+    from alembic.autogenerate import compare_metadata
+    from alembic.migration import MigrationContext
+
+    engine = create_engine(f"sqlite:///{path.as_posix()}")
     try:
-        inspector = inspect(engine)
-        migrated = set(inspector.get_table_names()) - {"alembic_version"}
-        assert migrated == set(metadata.tables)
-        for table in metadata.tables.values():
-            columns = {column["name"] for column in inspector.get_columns(table.name)}
-            assert columns == {column.name for column in table.columns}
-            checks = {check["name"] for check in inspector.get_check_constraints(table.name)}
-            assert checks == {c.name for c in table.constraints if c.__class__.__name__ == "CheckConstraint"}
+        with engine.connect() as connection:
+            context = MigrationContext.configure(
+                connection, opts={"compare_type": True, "compare_server_default": True})
+            return compare_metadata(context, metadata)
     finally:
         engine.dispose()
+
+
+def check_constraint_names(path) -> dict[str, set[str]]:
+    """Alembic does not compare CHECK constraints; compare their names explicitly."""
+    engine = create_engine(f"sqlite:///{path.as_posix()}")
+    try:
+        inspector = inspect(engine)
+        return {name: {c["name"] for c in inspector.get_check_constraints(name)} for name in metadata.tables}
+    finally:
+        engine.dispose()
+
+
+def model_check_constraint_names() -> dict[str, set[str]]:
+    return {
+        table.name: {c.name for c in table.constraints if c.__class__.__name__ == "CheckConstraint"}
+        for table in metadata.tables.values()
+    }
+
+
+def test_fresh_database_from_migrations_matches_the_models_exactly(db_path):
+    assert schema_differences(db_path) == []
+    assert check_constraint_names(db_path) == model_check_constraint_names()
+
+
+def test_comparison_detects_a_model_without_a_migration(db_path, monkeypatch):
+    from sqlalchemy import Column, Integer, Table
+
+    extra = Table("not_migrated", metadata, Column("id", Integer, primary_key=True))
+    try:
+        assert any(diff[0] == "add_table" for diff in schema_differences(db_path))
+    finally:
+        metadata.remove(extra)
 
 
 def test_startup_refuses_a_database_not_at_head(db_path):
@@ -136,6 +169,8 @@ def test_upgrade_from_0001_backs_up_first_and_keeps_data(layout, monkeypatch, se
 
     assert cli.main(["db", "upgrade"]) == 0
     assert current_revision(layout.database_path) == head_revision()
+    assert schema_differences(layout.database_path) == []
+    assert check_constraint_names(layout.database_path) == model_check_constraint_names()
     backups = sorted(layout.folder("backups").glob("*.sqlite"))
     assert len(backups) == 1
     old = sqlite3.connect(backups[0])
