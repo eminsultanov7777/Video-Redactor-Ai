@@ -80,3 +80,41 @@ def test_one_exiting_child_does_not_stop_the_others(tmp_path):
     assert "quick exited with code 0; the others keep running" in text
     (slow,) = _wait_files(tmp_path / "a.pid", timeout=1)
     assert _wait_dead(slow)
+
+
+def test_child_environments_are_allowlisted():
+    from app.dev import build_child_environment
+
+    parent = {"PATH": "C:\\bin", "SYSTEMROOT": "C:\\Windows", "OPENAI_API_KEY": "sentinel-secret",
+              "GITHUB_TOKEN": "sentinel-token", "STUDIO_DATA_ROOT": "C:\\data", "STUDIO_API_URL": "http://x",
+              "STUDIO_SOMETHING_ELSE": "not a setting", "AWS_SECRET_ACCESS_KEY": "sentinel-aws"}
+    python_env = build_child_environment("python", parent)
+    node_env = build_child_environment("node", parent)
+    for env in (python_env, node_env):
+        assert not any("sentinel" in value for value in env.values())
+        assert env["PATH"] == "C:\\bin" and env["SYSTEMROOT"] == "C:\\Windows"
+        assert "STUDIO_SOMETHING_ELSE" not in env
+    assert python_env["STUDIO_DATA_ROOT"] == "C:\\data" and "STUDIO_API_URL" not in python_env
+    assert node_env == {"PATH": "C:\\bin", "SYSTEMROOT": "C:\\Windows", "STUDIO_API_URL": "http://x"}
+
+
+def test_a_parent_secret_never_reaches_a_started_child(tmp_path):
+    dump = (
+        "import json,os,sys; json.dump(sorted(os.environ), open(sys.argv[1],'w')); "
+        "open(sys.argv[2],'w').write(os.environ.get('OPENAI_API_KEY','absent'))"
+    )
+    code = (
+        "import sys; from pathlib import Path; from app.dev import Command, run_children; "
+        f"tmp = Path({str(tmp_path)!r}); exe = Path(sys.executable); "
+        f"run_children([Command('dump', exe, ('-c', {dump!r}, str(tmp / 'keys.json'), str(tmp / 'secret.txt')), tmp)],"
+        " stop_after=3.0)"
+    )
+    env = {**os.environ, "OPENAI_API_KEY": "sentinel-parent-secret", "STUDIO_DATA_ROOT": str(tmp_path / "data")}
+    completed = subprocess.run([sys.executable, "-c", code], cwd=BACKEND_ROOT, env=env, capture_output=True,
+                               timeout=120)
+    assert completed.returncode == 0, completed.stdout.decode(errors="replace")
+    import json
+
+    keys = json.loads((tmp_path / "keys.json").read_text())
+    assert (tmp_path / "secret.txt").read_text() == "absent"
+    assert "OPENAI_API_KEY" not in keys and "STUDIO_DATA_ROOT" in keys
