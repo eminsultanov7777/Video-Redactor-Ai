@@ -4,9 +4,19 @@
 **Baseline inspected:** `main` at `48d503a0c1c63ccdcc40ad2eb3ecdba047e32ec9`
 **Scope:** Local provider configuration, secret storage, model selection, gateway contracts and usage/cost ledger. No M2 runtime implementation is included in this document change.
 
+### Approved product decisions
+
+- Ship the direct Google Gemini adapter first. Implement OpenRouter only after Gemini passes its provider-adapter contract tests.
+- On Windows, evaluate `pywin32` / `win32cred` first for Windows Credential Manager. Select and verify one approved Windows backend explicitly; do not use automatic keyring backend selection or plaintext fallback.
+- The initial M2 release records provider-reported token counts only. It does not estimate token counts unless a maintained, model-specific tokenizer is separately approved. Missing usage is `unavailable` and remains null, never zero.
+- Cost/pricing uses deterministic fixed-point integer arithmetic only. No floating-point price/cost arithmetic is permitted. Database price scale, rounding rule and currency representation are defined in §8 before any migration is written.
+- Connectivity tests prefer a non-billable authentication/metadata endpoint where supported. If generation is required, the UI must disclose possible charges and obtain explicit confirmation before enqueueing the test job.
+- Begin with a curated, explicitly maintained model catalog. Do not silently refresh model metadata or change the configured default.
+- Streaming, automatic provider failover, embeddings, multimodal generation and hard budget enforcement remain deferred.
+
 ## 1. Executive summary
 
-M2 should add a small provider-independent Python service layer inside the existing FastAPI/worker application. Consumers depend on a `ModelGateway` contract, while provider adapters translate normalized requests to vendor APIs. Provider configuration and model metadata live in the existing SQLite database; provider credentials live only in an OS credential store behind a `SecretStore` interface. Gateway calls write one durable usage record per actual attempt, including estimated or provider-reported usage and the price snapshot used for accounting.
+M2 should add a small provider-independent Python service layer inside the existing FastAPI/worker application. Consumers depend on a `ModelGateway` contract, while provider adapters translate normalized requests to vendor APIs. Provider configuration and model metadata live in the existing SQLite database; provider credentials live only in an OS credential store behind a `SecretStore` interface. Gateway calls write one durable usage record per actual attempt, including provider-reported or unavailable usage and the price snapshot used for accounting.
 
 The gateway does not own scheduling, retries across jobs, or a new event/queue system. Long-running or user-visible generation happens inside the existing M1 worker and uses its job lease, cancellation, checkpoints, logs, and retry policy. The first M2 release should support non-streaming text generation and connectivity testing through the configured adapters. Streaming, automatic provider failover, embeddings, image/audio generation, and cloud secret stores are deferred.
 
@@ -38,7 +48,7 @@ There is no provider adapter, model registry, secret store, AI endpoint, cost le
 - Keep Research, Script, and future production code independent of vendor SDKs and provider-specific response objects.
 - Configure more than one provider, but make routing explicit and auditable. One selected default model is sufficient for the first release.
 - Keep raw credentials out of SQLite, ordinary files, logs, job payloads/results, API responses, browser storage, and frontend query caches.
-- Persist enough usage and price evidence to reconcile provider-reported versus estimated costs without inventing prices.
+- Persist provider-reported usage and explicit price evidence to calculate costs without inventing prices or token counts.
 - Run expensive/long operations through M1 jobs, with safe timeout/cancel/retry boundaries.
 - Preserve the current local-first, single-user, single-database design and Windows filesystem protections.
 
@@ -103,10 +113,9 @@ Use Pydantic strict models (`extra="forbid"`) for boundary validation and typed 
 ```python
 class ProviderAdapter(Protocol):
     provider_id: str
-    async def list_models(self) -> list[ProviderModelInfo]: ...
-    async def generate(self, request: GenerationRequest, *, api_key: SecretValue,
+    async def generate(self, request: GenerationRequest, model: ModelInfo, *, api_key: SecretStr,
                        timeout_seconds: float) -> ProviderResponse: ...
-    async def test_connection(self, *, api_key: SecretValue,
+    async def test_connection(self, *, api_key: SecretStr,
                               timeout_seconds: float) -> ProviderHealth: ...
 
 class ModelGateway(Protocol):
@@ -114,7 +123,7 @@ class ModelGateway(Protocol):
                        idempotency_key: str) -> GenerationResult: ...
 ```
 
-`GenerationRequest` should contain model reference, system/user messages, optional temperature, max output tokens, and optional request metadata. M2 should exclude arbitrary tool schemas and raw provider JSON. Validate text/limits before dispatch; keep prompts out of ordinary logs and ledger rows. `ProviderResponse` should normalize text, provider request ID, finish reason, and optional input/output/cached token counts, while retaining only minimal provider metadata necessary for error support. Adapter responses with missing usage are valid but marked unreported.
+`GenerationRequest` should contain model reference, system/user messages, optional temperature and max output tokens. M2 should exclude arbitrary tool schemas, dynamic provider discovery, and raw provider JSON. Validate text/limits before dispatch; keep prompts out of ordinary logs and ledger rows. Prompt/completion fields are excluded from model representations and generic JSON serialization. `ProviderResponse` should normalize text, provider request ID, finish reason, and optional input/output/cached token counts, while retaining only minimal provider metadata necessary for error support. Adapter responses with missing usage are valid but marked unavailable. The adapter credential argument uses a masked secret value type and is not part of request/response models.
 
 Adapter contract requirements:
 
@@ -132,7 +141,7 @@ Defer streaming. Current M1 API and UI conventions are request/response polling 
 
 Provider configuration is separate from model metadata. At least two provider adapters may be registered, each independently enabled/disabled. Configuration fields are allowlisted and provider-specific non-secret values are typed JSON (for example API base URL only if product policy explicitly permits custom endpoints). Do not permit arbitrary endpoint URLs in M2: they create SSRF, credential exfiltration and DNS-rebinding risks. Adapter endpoints should be fixed constants or constrained to provider-owned HTTPS hosts.
 
-Model record fields include provider ID, provider model ID, display name, enabled/available state, supported input/output modalities, context window (nullable), max output tokens (nullable), feature flags, source of metadata, last validation time, and optional configured price metadata. Unknown limits remain `null`; no fallback assumptions. Model list discovery may update availability metadata but must not delete user configuration or change the default silently. A default is a single `(provider_id, model_id)` reference and is valid only if both rows are enabled and text-generation capable.
+Model record fields include provider ID, provider model ID, display name, enabled/available state, supported input/output modalities, context window (nullable), max output tokens (nullable), feature flags, source of metadata, last validation time, and optional configured price metadata. Unknown limits remain `null`; no fallback assumptions. M2 begins with a curated, explicitly maintained model catalog. Do not call provider list/discovery endpoints as a background refresh and do not change the default when catalog metadata changes. Catalog updates are explicit application changes with tests and a user-visible validation outcome. A default is a single `(provider_id, model_id)` reference and is valid only if both rows are enabled and text-generation capable.
 
 Provider status should distinguish `not_configured`, `disabled`, `configured`, `last_test_succeeded`, and `last_test_failed` with timestamp and sanitized category. Health is the last bounded probe, not a continuously guaranteed availability promise. Do not probe in a background loop.
 
@@ -142,7 +151,7 @@ Provider status should distinguish `not_configured`, `disabled`, `configured`, `
 
 Define `SecretStore` with `put(reference, value)`, `get(reference)`, `delete(reference)`, and `contains(reference)`. SQLite stores only an opaque stable reference (random UUID-like value) and key metadata (`configured`, `updated_at`); it never stores even encrypted key bytes. The user enters a key once into an HTTPS-disabled local JSON write endpoint already protected by the M1 local token/Host/Origin controls. The service validates length/format conservatively, writes directly to the OS store, then returns only `{configured: true, updated_at: ...}`. GET/list APIs never include plaintext, prefix, suffix or reversible hint. Replacement is atomic from the app's perspective: write new credential under a new reference, transactionally switch reference, then remove old credential; on failure clean up the new credential and preserve old configuration.
 
-On supported Windows installations, use Windows Credential Manager Generic Credentials (OS-protected storage) through a narrow adapter. The application must verify that the selected backend is the approved Windows backend; reject fallback to plaintext/file-backed keyring stores. Credential target names should include app ID, provider ID and opaque reference, not email/key material. Set a bounded secret size compatible with the OS API. Do not claim protection against malware running as the same Windows user, memory inspection while a request is active, or a compromised process.
+On supported Windows installations, use Windows Credential Manager Generic Credentials (OS-protected storage) through a narrow adapter. Evaluate `pywin32` / `win32cred` first, then select and verify one specifically approved Windows backend. Do not use automatic keyring backend selection; reject fallback to plaintext/file-backed stores. Credential target names should include app ID, provider ID and opaque reference, not email/key material. Set a bounded secret size compatible with the OS API. Do not claim protection against malware running as the same Windows user, memory inspection while a request is active, or a compromised process.
 
 The `SecretStore` protocol makes future platform backends replaceable. On non-Windows systems, M2 must either implement and explicitly verify the native secure backend for that platform or fail closed with “secure credential storage unavailable”; no environment-variable, SQLite, config-file or plaintext fallback is allowed for production. Unit tests use an in-memory fake only, clearly marked test-only.
 
@@ -178,7 +187,7 @@ Add one Alembic revision after `0002`; update `backend/app/db/models.py` in the 
 - `enabled INTEGER NOT NULL CHECK (enabled IN (0,1))`; `availability TEXT NOT NULL CHECK (...)`
 - `capabilities_json TEXT NOT NULL CHECK (json_valid(...))`; nullable `context_limit`, `max_output_tokens`
 - `metadata_source TEXT NOT NULL CHECK (...)`, `last_validated_at TEXT NULL`
-- nullable `input_price_per_million`, `output_price_per_million`, `cached_input_price_per_million` as fixed-scale integer micros/nanos or decimal text (choose and document exact scale before implementation); `price_currency TEXT NULL`; `price_source TEXT NULL`; `price_effective_at TEXT NULL`
+- nullable `input_price_nano_units_per_million`, `output_price_nano_units_per_million`, and `cached_input_price_nano_units_per_million` as SQLite `INTEGER`; `price_currency CHAR(3) NULL` containing an uppercase ISO 4217 code; `price_source TEXT NULL`; `price_effective_at TEXT NULL`
 - `UNIQUE(provider_id, provider_model_id)` and index on `(provider_id, enabled)`
 
 ### `ai_defaults`
@@ -193,16 +202,21 @@ Append-only per outbound attempt:
 - `provider_id`, `model_id` foreign keys; `provider_request_id TEXT NULL`
 - `requested_at TEXT NOT NULL`; `completed_at TEXT NULL`; `outcome TEXT NOT NULL CHECK (...)`; `error_category TEXT NULL`
 - `input_tokens`, `output_tokens`, `cached_input_tokens INTEGER NULL CHECK (... >= 0)`
-- `usage_source TEXT NOT NULL CHECK (usage_source IN ('provider_reported','estimated','unavailable'))`
-- `estimated_input_tokens`, `estimated_output_tokens` nullable (only if a documented tokenizer/estimator is available; otherwise remain null)
-- `cost_amount_minor INTEGER NULL CHECK (cost_amount_minor >= 0)`, `currency TEXT NULL`, `cost_source TEXT NOT NULL CHECK (...)`
+- `usage_source TEXT NOT NULL CHECK (usage_source IN ('provider_reported','unavailable'))` for initial M2; token estimates and an `estimated` usage source are deferred unless a maintained model-specific tokenizer is approved later
+- `cost_nano_units INTEGER NULL CHECK (cost_nano_units >= 0)`, `currency CHAR(3) NULL` containing uppercase ISO 4217 code, `cost_source TEXT NOT NULL CHECK (...)`
 - immutable price snapshot fields copied from configured model metadata at dispatch: input/output/cached unit price, currency, `price_effective_at`; never infer price from vendor identity
 - `job_id TEXT NULL REFERENCES jobs(id)`, `project_id TEXT NULL` until a real projects table exists, `purpose TEXT NOT NULL`, `gateway_request_id TEXT NOT NULL`
 - indexes `(requested_at)`, `(provider_id, requested_at)`, `(job_id, requested_at)`, `(project_id, requested_at)`
 
 Use per-attempt idempotency key uniqueness to prevent duplicate local charging if a database write is retried. A provider may have processed a request even if the client timed out; that attempt is recorded as outcome `unknown`/`timeout` with usage unavailable and no invented zero-cost assertion. If usage arrives on a later provider reconciliation flow, add a linked adjustment/update with explicit source and timestamp. Do not automatically resubmit non-idempotent generation after an ambiguous timeout.
 
-The default price currency is `USD` only when explicit provider/model metadata states USD; otherwise store its declared currency or unknown. Cost is calculated from integer usage and an explicit captured price snapshot with documented rounding; if either price or usage is absent, cost remains `null`, never `$0`. No token prices are bundled in code as facts.
+#### Fixed-point pricing representation (required before migration)
+
+- Store each configured price as a non-negative SQLite `INTEGER` count of **nano-currency-units per 1,000,000 tokens**. Store a calculated amount as `cost_nano_units`: integer billionths (10⁻⁹) of the currency unit. Do not use `REAL`, Python `float`, SQLite floating-point expressions, or binary floating point for prices or costs.
+- Store currency as exactly three uppercase letters from the ISO 4217 currency code set (for example `USD`). This is a currency identity, not a claim that all currencies have three minor decimal places; M2's ledger amount is always expressed at nano-unit precision. Never aggregate different codes or convert currencies.
+- For counts and explicit configured prices, compute with Python integers. For a price `p` nano-units per million tokens and count `n`, raw amount is `p * n / 1_000_000` nano-units. Sum applicable input/output/cache components using integers, then round once to the nearest nano-unit using **round half up**: `(numerator + 500_000) // 1_000_000` for non-negative values. Reject/mark unavailable if an intermediate or final persisted value exceeds SQLite signed 64-bit range; never wrap or saturate silently.
+- If cached input count is reported, a cached-input price must be explicitly configured to calculate the full input cost; otherwise cost is unknown. Missing usage or any required price makes cost `NULL`, not zero. An explicit provider price of zero is distinct from missing price. The captured per-attempt price snapshot includes scale, currency, source and effective timestamp.
+- These are accounting estimates from configured prices and provider-reported counts, not a bill guarantee. No price table is bundled as fact. Provider-reported cost, if ever made available, is recorded with its source and does not overwrite the configured-price calculation silently.
 
 ## 9. Backend API contract proposal
 
@@ -217,9 +231,9 @@ All routes use `/api/v1/ai/...`, existing `LocalAccessMiddleware`, strict Pydant
 | `GET /ai/models` | Filter by provider; normalized capability, limits, availability and configured price metadata. | Reads local registry, does not make network call. |
 | `POST /ai/models/refresh` | Optional provider IDs. | If implemented in M2, enqueue normal `ai.refresh_models` job; no silent removal/default changes. Can be deferred if adapters ship with curated model metadata. |
 | `PUT /ai/default-model` | `{model_id: string}`. | Validates enabled provider/model and text capability transactionally; returns selection. |
-| `POST /ai/providers/{id}/test` | Optional model ID. Response `{job_id, status_url}`. | Enqueue `ai.provider_test` M1 job; fixed bounded low-cost test, user warning, usage ledger. Do not synchronously block API worker on provider I/O. |
+| `POST /ai/providers/{id}/test` | Optional model ID and explicit `confirm_possible_charge` for generation-backed tests. Response `{job_id, status_url}`. | Prefer a non-billable authentication/metadata endpoint. If generation is required, disclose that charges may apply and require explicit confirmation before enqueueing `ai.provider_test`; ledger every actual outbound attempt. Do not synchronously block API worker on provider I/O. |
 | `GET /ai/usage` | `from`, `to`, optional provider/model/job/project, page limit/cursor. | Aggregates ledger rows; costs distinguish known totals from unknown/unpriced attempts. Prevent arbitrary SQL grouping. |
-| `GET /ai/usage/summary` | Totals by date/provider/model, success/error counts, reported/estimated/unavailable usage and cost currency buckets. | Local read; currencies are never summed together. |
+| `GET /ai/usage/summary` | Totals by date/provider/model, success/error counts, reported/unavailable usage and cost currency buckets. | Local read; currencies are never summed together. |
 
 HTTP statuses: `404` unknown provider/model, `409` disabled/missing key/default invalid, `422` invalid fields, `429` local capacity/rate gate only if implemented, `502` sanitized provider failure for a bounded direct operation (prefer job status for tests), `503` secure secret backend unavailable. For job-based tests, provider failure is represented in the normal M1 job outcome with safe error category. Do not expose provider body or credentials.
 
@@ -229,7 +243,7 @@ Generated OpenAPI and `frontend/src/api/schema.d.ts` must be regenerated togethe
 
 Extend `frontend/src/pages/SettingsPage.tsx` or add a routed `AIProvidersPage.tsx` consistent with existing sections and TanStack Query patterns. Add typed API methods/hooks in `frontend/src/api/client.ts` and `queries.ts`; use existing loading/error states and invalidation patterns.
 
-The AI Providers screen should show provider cards with enable state, connection state and configured-key status; model rows with capability/limit metadata and user-configured price source; one default-model selector; a “Test connection” action that explains the provider may bill, starts the M1 job and links to job progress; and usage summaries split by currency and by known versus unknown cost. Key entry is a password input that is cleared on submit and never initialized from server data. Do not persist the key in localStorage, sessionStorage, URL, React Query cache, analytics or browser logs. “Replace key” and “Remove key” are explicit actions.
+The AI Providers screen should show provider cards with enable state, connection state and configured-key status; curated model rows with capability/limit metadata and user-configured price source; one default-model selector; a “Test connection” action that prefers a non-billable metadata/auth check and, if generation is required, discloses possible charges and requires explicit user confirmation before job creation; and usage summaries split by currency and known versus unknown cost. Key entry is a password input that is cleared on submit and never initialized from server data. Do not persist the key in localStorage, sessionStorage, URL, React Query cache, analytics or browser logs. “Replace key” and “Remove key” are explicit actions.
 
 States: no secure credential backend, missing key, disabled provider, no default model, unsupported model, test queued/running/succeeded/failed, provider rate limited, timeout/unknown outcome, unpriced usage, usage not reported, and offline API. Error copy uses safe server error codes; retrying a connectivity test may bill again. The UI should not imply a model is available merely because its record exists.
 
@@ -255,9 +269,9 @@ Model/provider health is best-effort metadata, not an admission guarantee. If th
 
 Every gateway outbound attempt yields one ledger identity before the network call (state `started`), then exactly one terminal update/append outcome. A unique idempotency key protects local insertion from duplicate database writes; it does not guarantee provider-side deduplication. Separate provider `request_id` from local `gateway_request_id` and job id. Multiple retries are separate attempts, linked by `gateway_request_id` and attempt ordinal.
 
-Record token counts only when provider-reported; estimates are separately labeled and only supported when an identified tokenizer/estimator exists. Preserve cached-token counts separately. Use the dispatch-time price snapshot to calculate estimated cost and mark source (`configured_estimate` versus provider-reported invoice/usage if a later source is added). Unknown usage or price means unknown cost. Currency totals are grouped, never converted without an explicit exchange-rate source and timestamp. A connectivity test is ledgered like any other request, with purpose `provider_test`.
+Record token counts only when provider-reported in the initial release; token estimation is deferred pending explicit approval of a maintained model-specific tokenizer. Preserve cached-token counts separately. Use the dispatch-time price snapshot and provider-reported counts to calculate configured-price cost estimates. Unknown usage or price means unknown cost. Currency totals are grouped, never converted without an explicit exchange-rate source and timestamp. A connectivity test is ledgered like any other request, with purpose `provider_test`.
 
-Cost summaries must distinguish: completed reported-usage cost, estimated-cost subtotal, attempts with unavailable usage, and attempts with no configured price. This supports future Budget Governor work without falsely claiming a hard spend cap in M2. Budget reservations, hard limits, and invoice reconciliation are deferred unless independently approved as M2 scope.
+Cost summaries must distinguish: provider-reported usage counts with configured-price estimates, attempts with unavailable usage, and attempts with no configured price. This supports future Budget Governor work without falsely claiming a hard spend cap in M2. Token-count estimates, budget reservations, hard limits, and invoice reconciliation are deferred unless independently approved as later scope.
 
 ## 14. Security considerations
 
@@ -324,13 +338,13 @@ Each batch should be a reviewable PR-sized unit. Keep the documented branch plan
 - **Acceptance:** fake provider can be called from a handler and audited in SQLite; API starts and works with no AI key configured.
 - **Security implications:** keep secrets in transient call scope and sanitize adapter failures before they reach M1 logs/errors.
 
-### Batch 5 — First provider adapter(s)
+### Batch 5 — Google Gemini adapter, then OpenRouter
 
-- **Scope:** implement one adapter first, then the second only after normalized behavior is demonstrated. Gemini and OpenRouter are candidates in current architecture; choose initial provider order before implementation.
-- **Expected files:** `backend/app/ai/adapters/<provider>.py`, lockfile only if necessary, mocked HTTP contract tests.
-- **Dependencies:** Batch 4; verify vendor API docs and current pricing/model metadata at implementation time.
-- **Tests:** all adapter contract cases in §15, no network/paid calls.
-- **Acceptance:** request/response and usage mapping pass, model limits/capabilities are explicit or null, endpoint host constrained, redaction canary passes.
+- **Scope:** ship the direct Google Gemini adapter first. Start OpenRouter only after Gemini contract tests pass and are independently reviewable.
+- **Expected files:** `backend/app/ai/adapters/gemini.py`, then `openrouter.py`, lockfile only if needed, curated model catalog and mocked HTTP contract tests.
+- **Dependencies:** Batch 4; verify vendor API docs and current pricing/model metadata at implementation time. No arbitrary endpoint URLs.
+- **Tests:** all adapter contract cases in §15, no network/paid calls. Gemini test suite is the gate before OpenRouter work begins.
+- **Acceptance:** Gemini request/response and usage mapping pass before OpenRouter starts; each adapter's model limits/capabilities are explicit or null, endpoint host constrained, redaction canary passes.
 - **Security implications:** any SDK/HTTP behavior, redirects, retries and telemetry must be explicitly disabled or tested.
 
 ### Batch 6 — AI management API and M1 connectivity-test job
@@ -367,7 +381,7 @@ Each batch should be a reviewable PR-sized unit. Keep the documented branch plan
 3. Provider/model/default configuration is validated, persisted in SQLite, and never silently rerouted.
 4. API keys can be added/replaced/deleted in an approved OS credential store; raw values never appear in SQLite, files, logs, API responses, job data, diagnostics or frontend persistence.
 5. Unavailable/unsupported secure storage fails closed and cannot fall back to plaintext.
-6. Every outbound provider attempt has one idempotent ledger record with safe outcome, attribution, reported/estimated/unavailable usage labels and explicit price provenance.
+6. Every outbound provider attempt has one idempotent ledger record with safe outcome, attribution, provider-reported/unavailable usage labels and explicit price provenance.
 7. Missing usage/pricing remains unknown, not zero; currencies are not combined across units.
 8. Provider connectivity testing uses M1 job lifecycle; cancellation, timeout and failure are observable and do not interrupt unrelated jobs or API health.
 9. No hidden automatic provider failover or duplicate paid retry occurs.
@@ -375,14 +389,14 @@ Each batch should be a reviewable PR-sized unit. Keep the documented branch plan
 11. Settings UX clearly communicates configured/test/default state, billing caveat, unknown cost and safe error category.
 12. No publishing capability is introduced; later publishing remains gated by explicit human approval.
 
-## 19. Risks, unresolved decisions and assumptions
+## 19. Risks, remaining implementation choices and assumptions
 
-- **Credential backend/dependency:** choose Windows Credential Manager implementation and review its Python dependency/native surface before coding. Credential backends can silently choose insecure fallback unless explicitly constrained.
-- **First provider order:** the architecture names Gemini and OpenRouter, but product should select which adapter ships first and confirm account/API requirements. No live key is needed for automated tests.
-- **Price representation:** decide exact integer scale/rounding and whether prices are user-configured only or captured from a manually reviewed model catalog. Never assume current prices from code.
-- **Usage estimates:** choose whether M2 supports a tokenizer for models without reported usage. Safest initial behavior is no estimated token count unless a maintained, model-specific tokenizer is explicitly registered.
-- **Provider test cost:** define whether the test endpoint uses a free metadata endpoint or a minimal billable text request. The UI must disclose any possible cost, and the test must be ledgered.
-- **Model metadata refresh:** decide curated static metadata for first release vs provider discovery job. Discovery has version drift and should not change defaults automatically.
+- **Credential backend/dependency:** Batch 2 evaluates `pywin32` / `win32cred` first and then pins/verifies one approved Windows Credential Manager backend. No automatic keyring selection or plaintext fallback.
+- **Provider order:** direct Google Gemini first; OpenRouter only after Gemini passes contract tests. No live key is needed for automated tests.
+- **Price representation:** approved scale is integer nano-currency-units per million tokens and amount in integer nano-currency-units; use round half up and uppercase ISO 4217 currency codes as specified in §8. Price sources and current rates remain explicit configuration/catalog data, never assumed from code.
+- **Usage estimates:** initial release records provider-reported counts only; missing counts are `unavailable`. No estimated token count without later approval of a maintained model-specific tokenizer.
+- **Provider test cost:** prefer non-billable auth/metadata checks. A generation-backed test requires clear possible-charge disclosure and explicit confirmation before enqueueing.
+- **Model metadata:** curated and explicitly maintained; no silent refresh or default mutation.
 - **Windows support:** this project’s current security and process implementation are Windows-specific in critical areas. Other operating systems need explicit secure SecretStore backends or fail-closed behavior; do not imply portable secure storage by default.
 - **Budget controls:** M2 cost ledger is accounting, not a hard budget governor. If hard per-job/project budgets are required before Research/Script work, scope them explicitly as a follow-on design before those consumers ship.
 - **Job/project attribution:** M1 `jobs.project_id` is not yet a foreign key to a project model. Store nullable attribution until M3 introduces the authoritative project entity; avoid speculative project tables in M2.
@@ -390,8 +404,8 @@ Each batch should be a reviewable PR-sized unit. Keep the documented branch plan
 
 ## 20. Scope boundaries and deferred features
 
-Defer streaming; automatic failover; embeddings; image/audio/video models; tool calling; prompt/template version management; agent runtime; budgets and admission reservations; provider invoice import; exchange-rate conversion; cloud secret sync; multi-user accounts; provider-defined arbitrary HTTP endpoints; project entities (unless M3 is scheduled concurrently); event outbox/SSE/city visualization; and all publishing features. Preserve the existing architecture’s single local application, SQLite and M1 worker. Add no parallel queue, logging framework, settings abstraction or ORM/database layer.
+Defer streaming; automatic provider failover; embeddings; multimodal generation; tool calling; prompt/template version management; agent runtime; hard budget enforcement and admission reservations; token-count estimation; provider invoice import; exchange-rate conversion; cloud secret sync; multi-user accounts; provider-defined arbitrary HTTP endpoints; automatic model refresh; project entities (unless M3 is scheduled concurrently); event outbox/SSE/city visualization; and all publishing features. Preserve the existing architecture’s single local application, SQLite and M1 worker. Add no parallel queue, logging framework, settings abstraction or ORM/database layer.
 
 ---
 
-**Planning note:** This document is the only intended change for the M2 planning branch. Implementation should begin only after the user approves the unresolved product choices and this specification.
+**Approval note:** The product decisions above are approved. Implementation proceeds in the listed batches; Batch 1 does not resolve or implement Batch 2+ choices beyond recording the accepted direction.
