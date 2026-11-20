@@ -84,24 +84,60 @@ system.
   metadata is evidence, not a grant of rights to Rockstar IP (M4).
 * Publishing requires a recorded human approval of the exact render (M5).
 
-## 4. Milestones
+## 4. Background jobs (M1)
+
+The `jobs` table is the queue (ADR-003). Code: `backend/app/jobs/`.
+
+```
+queued ──claim──► running ──► succeeded | failed | cancelled
+queued ──cancel──► cancelled
+running ──lease expired──► interrupted ──► queued              (retry policy "resume", attempts left)
+                                       └─► failed              ("fail", or no attempts left)
+                                       └─► needs_verification  ("verify", e.g. uploads; never retried)
+```
+
+* **Claim.** One `BEGIN IMMEDIATE` transaction takes the highest-priority,
+  oldest queued job of a type the worker has a free slot for (1 heavy slot for
+  media/backups, 2 light slots by default), sets a 60 s lease and counts the
+  attempt. Every status change is a compare-and-set on `status`/`version`.
+* **Lease.** The worker renews the lease every 15 s. If the user cancelled the
+  job, or another worker or the restart rule took it, the handler is cancelled
+  and its child processes are killed with their Job Object. Only the lease
+  holder can record an outcome.
+* **Restart rule.** On start and every 30 s, a running job whose lease expired
+  is marked interrupted and then follows its retry policy (diagram above).
+  This is the simple lease rule; a full recovery sweep is deferred (§6).
+* **Steps.** Handlers split work into named steps. A step's output is written
+  to a staged file, flushed, hashed and atomically promoted under
+  `projects/<project or _jobs>/<job id>/steps/`. A resumed job skips a step
+  whose output still matches its recorded SHA-256 and reruns it otherwise.
+  Job files are never deleted automatically.
+* **Logs.** Job log lines, errors and progress notes are redacted before they
+  are stored, capped at 4 KB per line and 5,000 lines per job. The UI polls
+  new lines with an `after` cursor. Payloads with secret-named keys are refused.
+* **Job types in M1:** `system.backup` (user-startable). With
+  `STUDIO_ENABLE_DEMO_JOBS=1`: `demo.steps`, `demo.no_retry`, `demo.verify`.
+* **Retry** by the user creates a new job linked by `retry_of`; history is
+  never rewritten. `needs_verification` jobs cannot be retried.
+
+## 5. Milestones
 
 | # | Milestone | Status |
 |---|---|---|
 | M0 | Skeleton: layout, API + worker + SPA, SQLite baseline, local security, backup | done |
-| M1 | Job queue, worker lifecycle, job logs, Dashboard v0 | in progress |
+| M1 | Job queue, worker lifecycle, job logs, Dashboard v0 | done |
 | M2 | AI Provider Manager, secrets, cost ledger | planned |
 | M3 | Research Hub, Script Studio | planned |
 | M4 | Asset library, Production Studio (FFmpeg, subtitles, handoff) | planned |
 | M5 | Review & Publishing (YouTube) | planned |
 | M6 | Analytics | planned |
 
-## 5. Deferred / out of MVP
+## 6. Deferred / out of MVP
 
 These are **not implemented** and must not be described as available:
 
 * Full startup recovery sweep (former REC-11). Only the simple
-  lease-expiry rule in §3 is in scope.
+  lease-expiry rule in §4 is in scope.
 * Chapter-specific regeneration.
 * Revision carry-forward and reuse of artifacts across revisions.
 * Agent City visualization (Babylon.js, SSE event bus), Telegram review gate.

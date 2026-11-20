@@ -26,7 +26,7 @@
     the Telegram review gate.
 * **Consequences:** The Phase 0 documents are archived under
   `docs/archive/phase0/`. The old branches remain unchanged as reference.
-  Deferred features are listed in ARCHITECTURE §5.
+  Deferred features are listed in ARCHITECTURE §6.
 
 ## ADR-002: Interchangeable AI provider adapters
 

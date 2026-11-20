@@ -73,13 +73,21 @@ def _spawn_worker(settings) -> subprocess.Popen[bytes]:
                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, creationflags=flags)
 
 
-def _kill_tree(process: subprocess.Popen[bytes]) -> None:
-    """Hard-kill the worker and its children (the venv launcher starts the interpreter as a child)."""
+def _kill_tree(process: subprocess.Popen[bytes], interpreter_pid: int | None = None) -> None:
+    """Hard-kill the worker and its children (the venv launcher starts the interpreter as a child).
+
+    taskkill returns before Windows has finished tearing the processes down; until then the killed
+    interpreter can still hold the SQLite shared-memory file, so wait for that exact process to be gone.
+    """
     if os.name == "nt":
         subprocess.run(["taskkill", "/PID", str(process.pid), "/T", "/F"], capture_output=True, check=False)
     else:
         process.kill()
     process.wait(timeout=30)
+    if interpreter_pid is not None and os.name == "nt":
+        from tests.test_job_object_membership import _wait_dead
+
+        assert _wait_dead(interpreter_pid, timeout=30), "the killed worker interpreter did not exit"
 
 
 def _wait_online(layout, timeout: float = 30) -> WorkerHeartbeat:
@@ -113,10 +121,11 @@ def test_worker_process_is_single_instance_and_stops_on_ctrl_break(settings, lay
 
 def test_a_killed_worker_goes_offline_after_the_threshold(settings, layout):
     process = _spawn_worker(settings)
+    pid = None
     try:
-        _wait_online(layout)
+        pid = _wait_online(layout).pid
     finally:
-        _kill_tree(process)
+        _kill_tree(process, pid)
     database = Database(layout.database_path)
     try:
         assert worker_status(database, offline_after_seconds=15).online is True  # last beat is still fresh
@@ -129,8 +138,9 @@ def test_a_killed_worker_goes_offline_after_the_threshold(settings, layout):
 @pytest.mark.skipif(os.name != "nt", reason="lock semantics checked on Windows")
 def test_worker_lock_is_released_after_a_hard_kill(settings, layout):
     process = _spawn_worker(settings)
+    pid = None
     try:
-        _wait_online(layout)
+        pid = _wait_online(layout).pid
     finally:
-        _kill_tree(process)
+        _kill_tree(process, pid)
     assert run(settings, threading.Event(), max_beats=1) == 0
