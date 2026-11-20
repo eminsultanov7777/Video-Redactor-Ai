@@ -1,59 +1,38 @@
-# GTA VI Content Factory
+# GTA VI Media Studio
 
-Windows-first application foundation for the Phase 1 implementation. This
-milestone provides startup validation, host qualification, single-instance
-protection, structured redacted logging, safe subprocess management, and
-graceful runtime cleanup. It does not yet implement database-backed jobs or
-production workers.
+Local-first application for managing the GTA VI YouTube production workflow:
+research, AI-assisted scripting, production, review, publishing and analytics,
+for Shorts and Long-form videos.
 
-## Local setup
+Architecture: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
+Decisions: [docs/DECISIONS.md](docs/DECISIONS.md).
 
-Python 3.13 is the pinned development/runtime interpreter. Python 3.11 and
-3.12 remain supported by `pyproject.toml`; startup rejects interpreters outside
-the supported range and records the selected executable in the host report.
-From PowerShell, with `uv` installed:
+Current milestone: **M0 — skeleton** (API, worker, web shell, database
+baseline, local security). No production features are implemented yet.
 
-```powershell
-uv python pin 3.13
-uv python install 3.13
-uv sync --python 3.13 --locked --extra dev
-```
+## Requirements
 
-Set the required host measurements before startup. No machine-specific values
-are supplied as defaults:
+* Windows 10/11
+* Python 3.13 and [uv](https://docs.astral.sh/uv/)
+* Node.js 20+ and npm
+* FFmpeg/FFprobe on `PATH` (needed from milestone M4; reported on the
+  Diagnostics page)
+
+## Development
 
 ```powershell
-$env:DATA_ROOT = 'C:\GTA6CF'
-$env:MIN_FREE_SPACE_BYTES = '<measured global floor in bytes>'
-$env:MAX_RECOVERY_ATTEMPTS = '<reviewed positive integer>'
-$env:WORKER_CONCURRENCY = '<qualified worker count>'
-$env:HEAVY_MEDIA_CONCURRENCY = '<qualified heavy-media count>'
-$env:SHORTS_STAGE_TIMEOUT_SECONDS = '<measured positive finite seconds>'
-$env:SHORTS_DISK_RESERVATION_BYTES = '<measured positive bytes>'
-$env:LONGFORM_STAGE_TIMEOUT_SECONDS = '<measured positive finite seconds>'
-$env:LONGFORM_DISK_RESERVATION_BYTES = '<measured positive bytes>'
+cd backend;  uv sync --locked --extra dev;  cd ..
+cd frontend; npm ci;  cd ..
+.\scripts\dev.ps1      # API on 127.0.0.1:8765, worker, Vite on 127.0.0.1:5173
+.\scripts\check.ps1    # backend tests, type check, lint, frontend tests
 ```
 
-Alternatively, put the same keys in `%DATA_ROOT%\secrets\.env`. Keep secrets
-out of the repository. Invalid or missing global values refuse startup;
-invalid profile values disable dispatch for that profile. Do not copy the
-placeholders above as literal values.
+Open http://127.0.0.1:5173 during development. To serve the built UI from the
+API alone: `cd frontend; npm run build`, then open http://127.0.0.1:8765.
 
-Run host qualification and start the scaffold:
+Data is stored under `DATA_ROOT` (default `%LOCALAPPDATA%\GTA6MediaStudio`).
+Back up the database with:
 
 ```powershell
-uv run --python 3.13 python -X utf8 -m src.host_qualification --output host-report.json
-uv run --python 3.13 uvicorn src.main:app --host 127.0.0.1 --port 8000 --workers 1
+cd backend; uv run python -m app db backup
 ```
-
-The default pytest suite skips the isolated Windows process-tree smoke suite.
-See [TESTING.md](TESTING.md) for its opt-in command.
-
-The host report is an operator artifact; keep it outside version control if it
-contains local paths. The app is scaffold-only and binds to loopback by default.
-
-## Host qualification
-
-See [HOST_QUALIFICATION.md](HOST_QUALIFICATION.md) for measured machine facts,
-unmeasured assumptions, and unmet prerequisites. The host is not qualified for
-media production until that record's blocking checks are resolved.
