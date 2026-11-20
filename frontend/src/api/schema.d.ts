@@ -234,6 +234,8 @@ export interface components {
             data_root: string;
             /** Free Bytes */
             free_bytes: number;
+            /** Root Access Warnings */
+            root_access_warnings: string[];
             /** Access Warnings */
             access_warnings: {
                 [key: string]: string[];

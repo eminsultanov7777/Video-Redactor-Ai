@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import os
+import subprocess
 from datetime import timedelta
 
 import pytest
@@ -31,6 +33,7 @@ def test_diagnostics_report_database_disk_tools_and_worker(client, settings):
     assert body["database"]["ok"] is True and body["database"]["revision"] == body["database"]["head"]
     assert body["disk"]["data_root"] == str(settings.data_root.resolve()) and body["disk"]["free_bytes"] > 0
     assert set(body["tools"]) == {"ffmpeg", "ffprobe"}
+    assert body["disk"]["root_access_warnings"] == []
     assert body["disk"]["access_warnings"] == {}
     assert body["worker"]["online"] is False and body["worker"]["worker_id"] is None
 
@@ -51,3 +54,39 @@ def test_openapi_document_lists_the_system_endpoints():
     paths = build_openapi()["paths"]
     assert {"/api/v1/health", "/api/v1/session", "/api/v1/worker", "/api/v1/diagnostics"} <= set(paths)
     assert not any(path.startswith("/{") for path in paths)
+
+
+@pytest.mark.skipif(os.name != "nt", reason="requires real Windows ACL APIs and icacls")
+def test_diagnostics_reports_root_only_unapproved_acl_and_startup_refuses(client):
+    from app.storage.acl import dacl_sddl, file_descriptor, parse_dacl
+    from app.storage.paths import DataRootNotPrivateError, SENSITIVE_FOLDERS
+
+    layout = client.app.state.layout
+    root = layout.root
+    initial = client.get("/api/v1/diagnostics").json()["disk"]
+    assert initial["root_access_warnings"] == []
+    assert initial["access_warnings"] == {}
+
+    root_before = dacl_sddl(root)
+    entries_before = {path.name for path in root.iterdir()}
+    sid = "S-1-5-32-573"  # BUILTIN\Event Log Readers exists on Windows.
+    subprocess.run(["icacls", str(root), "/grant", f"*{sid}:F"], check=True, capture_output=True)
+
+    root_aces = parse_dacl(file_descriptor(root))
+    unapproved_root_aces = [ace for ace in root_aces if ace.sid == sid]
+    assert unapproved_root_aces and all(not ace.flags & 0x03 for ace in unapproved_root_aces), \
+        "the test grant must apply to DATA_ROOT only, without object/container inheritance"
+    root_after_grant = dacl_sddl(root)
+    folders_after_grant = {name: dacl_sddl(root / name) for name in SENSITIVE_FOLDERS}
+    assert root_after_grant != root_before, "the real root-only test grant must be present"
+
+    diagnosed = client.get("/api/v1/diagnostics").json()["disk"]
+    assert any(sid in message for message in diagnosed["root_access_warnings"])
+    assert diagnosed["access_warnings"] == {}, "the grant must not inherit into sensitive subfolders"
+
+    with pytest.raises(DataRootNotPrivateError, match=sid):
+        layout.ensure()
+
+    assert dacl_sddl(root) == root_after_grant, "startup refusal must leave the root ACL unchanged"
+    assert {name: dacl_sddl(root / name) for name in SENSITIVE_FOLDERS} == folders_after_grant
+    assert {path.name for path in root.iterdir()} == entries_before

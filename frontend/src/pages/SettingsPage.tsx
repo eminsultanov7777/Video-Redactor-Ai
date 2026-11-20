@@ -51,10 +51,23 @@ export function SettingsPage() {
               </td>
             </tr>
             <tr>
-              <th>Data folder access</th>
+              <th>Data root access</th>
+              <td>
+                {data.disk.root_access_warnings.length === 0 ? (
+                  <StatusBadge ok label="private (only your account, SYSTEM and Administrators)" />
+                ) : (
+                  <StatusBadge
+                    ok={false}
+                    label={`readable by others: ${data.disk.root_access_warnings.join(", ")}`}
+                  />
+                )}
+              </td>
+            </tr>
+            <tr>
+              <th>Sensitive subfolder access</th>
               <td>
                 {Object.keys(data.disk.access_warnings).length === 0 ? (
-                  <StatusBadge ok label="private (only your account, SYSTEM and Administrators)" />
+                  <StatusBadge ok label="private (db, backups, logs and run)" />
                 ) : (
                   <StatusBadge
                     ok={false}

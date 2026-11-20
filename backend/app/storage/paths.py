@@ -194,13 +194,21 @@ class DataLayout:
         )
 
     def access_warnings(self) -> dict[str, list[str]]:
-        """Sensitive folders that are not private: broad groups allowed in, or rules needing review."""
+        """Sensitive subfolders that are not private, using the startup SID policy."""
         result = {}
         for name in SENSITIVE_FOLDERS:
             groups = broad_access(self.root / name)
             if groups:
                 result[name] = groups
         return result
+
+    def root_access_warnings(self) -> list[str]:
+        """Problems in the DATA_ROOT ACL, assessed with the same policy as startup."""
+        try:
+            assessment = assess_path(self.root)
+        except AclError:
+            return ["access list could not be read"]
+        return assessment.messages()
 
     def resolve_inside(self, relative: str) -> Path:
         """Resolve a relative path under the data root, refusing any escape."""

@@ -111,7 +111,7 @@ describe("settings", () => {
     api.route("GET", "/api/v1/diagnostics", () => ({
       version: "0.1.0",
       database: { path: "x", revision: "0002", head: "0002", ok: true, error: null },
-      disk: { data_root: "C:\\data", free_bytes: 1e10, access_warnings: {} },
+      disk: { data_root: "C:\\data", free_bytes: 1e10, root_access_warnings: [], access_warnings: {} },
       tools: { ffmpeg: null, ffprobe: null },
       worker: { online: true, worker_id: "w", pid: 1, last_seen_at: null },
     }));
@@ -122,5 +122,25 @@ describe("settings", () => {
     expect(link.getAttribute("href")).toBe("/jobs/job_b");
     expect(api.calls.find((c) => c.method === "POST")?.body).toEqual({ type: "system.backup" });
     expect(screen.getByText(/private \(only your account/)).toBeTruthy();
+  });
+
+  it("shows root ACL and sensitive subfolder warnings separately", async () => {
+    api.route("GET", "/api/v1/diagnostics", () => ({
+      version: "0.1.0",
+      database: { path: "x", revision: "0002", head: "0002", ok: true, error: null },
+      disk: {
+        data_root: "C:\\data",
+        free_bytes: 1e10,
+        root_access_warnings: ["Event Log Readers (S-1-5-32-573)"],
+        access_warnings: { db: ["Users"] },
+      },
+      tools: { ffmpeg: null, ffprobe: null },
+      worker: { online: false, worker_id: null, pid: null, last_seen_at: null },
+    }));
+    renderAt("/settings");
+    expect(await screen.findByText("Data root access")).toBeTruthy();
+    expect(screen.getByText(/Event Log Readers \(S-1-5-32-573\)/)).toBeTruthy();
+    expect(screen.getByText("Sensitive subfolder access")).toBeTruthy();
+    expect(screen.getByText(/db \(Users\)/)).toBeTruthy();
   });
 });

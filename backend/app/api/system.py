@@ -40,7 +40,9 @@ class DatabaseOut(BaseModel):
 class DiskOut(BaseModel):
     data_root: str
     free_bytes: int
-    #: Sensitive folders (db, backups, logs, run) that broad groups can access, e.g. {"db": ["Everyone"]}.
+    #: DATA_ROOT ACL problems, assessed with the same permitted-SID policy as startup.
+    root_access_warnings: list[str]
+    #: Sensitive subfolder ACL problems, e.g. {"db": ["Everyone"]}.
     access_warnings: dict[str, list[str]]
 
 
