@@ -153,7 +153,9 @@ class ModelCheckInput(BaseModel):
 
 
 class ModelCheckResult(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+    # Frozen: the availability/reason invariant is checked at construction, so a valid result
+    # must not be mutated into an invalid one afterwards.
+    model_config = ConfigDict(extra="forbid", frozen=True)
 
     model_id: ModelId
     availability: Literal["available", "unavailable"]

@@ -475,7 +475,17 @@ class JobRunner:
             await self._finish(job, JobStatus.FAILED,
                                error=f"handler returned {type(result).__name__}, expected {spec.result_model.__name__}")
             return
-        await self._finish(job, JobStatus.SUCCEEDED, result=result.model_dump(mode="json"))
+        # Revalidate what will be stored: an instance of the right type can still be invalid if it
+        # was built with ``model_construct``/``model_copy(update=...)`` or mutated after construction.
+        try:
+            checked = spec.result_model.model_validate(result.model_dump(mode="json"))
+        except ValidationError as exc:
+            fields = ", ".join(sorted({".".join(str(part) for part in error["loc"]) or "result"
+                                       for error in exc.errors()}))
+            await self._finish(job, JobStatus.FAILED,
+                               error=f"handler returned an invalid {spec.result_model.__name__} ({fields})")
+            return
+        await self._finish(job, JobStatus.SUCCEEDED, result=checked.model_dump(mode="json"))
 
     async def _finish(self, job: Job, status: JobStatus, *, result: dict[str, Any] | None = None,
                       error: str | None = None) -> None:

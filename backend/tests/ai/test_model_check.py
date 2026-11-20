@@ -7,6 +7,7 @@ real request. Keys are fake canaries. No prompt is ever sent.
 from __future__ import annotations
 
 import asyncio
+import json
 import time
 from uuid import uuid4
 
@@ -551,3 +552,71 @@ def test_model_check_result_rejects_inconsistent_reasons(values):
 
     with pytest.raises(ValidationError):
         ModelCheckResult(model_id=FLASH, recorded=True, **values)
+
+
+@pytest.mark.parametrize("field, value", [
+    ("reason", "not_found"),           # available + no reason -> available + not_found
+    ("availability", "unavailable"),   # available -> unavailable without a reason
+    ("recorded", False),
+])
+def test_model_check_result_rejects_assignment_after_construction(field, value):
+    from pydantic import ValidationError
+
+    from app.jobs.ai_jobs import ModelCheckResult
+
+    result = ModelCheckResult(model_id=FLASH, availability="available", recorded=True)
+    with pytest.raises(ValidationError):
+        setattr(result, field, value)
+    assert (result.availability, result.reason, result.recorded) == ("available", None, True)
+
+
+async def test_runner_fails_a_model_check_job_whose_result_breaks_the_invariant(layout):
+    """A handler that bypasses construction validation cannot produce a succeeded job."""
+    from app.db.engine import Database
+    from app.db.schema import ensure_database
+    from app.jobs.ai_jobs import ModelCheckResult
+    from app.jobs.runtime import HandlerRegistry, JobContext, JobType
+    from app.jobs.states import RetryPolicy
+    from app.runtime.logging_setup import SecretRedactor
+
+    async def invalid_handler(ctx: JobContext) -> ModelCheckResult:
+        valid = ModelCheckResult(model_id=FLASH, availability="available", recorded=True)
+        return valid.model_copy(update={"reason": "not_found"})  # skips validation
+
+    async def valid_handler(ctx: JobContext) -> ModelCheckResult:
+        return ModelCheckResult(model_id=FLASH, availability="unavailable", reason="no_text_generation",
+                                recorded=False)
+
+    ensure_database(layout.database_path)
+    database = Database(layout.database_path)
+    try:
+        queue = JobQueue(database, redactor=SecretRedactor([]), lease_seconds=3)
+        registry = HandlerRegistry([
+            JobType("t.invalid", invalid_handler, RetryPolicy.FAIL, result_model=ModelCheckResult, max_attempts=1),
+            JobType("t.valid", valid_handler, RetryPolicy.FAIL, result_model=ModelCheckResult, max_attempts=1),
+        ])
+        bad = registry.enqueue(queue, "t.invalid")
+        good = registry.enqueue(queue, "t.valid")
+        runner = JobRunner(queue, registry, layout, worker_id="w1", heavy_slots=1, light_slots=2,
+                           heartbeat_seconds=0.2, poll_seconds=0.05, recover_seconds=0.2)
+        stop = asyncio.Event()
+        task = asyncio.create_task(runner.run(stop))
+        deadline = time.monotonic() + 20
+        try:
+            while not all(queue.get(job.id).status in ("succeeded", "failed") for job in (bad, good)):
+                assert time.monotonic() < deadline, "jobs did not finish"
+                await asyncio.sleep(0.05)
+        finally:
+            stop.set()
+            await asyncio.wait_for(task, timeout=30)
+
+        failed = queue.get(bad.id)
+        assert failed.status == "failed" and failed.result_json is None
+        assert "invalid ModelCheckResult" in failed.error_redacted
+        succeeded = queue.get(good.id)
+        assert succeeded.status == "succeeded"
+        assert json.loads(succeeded.result_json) == {
+            "model_id": FLASH, "availability": "unavailable", "reason": "no_text_generation", "recorded": False,
+        }
+    finally:
+        database.dispose()

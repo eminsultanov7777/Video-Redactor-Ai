@@ -384,3 +384,39 @@ no reason, unavailable with `None`, available with either reason, and an unknown
 check and provider-test cancellation): **65 passed**. Full `scripts/check.ps1`: **all checks passed**. The
 backend had 618 passed and 7 skipped (opt-in Windows tests and one symlink test that needs privileges). The
 API contract is current. The frontend type check and lint passed, and the frontend tests had 36 passed.
+
+## 8.2 result-immutability hardening (Codex audit of `3c0f770`, P2)
+
+**Starting commit:** `3c0f770e86b615d8696af106a8c0542e1dac2daf`.
+
+**Finding:** `ModelCheckResult` checked the availability/reason invariant only at construction. The model
+was mutable, so a handler could turn a valid result into an invalid one (for example `available` with no
+reason into `available` + `not_found`). The JobRunner checked only the result's type before storing it.
+
+**Change:**
+
+* `ModelCheckResult` is now `frozen=True`, the convention already used by `app/ai/contracts.py` and
+  `app/ai/secrets.py`. Assigning a field after construction raises a `ValidationError`. Constructor
+  validation is unchanged.
+* `JobRunner._finish_success` (`backend/app/jobs/runtime.py`) revalidates the result against the job type's
+  `result_model` before storing it. Freezing alone does not cover `model_construct` or
+  `model_copy(update=...)`, which skip validation. An invalid result fails the job with
+  `handler returned an invalid <Model> (<fields>)`. The message names the fields, never the values. A valid
+  result is stored exactly as before. This applies to every job type, and valid results are unaffected.
+
+**Unchanged:** availability semantics, the API contract (no OpenAPI or `schema.d.ts` change), cancellation,
+key-replacement, ledger behaviour, OpenRouter. There is no migration.
+
+**Files:** `backend/app/jobs/ai_jobs.py`, `backend/app/jobs/runtime.py`, `backend/tests/ai/test_model_check.py`,
+and this report.
+
+**Tests:**
+
+* Field assignment is rejected for `reason`, `availability` and `recorded`, and the result keeps its values.
+* At runner level, a handler returning `model_copy(update={"reason": "not_found"})` of a valid `available`
+  result ends `failed` with no stored result. A valid `unavailable` + `no_text_generation` result in the same
+  run is stored unchanged. This test fails against the previous runner.
+* Focused run (model check, job runtime, provider-test cancellation, job handlers): **92 passed**.
+* Full `scripts/check.ps1`: **all checks passed**. Backend 622 passed, 7 skipped (opt-in Windows tests and one
+  symlink test that needs privileges). API contract current. Frontend type check and lint passed, and the
+  frontend tests had 36 passed.
