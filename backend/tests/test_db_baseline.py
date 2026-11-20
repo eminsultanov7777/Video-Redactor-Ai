@@ -36,7 +36,7 @@ def db_path(layout):
 def test_ensure_database_creates_a_new_database_at_head(layout):
     assert not layout.database_path.exists()
     assert ensure_database(layout.database_path) == head_revision()
-    assert current_revision(layout.database_path) == head_revision() == "0001"
+    assert current_revision(layout.database_path) == head_revision() == "0002"
 
 
 def test_every_connection_reads_back_the_required_pragmas(db_path):
@@ -117,3 +117,43 @@ def test_naive_timestamps_are_refused(db_path):
             session.flush()
     finally:
         database.dispose()
+
+
+def test_upgrade_from_0001_backs_up_first_and_keeps_data(layout, monkeypatch, settings):
+    from alembic import command
+
+    from app import cli
+    from app.db.schema import alembic_config
+
+    layout.database_path.parent.mkdir(parents=True, exist_ok=True)
+    command.upgrade(alembic_config(layout.database_path), "0001")
+    connection = sqlite3.connect(layout.database_path)
+    connection.execute("INSERT INTO settings VALUES ('kept', '1', '2026-11-20T00:00:00.000000Z')")
+    connection.commit()
+    connection.close()
+    with pytest.raises(SchemaMismatchError):
+        ensure_database(layout.database_path)
+
+    assert cli.main(["db", "upgrade"]) == 0
+    assert current_revision(layout.database_path) == head_revision()
+    backups = sorted(layout.folder("backups").glob("*.sqlite"))
+    assert len(backups) == 1
+    old = sqlite3.connect(backups[0])
+    assert old.execute("SELECT version_num FROM alembic_version").fetchone() == ("0001",)
+    old.close()
+    connection = sqlite3.connect(layout.database_path)
+    assert connection.execute("SELECT value_json FROM settings WHERE key = 'kept'").fetchone() == ("1",)
+    connection.close()
+    assert cli.main(["db", "upgrade"]) == 0  # already at head: no second backup
+    assert len(list(layout.folder("backups").glob("*.sqlite"))) == 1
+
+
+def test_every_migration_downgrades_cleanly(db_path):
+    from alembic import command
+
+    from app.db.schema import alembic_config
+
+    command.downgrade(alembic_config(db_path), "base")
+    assert current_revision(db_path) is None
+    command.upgrade(alembic_config(db_path), "head")
+    assert current_revision(db_path) == head_revision()
