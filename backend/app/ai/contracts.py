@@ -8,7 +8,7 @@ and explicitly choose when content is written to a user-approved artifact.
 from __future__ import annotations
 
 from enum import StrEnum
-from typing import Annotated
+from typing import Annotated, Literal
 from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, model_validator
@@ -184,11 +184,22 @@ class ModelAvailability(StrictContract):
     ``available`` is metadata-confirmed: the provider's metadata, read with this key, lists the
     model for text generation. It does not confirm that this key or project may generate, nor
     quota, free-tier eligibility or privacy tier; a generation request can still be refused.
+
+    When ``available`` is false, ``reason`` says why: ``not_found`` (the provider explicitly
+    reported the model as not found) or ``no_text_generation`` (the model exists in metadata
+    but does not offer text generation). Both are stored as ``unavailable``.
     """
 
     model_id: ModelId
     available: bool
+    reason: Literal["not_found", "no_text_generation"] | None = None
     provider_request_id: SafeRequestId | None = None
+
+    @model_validator(mode="after")
+    def reason_matches_availability(self) -> "ModelAvailability":
+        if self.available != (self.reason is None):
+            raise ValueError("an unavailable model needs a reason; an available model has none")
+        return self
 
 
 class UsageAttribution(StrictContract):

@@ -210,6 +210,8 @@ Verified against Google's API reference (`GET /v1beta/models/{model}`, `name` = 
 as metadata-confirmed, not generation access. A 404 is `unavailable` only with an explicit model-not-found
 code; a generic, ambiguous or malformed 404 is inconclusive and leaves the stored state unchanged. Low
 findings L1 (loose version-suffix name match) and L2 (succeeded ledger row on a cancelled job) remain open.
+Terminology correction: `unavailable` is labelled "Not available for text generation" (not "not found"),
+and the check result carries `reason` = `not_found` | `no_text_generation`; no new stored state.
 
 ### 8.3 OpenRouter model availability (blocker if verifiable)
 

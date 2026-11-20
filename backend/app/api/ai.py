@@ -84,8 +84,10 @@ class ModelOut(_Strict):
     enabled: bool
     availability: Literal["available", "unavailable", "unknown"] = Field(description=(
         "available: provider metadata lists the model for text generation (metadata-confirmed; "
-        "generation access, quota and tier are not verified). unavailable: the provider reported the "
-        "model as not found. unknown: not checked, inconclusive, or reset by a key change."))
+        "generation access, quota and tier are not verified). unavailable: not available for text generation "
+        "according to the last check, either because the provider reported the model as not found or because "
+        "its metadata does not offer text generation (the ai.model_check job result's reason says which). "
+        "unknown: not checked, inconclusive, or reset by a key change."))
     context_window_tokens: int | None
     max_output_tokens: int | None
     #: ``free`` or ``paid`` as listed by the provider when the catalog was verified; informational.

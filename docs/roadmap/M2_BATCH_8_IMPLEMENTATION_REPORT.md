@@ -311,3 +311,51 @@ plan, this report).
 No real or paid provider calls were made (the research read Google documentation pages only). The three
 `.patch` files were preserved, `main` was not modified, and the untracked `docs/research/` and Codex audit
 files were not committed.
+
+## 8.2 terminology correction (unavailable ≠ not found)
+
+**Starting commit:** `a446f2f6dfd996f90614a9516aa8ed707cfcb54d`. **Finding (Codex):** Gemini can return a
+model whose metadata does not list `generateContent`. That model was stored as `unavailable` and labelled
+"Not found by provider", which is wrong because the model exists.
+
+**Change (minimal, no new stored state or migration):**
+
+* `ModelAvailability` gains `reason`: `not_found` or `no_text_generation`. It is required when the model
+  is unavailable and must be absent when available (validated).
+* The Gemini adapter returns:
+  * `no_text_generation` for a listed model without `generateContent`;
+  * `not_found` only for a 404 with an explicit model-not-found code (unchanged rule).
+* The `ai.model_check` result carries `reason`, and the job log names the specific case: "exists but its
+  metadata does not offer text generation" or "the provider reported … as not found".
+* `ai_models.availability` still stores only `unavailable`, which now uniformly means not available for
+  text generation.
+* The `ModelOut.availability` API description says so and points to the job result's `reason`. Types were
+  regenerated.
+* UI: the `unavailable` label is now "Not available for text generation", and the catalog intro explains
+  that the check's job shows which case applied.
+* Unchanged:
+  * generation eligibility, which still requires `available`;
+  * the cancellation, key-replacement and ledger behaviour (one row, NULL usage and cost);
+  * the OpenRouter adapter and the privacy preferences.
+
+**Files:** `backend/app/ai/contracts.py`, `backend/app/ai/adapters/gemini.py`,
+`backend/app/jobs/ai_jobs.py`, `backend/app/api/ai.py`, `backend/tests/ai/test_model_check.py`,
+`frontend/src/pages/ai/ModelsPage.tsx`, `frontend/src/pages/ai/ai.test.tsx`, `frontend/src/api/schema.d.ts`
+(regenerated), docs (spec, plan, this report).
+
+**Tests:**
+
+* Adapter: a listed model without `generateContent` gives `no_text_generation`, and an explicit 404 gives
+  `not_found`.
+* Contract: `reason` must match the availability.
+* Jobs: the not-found result, its reason and its log line; the no-text-generation result, its reason, its
+  log (no "not found" wording) and its ledger row.
+* UI: the label says "Not available for text generation", never "not found by provider".
+* Focused runs: model check, provider-test cancellation and contracts, **85 passed**.
+* Full `scripts/check.ps1`: **all checks passed**. Backend 610 passed, 7 skipped (opt-in Windows tests and
+  one symlink test that needs privileges). The API contract is current; the frontend type check, lint and
+  36 frontend tests passed.
+
+**Limitation:** the stored state does not keep the reason, so the model list shows only "Not available
+for text generation". The specific reason is in the check's job result and log. Keeping it in the list
+would need a new column (a migration), which was deliberately not added.

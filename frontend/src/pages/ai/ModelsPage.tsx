@@ -5,7 +5,7 @@ import { formatLimit } from "./format";
 
 const AVAILABILITY: Record<AiModel["availability"], { label: string; tone: string }> = {
   available: { label: "Listed by provider metadata", tone: "ok" },
-  unavailable: { label: "Not found by provider", tone: "bad" },
+  unavailable: { label: "Not available for text generation", tone: "bad" },
   unknown: { label: "Availability unknown", tone: "warn" },
 };
 
@@ -73,7 +73,9 @@ export function ModelsPage() {
       <p className="muted">
         A maintained list of verified models. Models are registered with unknown availability when their provider
         is enabled. "Listed by provider metadata" means the provider's model metadata lists the model for text
-        generation; it does not confirm generation access, quota or free-tier eligibility. Prices are not included.
+        generation; it does not confirm generation access, quota or free-tier eligibility. "Not available for text
+        generation" means the last check found the model missing or without text generation; the check's job shows
+        which. Prices are not included.
       </p>
       {select.error && <p className="error">The default could not be changed: {select.error.message}</p>}
       {models.data.length === 0 ? (

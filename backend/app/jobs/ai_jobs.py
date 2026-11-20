@@ -157,6 +157,8 @@ class ModelCheckResult(BaseModel):
 
     model_id: ModelId
     availability: Literal["available", "unavailable"]
+    #: Why an unavailable model is unavailable; ``None`` when available.
+    reason: Literal["not_found", "no_text_generation"] | None = None
     #: False when the key changed during the check, so the answer was not stored.
     recorded: bool
 
@@ -237,7 +239,11 @@ async def model_check(ctx: JobContext) -> ModelCheckResult:
         raise JobCancelled from None
     availability = "available" if answer.available else "unavailable"
     if outcome == "stored":
-        await ctx.log(f"{options.model_id} is {availability} according to the provider's model metadata")
+        await ctx.log({
+            None: f"{options.model_id} is listed for text generation by the provider's model metadata",
+            "no_text_generation": f"{options.model_id} exists but its metadata does not offer text generation",
+            "not_found": f"the provider reported {options.model_id} as not found",
+        }[answer.reason])
     else:
         await ctx.log("the API key changed during the check; the model's availability was not updated")
     try:
@@ -245,7 +251,8 @@ async def model_check(ctx: JobContext) -> ModelCheckResult:
     except JobCancelled:
         await ctx.log("the check result was recorded before the cancellation request")
         raise
-    return ModelCheckResult(model_id=options.model_id, availability=availability, recorded=outcome == "stored")
+    return ModelCheckResult(model_id=options.model_id, availability=availability, reason=answer.reason,
+                            recorded=outcome == "stored")
 
 
 __all__ = [

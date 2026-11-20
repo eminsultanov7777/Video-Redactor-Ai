@@ -151,8 +151,9 @@ class GeminiAdapter:
         ``available`` only if Google returns the model (``name`` is ``models/{code}``, optionally
         with a version suffix) and lists ``generateContent`` among its supported methods. This is
         **metadata-confirmed** availability: it does not prove that this key or project may
-        generate, nor quota or tier. ``unavailable`` only for a 404 whose error body carries an
-        explicit model-not-found code; a generic or unrecognised 404 and every other failure are
+        generate, nor quota or tier. ``unavailable`` with reason ``no_text_generation`` when the
+        model is returned without ``generateContent``, or with reason ``not_found`` only for a 404
+        whose error body carries an explicit model-not-found code; a generic or unrecognised 404 and every other failure are
         inconclusive and raise :class:`ProviderError`. Curated limits are never rewritten.
         """
         timeout_seconds = self._timeout(timeout_seconds)
@@ -163,7 +164,7 @@ class GeminiAdapter:
         )
         model_id = model.reference.model_id
         if status == 404:
-            return ModelAvailability(model_id=model_id, available=False)
+            return ModelAvailability(model_id=model_id, available=False, reason="not_found")
         if not isinstance(payload, dict):
             raise _error(ProviderErrorCategory.RESPONSE_INVALID)
         name = payload.get("name")
@@ -172,7 +173,10 @@ class GeminiAdapter:
             raise _error(ProviderErrorCategory.RESPONSE_INVALID)  # not the model we asked about
         if not isinstance(methods, list) or any(not isinstance(method, str) for method in methods):
             raise _error(ProviderErrorCategory.RESPONSE_INVALID)
-        return ModelAvailability(model_id=model_id, available="generateContent" in methods)
+        if "generateContent" not in methods:
+            # The model exists, but its metadata does not offer text generation.
+            return ModelAvailability(model_id=model_id, available=False, reason="no_text_generation")
+        return ModelAvailability(model_id=model_id, available=True)
 
     # ------------------------------------------------------------------ request building
 

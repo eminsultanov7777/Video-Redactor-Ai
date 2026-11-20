@@ -352,6 +352,13 @@ describe("models and default", () => {
     expect(screen.queryByText("Metadata confirmed")).toBeNull();
   });
 
+  it("labels an unavailable model as not available for text generation, not as missing", async () => {
+    api.route("GET", "/api/v1/ai/models", () => [model({ availability: "unavailable" })]);
+    renderAt("/providers/models");
+    expect(await screen.findByText("Not available for text generation")).toBeTruthy();
+    expect(screen.queryByText(/not found by provider/i)).toBeNull();
+  });
+
   it("labels metadata availability without claiming generation access", async () => {
     api.route("GET", "/api/v1/ai/models", () => [model({ availability: "available", is_default: true })]);
     api.route("GET", "/api/v1/ai/default-model", () => ({

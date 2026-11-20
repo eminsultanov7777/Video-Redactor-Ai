@@ -134,9 +134,17 @@ async def test_a_versioned_name_is_the_same_model():
     assert (await check(httpx.Response(200, json=body)))[0].available is True
 
 
-async def test_a_model_without_generate_content_is_unavailable():
+async def test_a_model_without_generate_content_is_unavailable_for_text_generation_not_missing():
     body = {"name": f"models/{FLASH}", "supportedGenerationMethods": ["embedContent"]}
-    assert (await check(httpx.Response(200, json=body)))[0].available is False
+    result = (await check(httpx.Response(200, json=body)))[0]
+    assert result == ModelAvailability(model_id=FLASH, available=False, reason="no_text_generation")
+
+
+def test_the_reason_must_match_availability():
+    with pytest.raises(ValueError):
+        ModelAvailability(model_id=FLASH, available=False)
+    with pytest.raises(ValueError):
+        ModelAvailability(model_id=FLASH, available=True, reason="not_found")
 
 
 @pytest.mark.parametrize("body", [
@@ -146,7 +154,7 @@ async def test_a_model_without_generate_content_is_unavailable():
 ])
 async def test_an_explicit_model_not_found_404_is_unavailable(body):
     result, recorder = await check(httpx.Response(404, json=body))
-    assert result == ModelAvailability(model_id=FLASH, available=False)
+    assert result == ModelAvailability(model_id=FLASH, available=False, reason="not_found")
     assert len(recorder.requests) == 1
 
 
@@ -219,7 +227,7 @@ def test_a_successful_check_marks_only_that_model_available_and_is_ledgered(app_
     run_worker(app, settings, provider, store, lambda: job_status(app, job_id) == "succeeded")
 
     assert client.get(f"/api/v1/jobs/{job_id}").json()["result"] == {
-        "model_id": FLASH, "availability": "available", "recorded": True}
+        "model_id": FLASH, "availability": "available", "reason": None, "recorded": True}
     availability, validated = model_row(app)
     assert availability == "available" and validated is not None
     assert model_row(app, "gemini-3.5-flash-lite") == ("unknown", None)  # never inferred for other models
@@ -268,7 +276,24 @@ def test_a_missing_model_is_marked_unavailable(app_client, settings, provider, s
     job_id = start_check(client)
     run_worker(app, settings, provider, store, lambda: job_status(app, job_id) == "succeeded")
     assert model_row(app)[0] == "unavailable"
-    assert client.get(f"/api/v1/jobs/{job_id}").json()["result"]["availability"] == "unavailable"
+    assert client.get(f"/api/v1/jobs/{job_id}").json()["result"] == {
+        "model_id": FLASH, "availability": "unavailable", "reason": "not_found", "recorded": True}
+    assert "reported gemini-3.8-flash as not found" in client.get(f"/api/v1/jobs/{job_id}/logs").text
+
+
+def test_a_listed_model_without_text_generation_is_reported_as_such(app_client, settings, provider, store):
+    app, client = app_client
+    configure(client)
+    provider.model_body = {"name": f"models/{FLASH}", "supportedGenerationMethods": ["embedContent"]}
+    job_id = start_check(client)
+    run_worker(app, settings, provider, store, lambda: job_status(app, job_id) == "succeeded")
+    assert model_row(app)[0] == "unavailable"
+    assert client.get(f"/api/v1/jobs/{job_id}").json()["result"] == {
+        "model_id": FLASH, "availability": "unavailable", "reason": "no_text_generation", "recorded": True}
+    logs = client.get(f"/api/v1/jobs/{job_id}/logs").text
+    assert "exists but its metadata does not offer text generation" in logs and "not found" not in logs
+    assert ledger(app)[0][3] == "succeeded" and ledger(app)[0][5:12] == (
+        None, None, None, "unavailable", None, None, "unavailable")
     assert ledger(app)[0][3] == "succeeded"
 
 
