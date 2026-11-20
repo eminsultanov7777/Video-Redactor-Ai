@@ -8,6 +8,7 @@ import sys
 import time
 from pathlib import Path
 
+from app.runtime.atomic import atomic_write_json
 from app.runtime.process import ProcessSupervisor, SubprocessFailure, SubprocessTimeout
 
 
@@ -34,7 +35,13 @@ state, close_flag = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2])
 mode = sys.argv[3]
 grandchild = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(600)'], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, shell=False)
 record = {'child_pid': os.getpid(), 'child_created': creation(os.getpid()), 'grandchild_pid': grandchild.pid, 'grandchild_created': creation(grandchild.pid)}
-state.write_text(json.dumps(record), encoding='utf-8')
+# Publish atomically: readers poll for the file, so it must only ever appear complete.
+partial = state.with_name(state.name + '.tmp-' + str(os.getpid()))
+with open(partial, 'w', encoding='utf-8') as handle:
+    handle.write(json.dumps(record))
+    handle.flush()
+    os.fsync(handle.fileno())
+os.replace(partial, state)
 while not close_flag.exists(): time.sleep(0.025)
 if mode == 'parent-exits': sys.exit(0)
 while True: time.sleep(1)
@@ -64,7 +71,7 @@ async def run(mode: str, root: Path) -> None:
     record["job_active_before_cleanup"] = managed_child.job.active_processes()
     if record["job_active_before_cleanup"] < 2:
         raise RuntimeError("Job Object did not report the controlled child and grandchild")
-    ready.write_text(json.dumps(record), encoding="utf-8")
+    atomic_write_json(ready, record)  # the test polls for this file: publish it complete or not at all
     if mode == "timeout":
         try:
             await task

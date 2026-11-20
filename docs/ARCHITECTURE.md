@@ -69,10 +69,15 @@ system.
   configured path is checked as written, before it is resolved: no component
   may be a junction or symbolic link and the root itself may not be any
   reparse point. The check repeats right before and after the root is
-  created. A data root the studio creates gets a private access list (current
-  user, SYSTEM, Administrators) that its folders inherit; the default location
-  under `%LOCALAPPDATA%` is already user-only. The studio never changes the
-  access list of an existing folder. Settings → Diagnostics reads the binary
+  created. Privacy is a startup invariant checked from the real access list on
+  every start, before any data folder is created: a new or still-empty root
+  gets the protected private access list (current user, SYSTEM,
+  Administrators), which is read back and must be private - so a failed or
+  interrupted first setup is retried, never skipped; a root that already holds
+  data is used only if it is private (its access list is never changed);
+  otherwise, or if the access list cannot be read or interpreted, the studio
+  refuses to start with an explanation. The sensitive folders must be private
+  too. The default location under `%LOCALAPPDATA%` is user-only. Settings → Diagnostics reads the binary
   ACL of `db`, `backups`, `logs` and `run` and warns about every allow rule
   for a broad group (Everyone, Users, Authenticated Users, Interactive, Guests,
   Anonymous, Local, Network), including conditional and contents-only rules.

@@ -20,7 +20,7 @@ import stat
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath, PureWindowsPath
 
-from app.storage.acl import broad_access, make_private
+from app.storage.acl import AclError, assess_path, broad_access, make_private
 
 FOLDERS = ("db", "media", "projects", "exports", "backups", "logs", "models", "run")
 #: Folders holding data other local accounts must not read (database, backups, logs, session token).
@@ -39,6 +39,10 @@ class PathOutsideDataRootError(ValueError):
 
 class UnsafeDataRootError(ValueError):
     """The configured data root is, or passes through, a junction or symbolic link."""
+
+
+class DataRootNotPrivateError(UnsafeDataRootError):
+    """The data root's privacy could not be established; startup must not continue."""
 
 
 def reparse_kind(path: Path) -> str | None:
@@ -112,18 +116,30 @@ class DataLayout:
         return self.root / name
 
     def ensure(self) -> None:
-        """Create the root and the standard folders; refuse reparse points.
+        """Create the root and the standard folders, refusing links and non-private roots.
 
-        A data root created here gets a private access list (current user, SYSTEM,
-        Administrators) that its folders inherit. An existing root's access list is
-        left unchanged; see :meth:`access_warnings`.
+        Privacy is a startup invariant, verified from the actual access list on every call,
+        before any data folder is created (no stored "initialised" marker is trusted):
+
+        * a root created here gets the private access list (current user, SYSTEM,
+          Administrators), which is then read back and must assess as private;
+        * an existing root with content that is private is used as it is (its access list is not
+          changed);
+        * an existing root that is **empty** is an initialisation that did not finish (the access
+          list could not be applied, or the process stopped between creating the folder and
+          securing it), so the private access list is applied again and verified - whatever the
+          folder currently inherits;
+        * an existing root with content that is not private, or whose access list cannot be read
+          or fully interpreted, is refused (:class:`DataRootNotPrivateError`) - nothing is
+          created under it and startup stops with an explanation.
+
+        Finally the sensitive folders (``db``, ``backups``, ``logs``, ``run``) must be private too.
         """
         self._revalidate()
-        existed = os.path.lexists(self.root)
+        created = not os.path.lexists(self.root)
         self.root.mkdir(parents=True, exist_ok=True)
         self._revalidate()  # nothing was swapped in while the folder was being created
-        if not existed:
-            make_private(self.root)
+        self._secure_root(created)
         for name in FOLDERS:
             path = self.root / name
             if _is_reparse_point(path):
@@ -131,6 +147,51 @@ class DataLayout:
             path.mkdir(exist_ok=True)
             if _is_reparse_point(path) or not path.is_dir():
                 raise UnsafeDataRootError(f"data folder {name!r} must be a real directory")
+        try:
+            warnings = self.access_warnings()
+        except AclError as exc:
+            raise self._not_private(["the access list could not be read"]) from exc
+        if warnings:
+            details = [f"{folder}: {', '.join(problems)}" for folder, problems in sorted(warnings.items())]
+            raise self._not_private(details)
+
+    def _secure_root(self, created: bool) -> None:
+        if os.name != "nt":
+            return
+        if not created and any(self.root.iterdir()):
+            current = self._assess_root()
+            if current.private:
+                return
+            raise self._not_private(current.messages())
+        # A new root, or an empty one: an earlier initialisation did not finish (the access list
+        # failed to apply, or the process stopped right after creating the folder). An empty root
+        # holds no data, so it always gets the protected private access list again, never merely
+        # whatever it happens to inherit.
+        try:
+            make_private(self.root)
+        except OSError as exc:
+            raise DataRootNotPrivateError(
+                f"could not make the data folder {self.root} private ({exc}). Nothing was created in it; "
+                "the next start tries again. Check that this account may change the folder's permissions, "
+                "or set STUDIO_DATA_ROOT to a folder in your own profile."
+            ) from exc
+        verified = self._assess_root()
+        if not verified.private:
+            raise self._not_private(verified.messages())
+
+    def _assess_root(self):
+        try:
+            return assess_path(self.root)
+        except AclError as exc:
+            raise self._not_private([f"the access list could not be read ({exc})"]) from exc
+
+    def _not_private(self, problems: list[str]) -> DataRootNotPrivateError:
+        return DataRootNotPrivateError(
+            f"the data folder {self.root} is not private: {'; '.join(problems)}. "
+            "The studio will not store data there. Remove access for other accounts and groups "
+            "(folder Properties > Security), or set STUDIO_DATA_ROOT to a new folder, which the studio "
+            "creates with private permissions."
+        )
 
     def access_warnings(self) -> dict[str, list[str]]:
         """Sensitive folders that are not private: broad groups allowed in, or rules needing review."""

@@ -22,12 +22,16 @@ def test_a_new_data_root_is_private_and_its_folders_inherit_it(layout):
         assert current_user_sid() in folder_sddl and "WD)" not in folder_sddl
 
 
-def test_an_existing_root_is_not_changed_but_broad_access_is_reported(tmp_path):
+def test_an_existing_root_with_a_broad_sensitive_folder_is_refused_and_not_changed(tmp_path):
+    from app.storage.paths import DataRootNotPrivateError
+
     root = tmp_path / "existing"
     (root / "db").mkdir(parents=True)
     subprocess.run(["icacls", str(root / "db"), "/grant", "*S-1-1-0:(OI)(CI)R"], check=True, capture_output=True)
-    before = dacl_sddl(root)
+    before_root, before_db = dacl_sddl(root), dacl_sddl(root / "db")
     layout = DataLayout(root)
-    layout.ensure()
-    assert dacl_sddl(root) == before, "an existing data root's access list must not be modified"
-    assert layout.access_warnings() == {"db": ["Everyone"]}
+    assert layout.access_warnings() == {"db": ["Everyone"]}  # Diagnostics still explains why
+    with pytest.raises(DataRootNotPrivateError, match="db: Everyone"):
+        layout.ensure()
+    assert (dacl_sddl(root), dacl_sddl(root / "db")) == (before_root, before_db), \
+        "an existing data folder's access list must not be modified"

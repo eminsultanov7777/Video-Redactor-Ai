@@ -11,7 +11,7 @@ import pytest
 
 from app.storage import acl
 from app.storage.acl import assess_descriptor, current_user_sid, dacl_sddl, descriptor_from_sddl, private_sddl
-from app.storage.paths import DataLayout, UnsafeDataRootError
+from app.storage.paths import SENSITIVE_FOLDERS, DataLayout, DataRootNotPrivateError, UnsafeDataRootError
 
 pytestmark = pytest.mark.skipif(os.name != "nt", reason="Windows junctions, symbolic links and ACLs")
 
@@ -194,3 +194,137 @@ def test_folder_warnings_include_rules_that_need_review(tmp_path, monkeypatch):
     warnings = layout.access_warnings()
     assert set(warnings) == {"db", "backups", "logs", "run"}
     assert warnings["db"] == ["unrecognised access rule type 0x11 - requires review"]
+
+
+# --------------------------------------------------------------------------- privacy as a startup invariant
+
+def grant_everyone(path: Path) -> None:
+    subprocess.run(["icacls", str(path), "/grant", "*S-1-1-0:(OI)(CI)R"], check=True, capture_output=True)
+
+
+def failing_once(monkeypatch, real):
+    """Patch paths.make_private to fail on its first call only; returns the call log."""
+    from app.storage import paths
+
+    calls: list[Path] = []
+
+    def make_private(path: Path) -> None:
+        calls.append(path)
+        if len(calls) == 1:
+            raise acl.AclError(5, "simulated failure to apply the access list")
+        real(path)
+
+    monkeypatch.setattr(paths, "make_private", make_private)
+    return calls
+
+
+def test_failed_first_acl_application_is_retried_never_skipped(tmp_path, monkeypatch):
+    from app.storage import paths
+
+    calls = failing_once(monkeypatch, paths.make_private)
+    root = tmp_path / "studio"
+    layout = DataLayout(root)
+    with pytest.raises(DataRootNotPrivateError, match="could not make the data folder"):
+        layout.ensure()
+    assert root.is_dir() and list(root.iterdir()) == [], "nothing may be created under an unsecured root"
+    # The next start must not treat the leftover folder as a valid existing root.
+    layout.ensure()
+    assert calls == [root, root], "the private access list was not applied again"
+    assert dacl_sddl(root).startswith("D:P") and layout.access_warnings() == {}
+    assert all((root / name).is_dir() for name in SENSITIVE_FOLDERS)
+
+
+def test_a_root_whose_acl_keeps_failing_is_refused_on_every_start(tmp_path, monkeypatch):
+    from app.storage import paths
+
+    def always_fails(path: Path) -> None:
+        raise acl.AclError(5, "simulated failure")
+
+    monkeypatch.setattr(paths, "make_private", always_fails)
+    root = tmp_path / "studio"
+    for _ in range(3):
+        with pytest.raises(DataRootNotPrivateError):
+            DataLayout(root).ensure()
+        assert list(root.iterdir()) == []
+
+
+def test_crash_between_creating_and_securing_the_root_is_recovered(tmp_path):
+    """Simulates a crash after mkdir: an empty root with an inherited, broad access list."""
+    root = tmp_path / "studio"
+    root.mkdir()
+    grant_everyone(root)
+    assert acl.broad_access(root) == ["Everyone"]
+    layout = DataLayout(root)
+    layout.ensure()
+    assert acl.broad_access(root) == [] and dacl_sddl(root).startswith("D:P")
+    assert layout.access_warnings() == {}
+
+
+def test_acl_verification_failure_prevents_startup(tmp_path, monkeypatch):
+    from app.storage import paths
+
+    monkeypatch.setattr(paths, "make_private", lambda path: None)  # "succeeds" but changes nothing
+    root = tmp_path / "studio"
+    root.mkdir()
+    grant_everyone(root)
+    with pytest.raises(DataRootNotPrivateError, match="Everyone"):
+        DataLayout(root).ensure()
+    assert list(root.iterdir()) == []
+
+
+def test_an_unreadable_access_list_prevents_startup(tmp_path, monkeypatch):
+    from app.storage import paths
+
+    def unreadable(path: Path):
+        raise acl.AclError(5, "access denied")
+
+    monkeypatch.setattr(paths, "assess_path", unreadable)
+    root = tmp_path / "studio"
+    root.mkdir()
+    with pytest.raises(DataRootNotPrivateError, match="could not be read"):
+        DataLayout(root).ensure()
+    assert list(root.iterdir()) == []
+
+
+def test_an_access_rule_needing_review_prevents_startup(tmp_path, monkeypatch):
+    from app.storage import paths
+
+    monkeypatch.setattr(paths, "assess_path",
+                        lambda path: acl.AclAssessment((), ("unrecognised access rule type 0x11",)))
+    root = tmp_path / "studio"
+    with pytest.raises(DataRootNotPrivateError, match="requires review"):
+        DataLayout(root).ensure()
+    assert list(root.iterdir()) == []
+
+
+def test_an_existing_root_with_content_and_broad_access_is_refused_unchanged(tmp_path):
+    root = tmp_path / "studio"
+    root.mkdir()
+    (root / "notes.txt").write_text("user data", encoding="utf-8")
+    grant_everyone(root)
+    before = dacl_sddl(root)
+    with pytest.raises(DataRootNotPrivateError, match="Everyone"):
+        DataLayout(root).ensure()
+    assert dacl_sddl(root) == before, "a folder that already holds data must not be re-permissioned"
+    assert not (root / "db").exists()
+
+
+def test_an_existing_private_root_is_used_unchanged(tmp_path):
+    layout = DataLayout(tmp_path / "studio")
+    layout.ensure()
+    (layout.root / "media" / "clip.bin").write_bytes(b"x")
+    before = dacl_sddl(layout.root)
+    DataLayout(tmp_path / "studio").ensure()
+    assert dacl_sddl(layout.root) == before
+    assert (layout.root / "media" / "clip.bin").read_bytes() == b"x"
+
+
+def test_an_existing_inherited_private_root_is_accepted_without_changes(tmp_path):
+    """A folder created by hand inside the user's profile inherits a user-only access list."""
+    root = tmp_path / "handmade"
+    root.mkdir()
+    (root / "keep.txt").write_text("x", encoding="utf-8")
+    assert acl.broad_access(root) == []
+    before = dacl_sddl(root)
+    DataLayout(root).ensure()
+    assert dacl_sddl(root) == before
