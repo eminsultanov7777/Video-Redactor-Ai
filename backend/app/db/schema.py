@@ -14,6 +14,7 @@ import sqlite3
 from pathlib import Path
 
 from alembic import command
+from filelock import FileLock
 from alembic.config import Config
 from alembic.script import ScriptDirectory
 
@@ -103,8 +104,11 @@ def initialize_database(db_path: Path) -> str:
 def ensure_database(db_path: Path) -> str:
     """Startup rule: create the database if it does not exist, otherwise require head."""
     path = validate_database_path(db_path)
-    if not path.exists():
-        return initialize_database(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    # The API and the worker may start together; only one of them creates the database.
+    with FileLock(str(path.with_name(path.name + ".init.lock")), timeout=60):
+        if not path.exists():
+            return initialize_database(path)
     return require_schema_at_head(path)
 
 

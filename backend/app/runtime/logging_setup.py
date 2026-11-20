@@ -55,11 +55,12 @@ class RedactingFormatter(logging.Formatter):
         return self.redactor.redact(super().format(record))
 
 
-def configure_logging(log_dir: Path, secrets: Iterable[str] = ()) -> logging.Logger:
+def configure_logging(log_dir: Path, secrets: Iterable[str] = (), *, filename: str = "backend.log") -> logging.Logger:
+    """Each process writes its own file; rotating one file from two processes is unsafe on Windows."""
     log_dir.mkdir(parents=True, exist_ok=True)
     redactor = SecretRedactor(secrets)
     handler = RotatingFileHandler(
-        log_dir / "backend.log",
+        log_dir / filename,
         maxBytes=5_000_000,
         backupCount=4,
         encoding="utf-8",

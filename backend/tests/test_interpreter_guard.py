@@ -18,7 +18,7 @@ def test_interpreter_guard_version_range(version, supported):
 
 
 # Entry points must reject an unsupported interpreter before importing third-party packages.
-ENTRYPOINTS: list[tuple[str, str]] = [("app.main", "fastapi"), ("app", "pydantic_settings")]
+ENTRYPOINTS: list[tuple[str, str]] = [("app.main", "fastapi"), ("app", "pydantic_settings"), ("app.worker", "sqlalchemy")]
 
 
 @pytest.mark.parametrize("module, dependency", ENTRYPOINTS)
