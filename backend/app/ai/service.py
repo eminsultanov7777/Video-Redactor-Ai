@@ -1,0 +1,44 @@
+"""Shared API/worker composition for the local AI gateway runtime."""
+
+from __future__ import annotations
+
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass
+
+from app.ai.adapters.base import ProviderAdapter
+from app.ai.gateway import SQLAlchemyModelGateway
+from app.ai.ledger import UsageLedger
+from app.ai.manager import ProviderManager
+from app.ai.secrets import SecretStore
+from app.db.engine import Database
+
+
+@dataclass(frozen=True)
+class AIRuntime:
+    manager: ProviderManager
+    ledger: UsageLedger
+    gateway: SQLAlchemyModelGateway
+
+
+def create_ai_runtime(
+    database: Database,
+    *,
+    adapters: Mapping[str, ProviderAdapter] | None = None,
+    secret_store_factory: Callable[[], SecretStore] | None = None,
+) -> AIRuntime:
+    """Build the same provider-neutral runtime in the API and worker processes.
+
+    No OS secret backend is created during composition. This keeps startup
+    available when no provider is configured and fails closed only if a call
+    actually needs a configured credential.
+    """
+    manager = ProviderManager(database, dict(adapters or {}))
+    ledger = UsageLedger(database)
+    if secret_store_factory is None:
+        gateway = SQLAlchemyModelGateway(manager, ledger)
+    else:
+        gateway = SQLAlchemyModelGateway(manager, ledger, secret_store_factory=secret_store_factory)
+    return AIRuntime(manager=manager, ledger=ledger, gateway=gateway)
+
+
+__all__ = ["AIRuntime", "create_ai_runtime"]

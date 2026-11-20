@@ -32,7 +32,7 @@ import os
 from collections.abc import Awaitable, Callable, Iterable
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, TypeVar
+from typing import TYPE_CHECKING, Any, TypeVar
 
 from pydantic import BaseModel, ValidationError
 
@@ -42,6 +42,9 @@ from app.jobs.states import JobStatus, LogLevel, RetryPolicy
 from app.runtime.atomic import atomic_promote_file, staged_path
 from app.runtime.process import ProcessResult, ProcessSupervisor
 from app.storage.paths import DataLayout
+
+if TYPE_CHECKING:
+    from app.ai.adapters.base import ModelGateway
 
 log = logging.getLogger("studio.jobs")
 
@@ -194,7 +197,7 @@ class _RunState:
 class JobContext:
     def __init__(
         self, job: Job, queue: JobQueue, layout: DataLayout, processes: ProcessSupervisor, worker_id: str,
-        state: _RunState,
+        state: _RunState, ai_gateway: ModelGateway | None = None,
     ) -> None:
         self.job = job
         self.payload: dict[str, Any] = json.loads(job.payload_json)
@@ -202,6 +205,8 @@ class JobContext:
         self.layout = layout
         self.processes = processes
         self.worker_id = worker_id
+        #: Shared provider-independent gateway, available to future AI job handlers.
+        self.ai_gateway = ai_gateway
         self._state = state
         self.directory = job_directory(layout, job)
         self.directory.mkdir(parents=True, exist_ok=True)
@@ -376,6 +381,7 @@ class JobRunner:
         heartbeat_seconds: float = 15.0,
         poll_seconds: float = 0.5,
         recover_seconds: float = 30.0,
+        ai_gateway: ModelGateway | None = None,
     ) -> None:
         self.queue = queue
         self.registry = registry
@@ -385,6 +391,7 @@ class JobRunner:
         self.heartbeat_seconds = heartbeat_seconds
         self.poll_seconds = poll_seconds
         self.recover_seconds = recover_seconds
+        self.ai_gateway = ai_gateway
         self.processes = ProcessSupervisor()
         self._running: dict[str, _Running] = {}
 
@@ -427,7 +434,9 @@ class JobRunner:
             if spec is None:  # cannot happen: only registered types are claimed
                 await self._finish(job, JobStatus.FAILED, error=f"no handler for job type {job.type}")
                 return
-            context = JobContext(job, self.queue, self.layout, self.processes, self.worker_id, state)
+            context = JobContext(
+                job, self.queue, self.layout, self.processes, self.worker_id, state, self.ai_gateway,
+            )
             handler = asyncio.create_task(spec.handler(context))
             keeper = asyncio.create_task(self._keep_lease(job, handler, state))
             try:

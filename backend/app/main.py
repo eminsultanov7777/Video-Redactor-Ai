@@ -21,6 +21,7 @@ from fastapi import FastAPI, HTTPException  # noqa: E402
 from fastapi.responses import FileResponse  # noqa: E402
 
 from app.api import jobs, system  # noqa: E402
+from app.ai.service import create_ai_runtime  # noqa: E402
 from app.config import APP_NAME, APP_VERSION, Settings  # noqa: E402
 from app.db.engine import Database  # noqa: E402
 from app.db.schema import ensure_database  # noqa: E402
@@ -54,6 +55,8 @@ def create_app(settings: Settings | None = None, *, frontend_dist: Path | None =
             app.state.database = database
             app.state.queue = JobQueue(database, lease_seconds=settings.job_lease_seconds)
             app.state.registry = default_registry(settings)
+            app.state.ai_runtime = create_ai_runtime(database)
+            app.state.ai_gateway = app.state.ai_runtime.gateway
             app.state.token = load_or_create_token(layout.folder("run"))
             yield
         finally:

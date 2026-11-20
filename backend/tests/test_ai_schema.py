@@ -30,7 +30,7 @@ def insert_model(connection: sqlite3.Connection, *, model_id: str = "gemini-fast
         "display_name": "Test model",
         "enabled": 1,
         "availability": "unknown",
-        "capabilities_json": '{"text_generation": true}',
+        "capabilities_json": '["text_generation"]',
         "metadata_source": "curated",
         **values,
     }

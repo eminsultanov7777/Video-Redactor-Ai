@@ -123,7 +123,7 @@ class ModelGateway(Protocol):
                        idempotency_key: str) -> GenerationResult: ...
 ```
 
-`GenerationRequest` should contain model reference, system/user messages, optional temperature and max output tokens. M2 should exclude arbitrary tool schemas, dynamic provider discovery, and raw provider JSON. Validate text/limits before dispatch; keep prompts out of ordinary logs and ledger rows. Prompt/completion fields are excluded from model representations and generic JSON serialization. `ProviderResponse` should normalize text, provider request ID, finish reason, and optional input/output/cached token counts, while retaining only minimal provider metadata necessary for error support. Adapter responses with missing usage are valid but marked unavailable. The adapter credential argument uses a masked secret value type and is not part of request/response models.
+`GenerationRequest` should contain model reference, system/user messages, optional temperature and max output tokens. M2 should exclude arbitrary tool schemas, dynamic provider discovery, and raw provider JSON. Validate text/limits before dispatch; keep prompts out of ordinary logs and ledger rows. Prompt/completion fields are excluded from model representations and generic JSON serialization. `ProviderResponse` should normalize text, provider request ID, finish reason, and optional input/output/cached token counts, while retaining only minimal provider metadata necessary for error support. Adapter responses with missing usage are valid but marked unavailable. `ModelInfo` carries the application's stable model reference separately from the provider-native `provider_model_id` needed by the selected adapter. The adapter credential argument uses a masked secret value type and is not part of request/response models.
 
 Adapter contract requirements:
 
@@ -279,7 +279,7 @@ Model/provider health is best-effort metadata, not an admission guarantee. If th
 
 Every gateway outbound attempt yields one ledger identity before the network call (state `started`), then exactly one terminal update/append outcome. A unique idempotency key protects local insertion from duplicate database writes; it does not guarantee provider-side deduplication. Separate provider `request_id` from local `gateway_request_id` and job id. Multiple retries are separate attempts, linked by `gateway_request_id` and attempt ordinal.
 
-Record token counts only when provider-reported in the initial release; token estimation is deferred pending explicit approval of a maintained model-specific tokenizer. Preserve cached-token counts separately. Use the dispatch-time price snapshot and provider-reported counts to calculate configured-price cost estimates. Unknown usage or price means unknown cost. Currency totals are grouped, never converted without an explicit exchange-rate source and timestamp. A connectivity test is ledgered like any other request, with purpose `provider_test`.
+Record token counts only when provider-reported in the initial release; token estimation is deferred pending explicit approval of a maintained model-specific tokenizer. Preserve cached-token counts separately. Total tokens are derived as input plus output only when both reported counts are known; do not persist a redundant total. Use the dispatch-time price snapshot and provider-reported counts to calculate configured-price cost estimates. If cached input is reported, its explicit cached rate is required; without a reported cached count, the complete reported input count uses the ordinary input rate. Unknown usage or price means unknown cost. Currency totals are grouped, never converted without an explicit exchange-rate source and timestamp. A connectivity test is ledgered like any other request, with purpose `provider_test`.
 
 Cost summaries must distinguish: provider-reported usage counts with configured-price estimates, attempts with unavailable usage, and attempts with no configured price. This supports future Budget Governor work without falsely claiming a hard spend cap in M2. Token-count estimates, budget reservations, hard limits, and invoice reconciliation are deferred unless independently approved as later scope.
 
@@ -342,7 +342,7 @@ Each batch should be a reviewable PR-sized unit. Keep the documented branch plan
 ### Batch 4 — Gateway core, ledger and dependency wiring
 
 - **Scope:** manager, normalized gateway execution, cost snapshot/accounting, timeout/error mapping, composition helper in API and worker. No frontend.
-- **Expected files:** `backend/app/ai/gateway.py`, `manager.py`, `pricing.py`, `service.py`; focused wiring in `backend/app/main.py`, `backend/app/worker.py`.
+- **Expected files:** `backend/app/ai/gateway.py`, `manager.py`, `pricing.py`, `ledger.py`, `service.py`; focused wiring in `backend/app/main.py`, `backend/app/worker.py`, and `backend/app/jobs/runtime.py` so existing job handlers receive the same gateway. `ModelInfo` carries the provider-native model ID separately from the stable application model reference.
 - **Dependencies:** Batches 1–3.
 - **Tests:** fake adapters, exact-once ledger writes, unknown usage/cost, safe errors, timeout/no-hidden-retry; verify app and worker use same configuration semantics.
 - **Acceptance:** fake provider can be called from a handler and audited in SQLite; API starts and works with no AI key configured.

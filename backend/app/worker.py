@@ -22,6 +22,7 @@ import sys  # noqa: E402
 import threading  # noqa: E402
 
 from app.config import APP_VERSION, Settings  # noqa: E402
+from app.ai.service import create_ai_runtime  # noqa: E402
 from app.db.engine import Database  # noqa: E402
 from app.db.models import WorkerHeartbeat, utc_now  # noqa: E402
 from app.db.schema import ensure_database  # noqa: E402
@@ -72,6 +73,7 @@ def run(
         configure_logging(layout.folder("logs"), filename="worker.log")
         ensure_database(layout.database_path)
         database = Database(layout.database_path)
+        ai_runtime = create_ai_runtime(database)
         heartbeat = Heartbeat(database, new_worker_id())
         log.info("worker %s started (pid %s)", heartbeat.worker_id, os.getpid())
         queue = JobQueue(database, lease_seconds=settings.job_lease_seconds)
@@ -80,6 +82,7 @@ def run(
             heavy_slots=settings.worker_heavy_slots, light_slots=settings.worker_light_slots,
             heartbeat_seconds=settings.job_heartbeat_seconds,
             recover_seconds=min(30.0, settings.job_lease_seconds / 2),
+            ai_gateway=ai_runtime.gateway,
         )
         asyncio.run(_serve(settings, heartbeat, runner, stop, max_beats))
         return 0

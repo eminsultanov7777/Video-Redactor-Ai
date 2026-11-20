@@ -103,6 +103,9 @@ class ModelInfo(StrictContract):
     """Curated model metadata; unknown provider limits remain ``None``."""
 
     reference: ModelReference
+    # Native model identifier required by provider adapters. The application ID
+    # in ``reference`` remains stable and provider-neutral.
+    provider_model_id: str | None = Field(default=None, min_length=1, max_length=256)
     display_name: str = Field(min_length=1, max_length=128)
     capabilities: ModelCapabilities
     context_window_tokens: int | None = Field(default=None, ge=1, le=MAX_OUTPUT_TOKENS * 16)

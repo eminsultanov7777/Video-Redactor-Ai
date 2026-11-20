@@ -314,6 +314,14 @@ class AIUsage(Base):
     project_id: Mapped[str | None] = mapped_column(String(40))
     purpose: Mapped[str] = mapped_column(String(64))
     gateway_request_id: Mapped[str] = mapped_column(String(64))
+
+    @property
+    def total_tokens(self) -> int | None:
+        """Derived count when both provider-reported components are known; never stored as a second fact."""
+        if self.input_tokens is None or self.output_tokens is None:
+            return None
+        return self.input_tokens + self.output_tokens
+
     __table_args__ = (
         CheckConstraint(f"outcome IN ({_sql_values(AI_USAGE_OUTCOMES)})", name="outcome"),
         CheckConstraint(
