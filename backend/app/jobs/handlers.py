@@ -1,7 +1,7 @@
-"""Job handlers available in M1.
+"""Job handlers available in M1, with their strict input and result models.
 
-* ``system.backup`` — a verified database backup (user-startable).
-* ``demo.steps`` / ``demo.no_retry`` / ``demo.verify`` — development and test
+* ``system.backup`` - a verified database backup (user-startable).
+* ``demo.steps`` / ``demo.no_retry`` / ``demo.verify`` - development and test
   jobs that show steps, progress, an optional child process, and how each retry
   policy behaves after an interruption. Registered only with
   ``STUDIO_ENABLE_DEMO_JOBS=1``.
@@ -12,31 +12,41 @@ from __future__ import annotations
 import asyncio
 import sys
 from pathlib import Path
-from typing import Any
 
-from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from pydantic import BaseModel, ConfigDict, Field
 
-from app.db.backup import create_backup
+from app.db.backup import create_backup, verify_backup
 from app.jobs.runtime import JobContext
 
+SHA256_PATTERN = r"^[0-9a-f]{64}$"
 
-async def backup_database(ctx: JobContext) -> dict[str, Any]:
-    if ctx.payload:
-        raise ValueError("system.backup takes no input")
-    report: dict[str, Any] = {}
 
-    async def make_backup(_path: Path | None) -> None:
-        result = await asyncio.to_thread(create_backup, ctx.layout.database_path, ctx.layout.folder("backups"))
-        report.update(
-            path=Path(result.path).resolve().relative_to(ctx.layout.root).as_posix(),
-            sha256=result.sha256, size_bytes=result.size_bytes, revision=result.revision,
-        )
-        await ctx.log(f"verified backup written to {report['path']}")
+class BackupResult(BaseModel):
+    model_config = ConfigDict(extra="forbid")
 
-    await ctx.step("backup", make_backup)
-    if not report:  # the step had already succeeded in an earlier attempt
-        report["note"] = "backup completed in an earlier attempt"
-    return report
+    #: Backup file relative to the data root, e.g. ``backups/studio-...sqlite``.
+    path: str = Field(pattern=r"^backups/[A-Za-z0-9._-]+\.sqlite$")
+    sha256: str = Field(pattern=SHA256_PATTERN)
+    size_bytes: int = Field(ge=0)
+    #: True when a verified backup from an earlier attempt of this job was reused.
+    reused: bool
+
+
+def _produce_backup(ctx: JobContext) -> Path:
+    report = create_backup(ctx.layout.database_path, ctx.layout.folder("backups"))
+    return Path(report.path)
+
+
+async def backup_database(ctx: JobContext) -> BackupResult:
+    async def produce() -> Path:
+        # A backup cannot be interrupted midway: run it to completion even if a stop is requested.
+        path = await ctx.run_blocking(_produce_backup, ctx)
+        await ctx.log(f"verified backup written to {path.resolve().relative_to(ctx.layout.root).as_posix()}")
+        return path
+
+    path, digest, size, reused = await ctx.artifact_step("backup", produce, verify=verify_backup)
+    return BackupResult(path=path.resolve().relative_to(ctx.layout.root).as_posix(), sha256=digest,
+                        size_bytes=size, reused=reused)
 
 
 class DemoInput(BaseModel):
@@ -50,14 +60,17 @@ class DemoInput(BaseModel):
     fail_at_step: int | None = Field(default=None, ge=1, le=10)
 
 
+class DemoResult(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    steps: int = Field(ge=1, le=10)
+
+
 CHILD_CODE = "import os,sys,time; open(sys.argv[1],'w').write(str(os.getpid())); time.sleep(float(sys.argv[2]))"
 
 
-async def demo_steps(ctx: JobContext) -> dict[str, Any]:
-    try:
-        options = DemoInput.model_validate(ctx.payload)
-    except ValidationError as exc:
-        raise ValueError(f"invalid demo input: {exc.error_count()} problem(s)") from None
+async def demo_steps(ctx: JobContext) -> DemoResult:
+    options = DemoInput.model_validate(ctx.payload)
     runs = ctx.directory / "runs.log"  # demo-only record of which steps actually executed
 
     for number in range(1, options.steps + 1):
@@ -80,4 +93,4 @@ async def demo_steps(ctx: JobContext) -> dict[str, Any]:
 
         await ctx.step(name, action, output=f"{name}.txt")
         await ctx.progress(number / options.steps, f"{number} of {options.steps} steps done")
-    return {"steps": options.steps}
+    return DemoResult(steps=options.steps)

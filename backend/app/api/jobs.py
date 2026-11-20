@@ -9,10 +9,11 @@ from typing import Any
 from fastapi import APIRouter, HTTPException, Query, Request, status
 from pydantic import BaseModel, Field
 
-from app.db.models import Job, JobLog, JobStep, utc_now
+from app.db.models import Job, JobLog, JobStep, from_utc_text, to_utc_text, utc_now
 from app.jobs.queue import JobNotFoundError, JobQueue, JobStateError, UnsafePayloadError
-from app.jobs.runtime import HandlerRegistry
+from app.jobs.runtime import HandlerRegistry, InvalidJobInputError
 from app.jobs.states import JobStatus
+from app.runtime.logging_setup import SecretRedactor
 from app.services import system
 
 router = APIRouter(prefix="/api/v1", tags=["jobs"])
@@ -53,6 +54,25 @@ class JobDetailOut(JobOut):
 
 class JobListOut(BaseModel):
     jobs: list[JobOut]
+    #: Pass as ``cursor`` to get the next (older) page; ``null`` on the last page.
+    next_cursor: str | None
+
+
+CURSOR_SEPARATOR = "~"
+
+
+def encode_cursor(job: Job) -> str:
+    return f"{to_utc_text(job.created_at)}{CURSOR_SEPARATOR}{job.id}"
+
+
+def decode_cursor(value: str) -> tuple[datetime, str]:
+    created, separator, job_id = value.partition(CURSOR_SEPARATOR)
+    try:
+        if not separator or not job_id.startswith("job_") or len(job_id) > 40:
+            raise ValueError
+        return from_utc_text(created), job_id
+    except ValueError:
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, "invalid cursor") from None
 
 
 class LogLineOut(BaseModel):
@@ -96,12 +116,23 @@ class DashboardOut(BaseModel):
     worker: WorkerSummaryOut
 
 
+#: Defense in depth: stored payloads are validated and results redacted on write, and every
+#: string is redacted again on the way out, so rows written by older code are safe to display.
+_OUTPUT_REDACTOR = SecretRedactor()
+
+
+def _safe(value: Any) -> Any:
+    return _OUTPUT_REDACTOR.redact_value(value)
+
+
 def job_out(job: Job) -> JobOut:
     return JobOut(
         id=job.id, type=job.type, status=JobStatus(job.status), progress=job.progress,
         progress_note=job.progress_note, attempts=job.attempts, max_attempts=job.max_attempts,
-        retry_policy=job.retry_policy, cancel_requested=bool(job.cancel_requested), error=job.error_redacted,
-        payload=json.loads(job.payload_json), result=json.loads(job.result_json) if job.result_json else None,
+        retry_policy=job.retry_policy, cancel_requested=bool(job.cancel_requested),
+        error=_safe(job.error_redacted) if job.error_redacted else None,
+        payload=_safe(json.loads(job.payload_json)),
+        result=_safe(json.loads(job.result_json)) if job.result_json else None,
         retry_of=job.retry_of, project_id=job.project_id, created_at=job.created_at, started_at=job.started_at,
         finished_at=job.finished_at,
     )
@@ -113,7 +144,7 @@ def step_out(step: JobStep) -> StepOut:
 
 
 def log_out(line: JobLog) -> LogLineOut:
-    return LogLineOut(id=line.id, ts=line.ts, level=line.level, message=line.message_redacted)
+    return LogLineOut(id=line.id, ts=line.ts, level=line.level, message=_safe(line.message_redacted))
 
 
 def _queue(request: Request) -> JobQueue:
@@ -143,12 +174,12 @@ def list_jobs(
     status_filter: JobStatus | None = Query(default=None, alias="status"),
     job_type: str | None = Query(default=None, alias="type", max_length=64),
     limit: int = Query(default=50, ge=1, le=200),
-    before: datetime | None = Query(default=None, description="Only jobs created before this time (paging)"),
+    cursor: str | None = Query(default=None, max_length=80, description="next_cursor of the previous page"),
 ) -> JobListOut:
-    if before is not None and before.tzinfo is None:
-        raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, "before must include a time zone")
-    jobs = _queue(request).list_jobs(status=status_filter, job_type=job_type, limit=limit, before=before)
-    return JobListOut(jobs=[job_out(job) for job in jobs])
+    after = decode_cursor(cursor) if cursor is not None else None
+    jobs = _queue(request).list_jobs(status=status_filter, job_type=job_type, limit=limit + 1, after=after)
+    page, more = jobs[:limit], len(jobs) > limit
+    return JobListOut(jobs=[job_out(job) for job in page], next_cursor=encode_cursor(page[-1]) if more else None)
 
 
 @router.post("/jobs", response_model=JobOut, status_code=status.HTTP_201_CREATED)
@@ -158,7 +189,7 @@ def create_job(request: Request, body: JobCreateIn) -> JobOut:
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, f"job type {body.type!r} cannot be started here")
     try:
         job = _registry(request).enqueue(_queue(request), body.type, body.payload)
-    except UnsafePayloadError as exc:
+    except (UnsafePayloadError, InvalidJobInputError) as exc:
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, str(exc)) from None
     return job_out(job)
 

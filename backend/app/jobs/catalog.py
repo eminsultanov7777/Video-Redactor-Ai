@@ -3,22 +3,23 @@
 from __future__ import annotations
 
 from app.config import Settings
-from app.jobs.handlers import backup_database, demo_steps
-from app.jobs.runtime import HandlerRegistry, JobType
+from app.jobs.handlers import BackupResult, DemoInput, DemoResult, backup_database, demo_steps
+from app.jobs.runtime import HandlerRegistry, JobType, NoInput
 from app.jobs.states import RetryPolicy
 
 SYSTEM_BACKUP = JobType(
-    "system.backup", backup_database, RetryPolicy.RESUME, heavy=True, user_startable=True,
-    description="Write a verified backup of the studio database.",
+    "system.backup", backup_database, RetryPolicy.RESUME, payload_model=NoInput, result_model=BackupResult,
+    heavy=True, user_startable=True, description="Write a verified backup of the studio database.",
 )
 
-DEMO_TYPES = (
-    JobType("demo.steps", demo_steps, RetryPolicy.RESUME, heavy=True, user_startable=True,
-            description="Demo: steps with progress; resumes after an interruption."),
-    JobType("demo.no_retry", demo_steps, RetryPolicy.FAIL, heavy=True, user_startable=True,
-            description="Demo: fails if interrupted."),
-    JobType("demo.verify", demo_steps, RetryPolicy.VERIFY, heavy=True, user_startable=True,
-            description="Demo: needs human verification if interrupted (like an upload)."),
+DEMO_TYPES = tuple(
+    JobType(name, demo_steps, policy, payload_model=DemoInput, result_model=DemoResult, heavy=True,
+            user_startable=True, description=description)
+    for name, policy, description in (
+        ("demo.steps", RetryPolicy.RESUME, "Demo: steps with progress; resumes after an interruption."),
+        ("demo.no_retry", RetryPolicy.FAIL, "Demo: fails if interrupted."),
+        ("demo.verify", RetryPolicy.VERIFY, "Demo: needs human verification if interrupted (like an upload)."),
+    )
 )
 
 

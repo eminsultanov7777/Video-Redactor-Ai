@@ -320,6 +320,8 @@ export interface components {
         JobListOut: {
             /** Jobs */
             jobs: components["schemas"]["JobOut"][];
+            /** Next Cursor */
+            next_cursor: string | null;
         };
         /** JobOut */
         JobOut: {
@@ -569,8 +571,8 @@ export interface operations {
                 status?: components["schemas"]["JobStatus"] | null;
                 type?: string | null;
                 limit?: number;
-                /** @description Only jobs created before this time (paging) */
-                before?: string | null;
+                /** @description next_cursor of the previous page */
+                cursor?: string | null;
             };
             header?: never;
             path?: never;

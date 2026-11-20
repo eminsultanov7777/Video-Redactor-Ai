@@ -7,6 +7,7 @@ import time
 from pathlib import Path
 
 import pytest
+from pydantic import BaseModel, ConfigDict
 from sqlalchemy import update
 
 from app.db.engine import Database
@@ -56,6 +57,11 @@ def finished(queue, job_id):
     return lambda: queue.get(job_id).status in ("succeeded", "failed", "cancelled", "needs_verification")
 
 
+class FileResult(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    file: str
+
+
 async def test_steps_write_hashed_outputs_and_the_result_is_recorded(queue, layout):
     async def handler(ctx: JobContext):
         async def write(path):
@@ -63,9 +69,9 @@ async def test_steps_write_hashed_outputs_and_the_result_is_recorded(queue, layo
         out = await ctx.step("make", write, output="hello.txt")
         await ctx.progress(0.5, "half")
         await ctx.step("noop", lambda _p: asyncio.sleep(0))
-        return {"file": out.name}
+        return FileResult(file=out.name)
 
-    registry = HandlerRegistry([JobType("t.ok", handler, RetryPolicy.RESUME)])
+    registry = HandlerRegistry([JobType("t.ok", handler, RetryPolicy.RESUME, result_model=FileResult)])
     job = registry.enqueue(queue, "t.ok")
     await run_until(make_runner(queue, registry, layout), finished(queue, job.id))
     done = queue.get(job.id)

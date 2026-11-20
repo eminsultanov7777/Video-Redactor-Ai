@@ -22,7 +22,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta
 from typing import Any
 
-from sqlalchemy import func, select, update
+from sqlalchemy import and_, func, or_, select, update
 
 from app.db.engine import Database
 from app.db.models import Job, JobLog, JobStep, utc_now
@@ -70,18 +70,22 @@ def new_job_id() -> str:
     return f"job_{uuid.uuid4().hex}"
 
 
-def _check_payload(value: Any, path: str = "payload") -> None:
-    """Job payloads are stored and shown in the UI, so secret-named keys are refused outright."""
+def _check_payload(value: Any, redactor: SecretRedactor, path: str = "payload") -> None:
+    """Job payloads are stored and shown in the UI, so credentials are refused outright:
+    secret-named keys anywhere, and any string value that looks like a credential, however
+    deeply nested. The error names the location only, never the value."""
     if isinstance(value, Mapping):
         for key, item in value.items():
             if not isinstance(key, str):
                 raise UnsafePayloadError(f"{path} keys must be strings")
-            if _SECRET_KEY.search(key):
+            if _SECRET_KEY.search(key) or redactor.contains_secret(key):
                 raise UnsafePayloadError(f"{path}.{key}: secrets must not be stored in job payloads")
-            _check_payload(item, f"{path}.{key}")
+            _check_payload(item, redactor, f"{path}.{key}")
     elif isinstance(value, (list, tuple)):
         for index, item in enumerate(value):
-            _check_payload(item, f"{path}[{index}]")
+            _check_payload(item, redactor, f"{path}[{index}]")
+    elif isinstance(value, str) and redactor.contains_secret(value):
+        raise UnsafePayloadError(f"{path}: the value looks like a credential; secrets must not be stored in jobs")
 
 
 class JobQueue:
@@ -117,7 +121,7 @@ class JobQueue:
         retry_of: str | None = None,
     ) -> Job:
         body = dict(payload or {})
-        _check_payload(body)
+        _check_payload(body, self.redactor)
         policy = RetryPolicy(retry_policy)
         if max_attempts < 1:
             raise ValueError("max_attempts must be at least 1")
@@ -219,7 +223,7 @@ class JobQueue:
             if target is JobStatus.SUCCEEDED:
                 values["progress"] = 1.0
             if result is not None:
-                values["result_json"] = json.dumps(dict(result), sort_keys=True)
+                values["result_json"] = json.dumps(self.redactor.redact_value(dict(result)), sort_keys=True)
             if error is not None:
                 values["error_redacted"] = self.redactor.redact(error)[:MAX_ERROR_TEXT]
             updated = session.execute(
@@ -377,15 +381,23 @@ class JobQueue:
 
     def list_jobs(
         self, *, status: str | None = None, job_type: str | None = None, limit: int = 50,
-        before: datetime | None = None,
+        after: tuple[datetime, str] | None = None,
     ) -> list[Job]:
+        """Newest first, ordered by ``(created_at, id)`` descending.
+
+        ``after`` is the ``(created_at, id)`` of the last job of the previous page; the keyset
+        predicate matches the ordering exactly, so jobs sharing a timestamp are never skipped
+        or repeated across pages.
+        """
         query = select(Job)
         if status is not None:
             query = query.where(Job.status == JobStatus(status).value)
         if job_type is not None:
             query = query.where(Job.type == job_type)
-        if before is not None:
-            query = query.where(Job.created_at < before)
+        if after is not None:
+            created_at, job_id = after
+            query = query.where(or_(Job.created_at < created_at,
+                                    and_(Job.created_at == created_at, Job.id < job_id)))
         with self.database.read() as session:
             return list(session.scalars(query.order_by(Job.created_at.desc(), Job.id.desc()).limit(limit)))
 

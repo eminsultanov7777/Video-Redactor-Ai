@@ -61,9 +61,54 @@ def test_unknown_or_disabled_job_types_are_rejected(client, body):
     assert client.post("/api/v1/jobs", json=body).status_code == 422
 
 
-def test_secret_named_payload_keys_are_rejected(demo_client):
-    response = demo_client.post("/api/v1/jobs", json={"type": "demo.steps", "payload": {"api_key": "x"}})
-    assert response.status_code == 422 and "secrets" in response.json()["detail"]
+SECRET = "sk-or-v1-" + "a1b2c3d4" * 4
+
+
+@pytest.mark.parametrize("payload", [
+    {"api_key": "x"},                       # unexpected field (and a secret-named key)
+    {"steps": 2, "note": SECRET},           # unexpected field carrying a credential
+    {"steps": SECRET},                      # credential under an ordinary, allowed key
+])
+def test_unexpected_fields_and_credentials_are_rejected_without_echoing_them(demo_client, payload):
+    response = demo_client.post("/api/v1/jobs", json={"type": "demo.steps", "payload": payload})
+    assert response.status_code == 422
+    assert SECRET not in response.text and "a1b2c3d4" not in response.text
+    assert demo_client.get("/api/v1/jobs").json()["jobs"] == []
+
+
+def test_credentials_nested_in_lists_or_dicts_never_reach_the_queue(client):
+    from app.jobs.queue import UnsafePayloadError
+
+    queue = client.app.state.queue
+    for payload in ({"items": [{"value": SECRET}]}, {"outer": {"inner": [1, "Bearer abcdefghijklmnop"]}},
+                    {"url": "https://user:hunter2pass@example.com/x"}):
+        with pytest.raises(UnsafePayloadError) as error:
+            queue.enqueue("t.any", retry_policy="fail", payload=payload)
+        assert SECRET not in str(error.value) and "hunter2" not in str(error.value)
+    assert queue.list_jobs() == []
+
+
+def test_results_errors_and_logs_are_redacted_before_display(client):
+    """Defense in depth: even a row written by older code is redacted on the way out."""
+    import json as _json
+
+    from sqlalchemy import update
+
+    from app.db.models import Job
+
+    queue = client.app.state.queue
+    job = queue.enqueue("t.any", retry_policy="fail")
+    queue.log(job.id, "error", f"connection failed with {SECRET}")
+    with queue.database.write() as session:
+        session.execute(update(Job).where(Job.id == job.id).values(
+            status="failed", error_redacted=f"boom {SECRET}",
+            result_json=_json.dumps({"nested": {"list": [SECRET, "ok"]}})))
+    detail = client.get(f"/api/v1/jobs/{job.id}").text
+    logs = client.get(f"/api/v1/jobs/{job.id}/logs").text
+    listing = client.get("/api/v1/jobs").text
+    for body in (detail, logs, listing):
+        assert SECRET not in body and "a1b2c3d4" not in body
+    assert '"ok"' in detail
 
 
 def test_write_requests_must_be_json(client):
@@ -96,11 +141,39 @@ def test_list_filters_and_paging(demo_client):
         first["id"]]
     assert [j["id"] for j in demo_client.get("/api/v1/jobs", params={"type": "system.backup"}).json()["jobs"]] == [
         second["id"]]
-    assert len(demo_client.get("/api/v1/jobs", params={"limit": 1}).json()["jobs"]) == 1
-    page = demo_client.get("/api/v1/jobs", params={"before": second["created_at"]}).json()["jobs"]
-    assert [j["id"] for j in page] == [first["id"]]
+    one = demo_client.get("/api/v1/jobs", params={"limit": 1}).json()
+    assert [j["id"] for j in one["jobs"]] == [second["id"]] and one["next_cursor"]
+    rest = demo_client.get("/api/v1/jobs", params={"limit": 1, "cursor": one["next_cursor"]}).json()
+    assert [j["id"] for j in rest["jobs"]] == [first["id"]] and rest["next_cursor"] is None
     assert demo_client.get("/api/v1/jobs", params={"limit": 0}).status_code == 422
     assert demo_client.get("/api/v1/jobs", params={"status": "bogus"}).status_code == 422
+    for bad in ("garbage", "2026-11-20T00:00:00.000000Z~", "not-a-time~job_x"):
+        assert demo_client.get("/api/v1/jobs", params={"cursor": bad}).status_code == 422
+
+
+def test_paging_never_skips_or_repeats_jobs_that_share_a_timestamp(client):
+    from datetime import datetime, timezone
+
+    from sqlalchemy import update
+
+    from app.db.models import Job
+
+    queue = client.app.state.queue
+    tied = datetime(2026, 11, 20, 12, 0, tzinfo=timezone.utc)
+    ids = [queue.enqueue("t.any", retry_policy="fail").id for _ in range(7)]
+    with queue.database.write() as session:
+        session.execute(update(Job).values(created_at=tied))
+    seen: list[str] = []
+    cursor = None
+    for _ in range(10):
+        params = {"limit": 3} | ({"cursor": cursor} if cursor else {})
+        page = client.get("/api/v1/jobs", params=params).json()
+        seen += [job["id"] for job in page["jobs"]]
+        cursor = page["next_cursor"]
+        if cursor is None:
+            break
+    assert len(seen) == len(set(seen)) == 7, seen
+    assert seen == sorted(ids, reverse=True)
 
 
 def test_dashboard_counts_recent_jobs_and_worker(client):
