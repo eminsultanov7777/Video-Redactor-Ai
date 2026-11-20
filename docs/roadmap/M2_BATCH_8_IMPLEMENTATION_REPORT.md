@@ -1,13 +1,13 @@
 # M2 Batch 8 — Implementation Report
 
 Batch 8 is implemented in sub-batches (see `M2_BATCH_8_IMPLEMENTATION_PLAN.md`). This report gains one
-section per sub-batch. **M2 is not released:** 8.3–8.6 are still open.
+section per sub-batch. **M2 is not released:** 8.4–8.6 are still open.
 
 | Sub-batch | Status | Commit |
 |---|---|---|
 | 8.1 Provider-test cancellation race | Done | `3b932607e3fee63e54e0a0b28683108c68bc27a9` |
-| 8.2 Gemini model availability check | Done | the commit that adds this section (SHA given in the delivery message) |
-| 8.3 OpenRouter availability | Not started | — |
+| 8.2 Gemini model availability check | Done (independent audit pending follow-up, see 8.3 notes) | `29effbe7e5b5fdbb8804ae9e0df45377d679d0af` |
+| 8.3 OpenRouter availability | Resolved as a documented limitation; no check implemented | the commit that adds section 8.3 (SHA given in the delivery message) |
 | 8.4 Credential cleanup | Not started | — |
 | 8.5 Frontend | Not started | — |
 | 8.6 Release gate | Not started | — |
@@ -123,3 +123,106 @@ frontend type check, lint and 34 tests).
 
 No real or paid provider calls were made. The three pre-existing `.patch` files were preserved, and `main`
 was not modified.
+
+## 8.3 — OpenRouter model availability
+
+**Starting commit:** `29effbe7e5b5fdbb8804ae9e0df45377d679d0af`. **Outcome:** no availability check was
+implemented. This is the fallback path the task required when the documentation cannot establish usability
+under our privacy restrictions. OpenRouter models keep `availability = "unknown"`, so the gateway still
+refuses OpenRouter generation. `POST /api/v1/ai/models/check` refuses OpenRouter models with `409` before
+any credential is read or any request is sent. The adapter's `PROVIDER_PREFERENCES`
+(`allow_fallbacks: false`, `require_parameters: true`, `data_collection: "deny"`, `zdr: true`) are unchanged.
+
+### Question
+
+Can we show, without a generation request, that a request carrying our mandatory preferences will be
+served for a given model? Under those preferences OpenRouter may route only to ZDR endpoints that do not
+collect data and that support every parameter we send, and it does not fall back.
+
+### What the official documentation provides (read 2026-11-21)
+
+Pages: the API reference for `GET /api/v1/models/{author}/{slug}/endpoints`, `GET /api/v1/endpoints/zdr`,
+`GET /api/v1/models` and `GET /api/v1/models/user`; the Zero Data Retention guide; the Provider Logging
+(privacy) guide; and the Provider Routing guide.
+
+* `GET /api/v1/models/{author}/{slug}/endpoints` lists a model's endpoints with `provider_name`,
+  `supported_parameters`, `status`, uptime and pricing. It has **no** data-policy, training, retention or
+  ZDR field.
+* `GET /api/v1/endpoints/zdr` lists endpoints "eligible when ZDR is enforced". Each record adds a
+  `safety_retention` boolean. Safety Retention endpoints are used only if the account or guardrail allows
+  Safety Retention.
+* `GET /api/v1/models?zdr=true` "filters the catalog only; it doesn't restrict routing".
+* `GET /api/v1/models/user` (authenticated) reflects workspace guardrails and privacy settings per
+  **model**, with no per-endpoint privacy fields.
+* `zdr: true` restricts routing to ZDR endpoints (plus Safety Retention endpoints if the account allows
+  them). `data_collection: "deny"` means "use only providers which do not collect user data".
+
+### Exactly what is missing
+
+1. **`data_collection: "deny"` has no documented per-endpoint field.** No metadata endpoint states which
+   endpoints satisfy it. How it interacts with ZDR and Safety Retention endpoints is not documented.
+2. **The ZDR list is not documented as authoritative or account-specific.** It takes no parameters. The
+   docs do not say it is the exact set used for routing a `zdr: true` request for this account.
+3. **Account and guardrail settings are not exposed per endpoint.** Safety Retention allowance, training
+   opt-out, provider allow/deny lists and per-model-group ZDR enforcement can exclude endpoints. No
+   documented metadata call returns their per-endpoint effect. `/models/user` is per model and does not
+   document whether per-request `zdr` is considered.
+4. **`require_parameters` depends on the actual request.** Eligibility depends on the parameters a future
+   request sends, such as `max_tokens` and `temperature`. With `allow_fallbacks: false`, the routing guide
+   (not fully verified in this research) suggests only the top-ranked eligible provider is tried.
+5. **Live state is undefined.** The endpoint `status` codes (0, -1, -2, -3, -5, -10) are not defined, and
+   uptime is a point-in-time value.
+6. **Identifier matching is undocumented and unverifiable without live calls.** It is not documented how
+   our slugs, including `:free` variants such as `nvidia/nemotron-3-ultra-550b-a55b:free`, map to
+   `model_id` in endpoint records. It is also not confirmed that an unknown model returns 404.
+7. **Billing of the metadata calls is not stated.**
+
+Because of 1–3, even a model listed with a strict-ZDR endpoint cannot be shown to pass our preferences for
+this account, so a positive `available` would be a privacy claim we cannot support. A negative-only check
+("no ZDR endpoint listed means unavailable") was considered and rejected for now: point 6 means a format
+mismatch could mark usable models unavailable, which would also be fabricated evidence. The independent
+8.2 audit makes the same argument against negative inference from ambiguous metadata.
+
+### What would unblock it
+
+* Written confirmation from OpenRouter that a request with `zdr: true` and `data_collection: "deny"` will
+  route to any endpoint in `/api/v1/endpoints/zdr` with `safety_retention: false`, whatever the account's
+  defaults, and how `model_id` matches slugs including variants. A conservative metadata check could then
+  return `available` only for that case and `unavailable` for a model with no such endpoint.
+* Or an approved, opt-in live smoke test (plan 8.9), to verify response formats and identifier matching.
+* Or an approved generation-backed check (plan 8.8) with explicit charge and quota confirmation. This
+  batch deliberately did not use one.
+
+### Network activity during research
+
+To read the documentation, the research step fetched official `openrouter.ai/docs` pages. It also made
+**one unauthenticated public GET to `https://openrouter.ai/api/v1/endpoints/zdr`** to see the response
+format: no API key, no prompt, no generation. No authenticated or paid call was made, and the application
+and tests made none. All tests use mocked transports.
+
+### Changes
+
+* `backend/tests/ai/test_model_check.py`: two guard tests.
+  * The gateway refuses an OpenRouter `check_model` with `configuration` before reading the credential.
+    It makes no request and writes no ledger row, and OpenRouter models stay `unknown` / `NULL`.
+  * `PROVIDER_PREFERENCES` is pinned, and `OpenRouterAdapter` has no `check_model`.
+* No application code, API contract, migration or frontend change.
+* Docs: this section, the plan's 8.3 status and the spec status.
+
+### Independent audit of 8.2 (received during 8.3, not acted on here)
+
+`docs/roadmap/CODEX_M2_BATCH_8_2_AUDIT.md` (untracked, not written by this batch) rates 8.2 "PASS WITH
+FINDINGS":
+
+* **M1:** `available` means metadata-confirmed, not generation-confirmed.
+* **M2:** every 404 is treated as `unavailable`, even when it is not an explicit model-not-found error.
+* **L1:** the version-suffix name match is loose; `baseModelId` is not checked.
+* **L2:** a succeeded ledger row can sit on a cancelled job (the probe did complete).
+
+These are outside 8.3's scope and are left for a separate, narrowly scoped follow-up.
+
+### Tests
+
+* `tests/ai/test_model_check.py`: **38 passed**.
+* Focused regressions: `tests/ai`, `test_jobs_api.py`, `test_api_security.py`, `test_ai_schema.py`,
+  `test_ai_migration_0004.py` and `test_db_baseline.py` (results are in the delivery message).

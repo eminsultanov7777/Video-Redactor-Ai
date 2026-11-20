@@ -422,3 +422,34 @@ def test_no_check_is_started_automatically(app_client, settings, provider, store
     client.put("/api/v1/ai/providers/gemini/key", json={"api_key": KEY_2})
     assert db_rows(app, "SELECT count(*) FROM jobs WHERE type = 'ai.model_check'") == [(0,)]
     assert provider.requests == []
+
+
+# --------------------------------------------------------------------------- OpenRouter (Batch 8.3)
+# Official OpenRouter documentation does not establish that a model can be served under the
+# adapter's mandatory privacy preferences (zdr: true, data_collection: deny), so OpenRouter models
+# keep availability "unknown". These tests pin that decision: no request, no ledger row, no change.
+
+
+async def test_the_gateway_refuses_an_openrouter_model_check_before_any_credential_or_request(app_client, provider,
+                                                                                             store):
+    app, client = app_client
+    configure(client, "openrouter")
+    store.fail_next("get")  # would fail loudly if the gateway tried to read the credential
+    attribution = UsageAttribution(purpose="model_check", gateway_request_id=uuid4(), idempotency_key="or-1")
+    with pytest.raises(ProviderError) as caught:
+        await app.state.ai_runtime.gateway.check_model(
+            ModelReference(provider_id="openrouter", model_id="openai/gpt-4o-mini"),
+            attribution=attribution, timeout_seconds=5)
+    assert caught.value.category is ProviderErrorCategory.CONFIGURATION
+    assert provider.requests == [] and ledger(app) == []
+    assert db_rows(app, "SELECT DISTINCT availability, last_validated_at FROM ai_models "
+                        "WHERE provider_id = 'openrouter'") == [("unknown", None)]
+    store._fail_next.clear()
+
+
+def test_openrouter_privacy_preferences_are_unchanged_by_model_checks():
+    from app.ai.adapters.openrouter import PROVIDER_PREFERENCES
+
+    assert PROVIDER_PREFERENCES == {
+        "allow_fallbacks": False, "require_parameters": True, "data_collection": "deny", "zdr": True}
+    assert not hasattr(OpenRouterAdapter, "check_model")

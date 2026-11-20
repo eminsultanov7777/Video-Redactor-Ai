@@ -228,6 +228,12 @@ catalog/endpoints responses for eligible, ineligible, missing, malformed; privac
 test unchanged. **Complexity:** S–M. **Risk:** documentation does not settle eligibility → OpenRouter
 remains unusable for generation in M2 (acceptable, honest).
 
+**Status (resolved as a documented limitation):** the "if no" branch applies. Official OpenRouter
+documentation does not establish that a model can be served under `zdr: true` + `data_collection: deny`,
+so no OpenRouter check was implemented, OpenRouter models stay `unknown`, and `POST /api/v1/ai/models/check`
+keeps refusing them with `409` before any request. Evidence and the exact missing information are in
+`M2_BATCH_8_IMPLEMENTATION_REPORT.md` section 8.3. Guard tests were added to `backend/tests/ai/test_model_check.py`.
+
 ### 8.4 Credential reconciliation and explicit cleanup (blocker)
 
 **States to handle** (from `SecretCleanupPendingError` and admin paths):
