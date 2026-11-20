@@ -381,7 +381,7 @@ Each batch should be a reviewable PR-sized unit. Keep the documented branch plan
 
 ### Batch 8 — Hardening and release gate
 
-- **Carried in (from the independent Batch 6 audit, medium):** in `backend/app/jobs/ai_jobs.py` the provider's last-test status can be written after the gateway probe returns but before cancellation is checked, so a cancelled job may leave a recorded success/failure. Fix narrowly with a regression test. Also required before M2 release: full `scripts/check.ps1` and the schema/API-contract freshness check.
+- **Carried in (from the independent Batch 6 audit, medium):** in `backend/app/jobs/ai_jobs.py` the provider's last-test status can be written after the gateway probe returns but before cancellation is checked, so a cancelled job may leave a recorded success/failure. Fixed in Batch 8.1 (status write refused inside the transaction when cancellation was requested; regression tests in `backend/tests/ai/test_provider_test_cancellation.py`); plan: `M2_BATCH_8_IMPLEMENTATION_PLAN.md`. Also required before M2 release: full `scripts/check.ps1` and the schema/API-contract freshness check.
 
 - **Scope:** end-to-end mocked workflow, threat review, performance bounds, migration/backup docs and M2 operational notes.
 - **Expected files:** focused tests, `docs/ARCHITECTURE.md`, testing/security docs and remediation notes as needed.

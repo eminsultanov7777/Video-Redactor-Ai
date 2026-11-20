@@ -10,25 +10,30 @@ runs in the worker on the M1 job runner, never in an API request:
   ``test_connection()`` (no text generation) and writes one ``provider_test``
   ledger row for it, with no model and unavailable usage and cost.
 * The provider's last-test status is updated afterwards, but only if the key
-  that was tested is still the configured key; a cancelled probe leaves the
-  status unchanged.
+  that was tested is still the configured key and the job has not been asked to
+  cancel. The cancellation check and the status write happen in the same
+  ``BEGIN IMMEDIATE`` transaction as ``JobQueue.request_cancel`` would, so a
+  cancelled job can never leave a new test result behind. A cancel requested
+  after the result was stored still ends the job ``cancelled``; the stored
+  result then describes a probe that had already completed.
 * There is no automatic retry (``RetryPolicy.FAIL``, one attempt) and no
   fallback to another provider.
 """
 
 from __future__ import annotations
 
+from typing import Literal
 from uuid import uuid4
 
 from pydantic import BaseModel, ConfigDict, Field
-from sqlalchemy import update
+from sqlalchemy import exists, select, update
 
 from app.ai.contracts import ProviderId, UsageAttribution
 from app.ai.errors import ProviderError, ProviderErrorCategory
 from app.ai.ledger import PROVIDER_TEST_PURPOSE
 from app.db.engine import Database
-from app.db.models import AIProvider, utc_now
-from app.jobs.runtime import JobContext, run_owned_thread
+from app.db.models import AIProvider, Job, utc_now
+from app.jobs.runtime import JobCancelled, JobContext, run_owned_thread
 
 DEFAULT_TEST_TIMEOUT_SECONDS = 30.0
 MAX_TEST_TIMEOUT_SECONDS = 120.0
@@ -62,18 +67,40 @@ def _current_secret_ref(database: Database, provider_id: str) -> str | None:
         return row.secret_ref if row is not None else None
 
 
-def _record_status(database: Database, provider_id: str, secret_ref: str | None, error_code: str | None) -> bool:
-    """Store the test outcome if the tested key is still configured; returns whether it was stored."""
-    if secret_ref is None:
-        return False
+RecordOutcome = Literal["stored", "key_changed", "cancelled"]
+
+
+def _record_status(
+    database: Database, provider_id: str, secret_ref: str | None, error_code: str | None, job_id: str,
+) -> RecordOutcome:
+    """Store the test outcome unless the job was asked to cancel or the tested key was replaced.
+
+    Both conditions are checked inside the write transaction, which serializes with
+    ``JobQueue.request_cancel``: there is no window between the check and the write.
+    """
     with database.write() as session:
+        if session.scalar(select(exists().where(Job.id == job_id, Job.cancel_requested == 1))):
+            return "cancelled"
+        if secret_ref is None:
+            return "key_changed"
         result = session.execute(
             update(AIProvider).where(AIProvider.id == provider_id, AIProvider.secret_ref == secret_ref).values(
                 last_test_status="succeeded" if error_code is None else "failed",
                 last_tested_at=utc_now(), last_test_error_code=error_code,
             )
         )
-        return result.rowcount == 1
+        return "stored" if result.rowcount == 1 else "key_changed"
+
+
+async def _store_outcome(ctx: JobContext, provider_id: str, secret_ref: str | None, error_code: str | None) -> bool:
+    """Record the probe outcome; stop as cancelled instead if cancellation was requested first."""
+    ctx.check_cancelled()  # a cancellation the worker has already seen
+    outcome = await run_owned_thread(
+        _record_status, ctx.queue.database, provider_id, secret_ref, error_code, ctx.job.id,
+    )
+    if outcome == "cancelled":  # requested but not yet seen by the lease keeper
+        raise JobCancelled from None
+    return outcome == "stored"
 
 
 async def provider_test(ctx: JobContext) -> ProviderTestResult:
@@ -101,13 +128,17 @@ async def provider_test(ctx: JobContext) -> ProviderTestResult:
     except ProviderError as exc:
         if exc.category is ProviderErrorCategory.CANCELLED:
             raise ProviderTestFailed(exc.category, str(exc)) from None  # status left unchanged
-        await run_owned_thread(_record_status, database, options.provider_id, tested_ref, exc.category.value)
+        await _store_outcome(ctx, options.provider_id, tested_ref, exc.category.value)
         raise ProviderTestFailed(exc.category, str(exc)) from None
-    stored = await run_owned_thread(_record_status, database, options.provider_id, tested_ref, None)
+    stored = await _store_outcome(ctx, options.provider_id, tested_ref, None)
     if not stored:
         await ctx.log("the API key changed during the test; the provider status was not updated")
     await ctx.log(f"{options.provider_id} accepted the API key")
-    ctx.check_cancelled()
+    try:
+        ctx.check_cancelled()
+    except JobCancelled:
+        await ctx.log("the test result was recorded before the cancellation request")
+        raise
     return ProviderTestResult(provider_id=options.provider_id, status="succeeded")
 
 
