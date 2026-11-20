@@ -84,11 +84,19 @@ describe("job detail", () => {
   });
 
   it("offers a retry for a failed job and explains needs_verification", async () => {
-    api.route("GET", "/api/v1/jobs/job_f", () => job({ id: "job_f", status: "failed", error: "RuntimeError: boom", steps: [] }));
+    api.route("GET", "/api/v1/jobs/job_f", () =>
+      job({
+        id: "job_f",
+        status: "failed",
+        error: "RuntimeError: boom",
+        steps: [{ name: "step-2", status: "running", output_path: null, size_bytes: null, started_at: "2026-11-20T12:00:01Z", finished_at: null }],
+      }),
+    );
     api.route("GET", "/api/v1/jobs/job_v", () => job({ id: "job_v", status: "needs_verification", steps: [] }));
     api.route("GET", /\/logs$/, () => ({ logs: [], next_after: 0 }));
     renderAt("/jobs/job_f");
     expect(await screen.findByText("RuntimeError: boom")).toBeTruthy();
+    expect(screen.getByText("stopped before it finished")).toBeTruthy();
     expect(screen.getByRole("button", { name: "Retry as a new job" })).toBeTruthy();
     expect(screen.queryByRole("button", { name: "Cancel job" })).toBeNull();
     cleanup();

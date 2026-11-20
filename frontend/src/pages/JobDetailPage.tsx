@@ -120,7 +120,7 @@ export function JobDetailPage() {
               <tr key={step.name}>
                 <th>{step.name}</th>
                 <td>
-                  {step.status}
+                  {step.status === "running" && !active ? "stopped before it finished" : step.status}
                   {step.output_path ? ` · ${step.output_path}` : ""}
                 </td>
               </tr>
