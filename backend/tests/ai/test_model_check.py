@@ -620,3 +620,10 @@ async def test_runner_fails_a_model_check_job_whose_result_breaks_the_invariant(
         }
     finally:
         database.dispose()
+
+
+def test_models_say_whether_availability_can_be_checked(client):
+    """Gemini models are checkable from metadata; OpenRouter models are not (Batch 8.3 is evidence-gated)."""
+    listed = client.get("/api/v1/ai/models").json()
+    assert listed and all(model["check_supported"] is (model["provider_id"] == "gemini") for model in listed)
+    assert any(model["provider_id"] == "openrouter" for model in listed)

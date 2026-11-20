@@ -96,6 +96,9 @@ class ModelOut(_Strict):
     is_default: bool
     #: When a model check last decided availability; ``null`` if never or since the key changed.
     last_validated_at: datetime | None
+    check_supported: bool = Field(description=(
+        "Whether POST /api/v1/ai/models/check can check this provider's models from metadata without generation. "
+        "False for OpenRouter: its availability under the enforced privacy settings cannot be verified yet."))
 
 
 class ModelCheckIn(_Strict):

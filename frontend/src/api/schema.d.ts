@@ -735,6 +735,11 @@ export interface components {
             is_default: boolean;
             /** Last Validated At */
             last_validated_at: string | null;
+            /**
+             * Check Supported
+             * @description Whether POST /api/v1/ai/models/check can check this provider's models from metadata without generation. False for OpenRouter: its availability under the enforced privacy settings cannot be verified yet.
+             */
+            check_supported: boolean;
         };
         /** ProviderCredentialsOut */
         ProviderCredentialsOut: {

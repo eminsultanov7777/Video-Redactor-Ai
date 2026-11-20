@@ -1,15 +1,15 @@
 # M2 Batch 8 — Implementation Report
 
 Batch 8 is implemented in sub-batches (see `M2_BATCH_8_IMPLEMENTATION_PLAN.md`). This report gains one
-section per sub-batch. **M2 is not released:** 8.5 and 8.6 are still open, and 8.3 is evidence-gated.
+section per sub-batch. **M2 is not released:** 8.6 is still open, and 8.3 is evidence-gated.
 
 | Sub-batch | Status | Commit |
 |---|---|---|
 | 8.1 Provider-test cancellation race | Done | `3b932607e3fee63e54e0a0b28683108c68bc27a9` |
 | 8.2 Gemini model availability check | Done; audit findings M1/M2 remediated (see the remediation section) | `29effbe7e5b5fdbb8804ae9e0df45377d679d0af`, remediation in the commit that adds that section |
 | 8.3 OpenRouter availability | Resolved as a documented limitation; no check implemented | `57a11b95fe4c70d5641bfeb1e13b910a84c6b1ec` |
-| 8.4 Credential cleanup | Done; awaiting independent audit | the commit that adds the 8.4 section |
-| 8.5 Frontend | Not started | — |
+| 8.4 Credential cleanup | Done; per-installation namespace hardening added; awaiting independent audit | `2ff07c2`, hardening `2b0f57b` |
+| 8.5 Frontend | Done; awaiting independent audit | the commit that adds the 8.5 section |
 | 8.6 Release gate | Not started | — |
 
 ## 8.1 — Provider-test cancellation race
@@ -624,3 +624,107 @@ is therefore not a breaking credential format change.
   invisible to every installation. They have to be removed manually.
 * **Legacy ownership.** Legacy credentials that are not the configured key stay until the user removes them
   manually, because their ownership cannot be established.
+
+## 8.5 — AI Provider Manager UI: model checks, credential inventory and cleanup
+
+**Starting commit:** `2b0f57b7162a093c042031f4e57ff57e79b163c0` (namespace hardening). Destructive controls
+were added only after the per-installation namespace was in place. No migration.
+
+### Backend contract (one additive field)
+
+`ModelOut.check_supported` (from `AIAdmin`'s metadata-checkable providers): `true` for Gemini models, `false`
+for OpenRouter. With it, the UI does not hardcode provider IDs, and OpenRouter can never be offered a check.
+`schema.d.ts` is regenerated. Test: `test_models_say_whether_availability_can_be_checked`.
+
+### Frontend
+
+* **Shared job widget** (`pages/ai/JobProgress.tsx`). This is the connection-test widget, generalized. It
+  shows the job link and status badge, a cancel button while queued or running, "stopping…", the safe error
+  text, and a final-outcome slot. It uses the existing `useJob` and `useCancelJob`; there is no new polling.
+  The provider connection test now uses it unchanged.
+* **Models tab** (`ModelsPage.tsx`). Each Gemini model has a "Check availability" button. Its accessible name
+  includes the model, for example `Check availability: Gemini 3.8 Flash`.
+  * It is disabled, with the reason shown, when the provider is disabled, there is no key, or the model is
+    unregistered or disabled.
+  * Clicking calls `POST /api/v1/ai/models/check`, follows the job, and refreshes all AI queries when the job
+    finishes. The check never starts or repeats on its own; after it finishes the button becomes "Check
+    again".
+  * Outcomes:
+    * Available: "metadata lists this model for text generation", with the explicit caveat that this key's
+      generation access, quota and tier are not confirmed.
+    * `not_found`: "reported this model as not found".
+    * `no_text_generation`: "exists, but its metadata does not offer text generation".
+    * Not recorded: "the API key changed during the check, so this result was not saved".
+    * Failed: the job's safe error plus "Inconclusive: the model's availability was left unchanged".
+    * Cancelled: "the availability shown is the last recorded result".
+  * `last_validated_at` is shown as "Checked …".
+  * OpenRouter models show "Cannot be verified yet…", have no check button, and stay "Availability unknown".
+  * The copy saying model confirmation is "not supported yet" was replaced.
+* **Stored credentials panel** (`CredentialsPanel.tsx`, on the Providers tab).
+  * It reads `GET /api/v1/ai/credentials` only. Opening the page never posts anything, and there is a manual
+    Refresh button.
+  * Per provider it shows the configured key (stored, missing with "add the key again", or none), a note when
+    the key is in the older shared format, and the counts: unused, too recent to clean, unknown write time,
+    and oldest unused.
+  * It also shows the counts of legacy credentials (owner uncertain, never cleaned up), credentials of unknown
+    providers, and unrecognized entries, with a note that the studio never deletes them.
+  * Loading, error (for example `503` when the store is unavailable) and empty states are handled.
+  * It never renders a key, target name, reference or namespace; only counts and timestamps reach it.
+* **Cleanup.** "Clean up N…" appears only when `unused_cleanable > 0`. Otherwise the panel says "Nothing to
+  clean up" or "N kept for now".
+  * The button opens `ConfirmDialog`, a new accessible modal: `role="dialog"`, `aria-modal`, labelled and
+    described.
+  * Focus starts on the safe choice ("Keep them"). Tab and Shift+Tab are trapped inside the dialog. Escape
+    cancels. Focus returns to the button that opened it.
+  * The dialog names the provider and count. It lists what is always kept: the configured key, recent and
+    unknown-time credentials, legacy credentials, and other providers' and installations' credentials. It
+    states that deletion cannot be undone.
+  * Only "Delete unused credentials" sends `POST /api/v1/ai/credentials/cleanup` with `confirm: true`.
+  * The job is shown with cancel support. The result reports removed, kept-recent, kept-unknown-time,
+    kept-became-active, and failed with "run again". A cancelled or failed job is explained.
+  * The inventory refreshes when the job finishes. While one cleanup runs, the other cleanup buttons are
+    disabled.
+
+### Files
+
+* `backend/app/ai/admin.py`, `backend/app/api/ai.py`, `backend/tests/ai/test_model_check.py`
+* `frontend/src/api/aiQueries.ts`, `frontend/src/api/client.ts`, `frontend/src/api/schema.d.ts`
+* `frontend/src/pages/ai/JobProgress.tsx` (new), `ConfirmDialog.tsx` (new), `CredentialsPanel.tsx` (new),
+  `ModelsPage.tsx`, `ProvidersPage.tsx`
+* `frontend/src/styles.css`, `frontend/src/pages/ai/credentials.test.tsx` (new)
+
+### Tests
+
+`frontend/src/pages/ai/credentials.test.tsx` adds 15 tests.
+
+* **Model checks:**
+  * Start, follow, refresh, and the honest wording for an available model.
+  * Both unavailable reasons, the not-saved warning, a failed (inconclusive) check, and cancellation.
+  * OpenRouter shows no check and stays unknown.
+  * A blocked check explains why, and a refused request is shown.
+* **Credentials:**
+  * Counts appear with no identifier in the DOM, and opening the page makes no write request.
+  * No cleanup is offered when nothing is cleanable, and a legacy configured key is explained.
+  * Empty and error states.
+  * Dialog semantics: initial focus, Tab trap, Escape and "Keep them" send nothing, and focus returns.
+  * A confirmed cleanup sends the right body, reports its counts including failures, and refreshes the
+    inventory.
+  * Cancellation, a failed job, and a refused request.
+
+The existing 36 frontend tests pass unchanged.
+
+**Full `scripts/check.ps1`:** all checks passed. Backend 683 passed, 8 skipped. API contract current.
+Frontend type check and lint passed. Frontend tests: 51 passed in 5 files.
+
+### Not verified
+
+* The UI was exercised only through Vitest and jsdom. It was not opened in a browser against a running API
+  and worker.
+* Browser-level focus behaviour and the visual layout of the dialog are therefore untested.
+
+### Remaining limitations
+
+* "Check availability" exists only for Gemini. OpenRouter stays unverifiable until Batch 8.3 is unblocked.
+* The 10-minute cleanup window is shown as a constant in the UI copy, matching `CLEANUP_MIN_AGE`. It is not
+  read from the API.
+* Release verification (Batch 8.6) is not done.

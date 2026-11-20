@@ -119,6 +119,8 @@ class ModelStatus:
     is_default: bool
     #: When availability was last decided by a model check; ``None`` if never (or reset by a key change).
     last_validated_at: datetime | None = None
+    #: Whether this provider's availability can be checked from metadata (no generation) at all.
+    check_supported: bool = False
 
 
 @dataclass(frozen=True)
@@ -441,7 +443,7 @@ class AIAdmin:
                     context_window_tokens=row.context_limit, max_output_tokens=row.max_output_tokens,
                     pricing_tier=entry.pricing_tier if entry else None,
                     price_configured=row.price_currency is not None, is_default=row.id == default_id,
-                    last_validated_at=row.last_validated_at,
+                    last_validated_at=row.last_validated_at, check_supported=row.provider_id in self._checkable,
                 ))
             elif entry is not None:
                 result.append(ModelStatus(
@@ -449,7 +451,7 @@ class AIAdmin:
                     display_name=entry.display_name, registered=False, curated=True, enabled=False,
                     availability="unknown", context_window_tokens=entry.context_window_tokens,
                     max_output_tokens=entry.max_output_tokens, pricing_tier=entry.pricing_tier,
-                    price_configured=False, is_default=False,
+                    price_configured=False, is_default=False, check_supported=entry.provider_id in self._checkable,
                 ))
         return result
 

@@ -4,6 +4,7 @@ import {
   apiGet,
   apiPost,
   apiPut,
+  type AiCredentialReport,
   type AiDefaultModel,
   type AiKeyStatus,
   type AiModel,
@@ -34,6 +35,10 @@ export const useAiModels = () =>
 
 export const useAiDefaultModel = () =>
   useQuery({ queryKey: ["ai", "default-model"], queryFn: () => apiGet<AiDefaultModel>(`${AI}/default-model`) });
+
+/** Read-only credential inventory (counts only). Opening the page never deletes anything. */
+export const useAiCredentials = () =>
+  useQuery({ queryKey: ["ai", "credentials"], queryFn: () => apiGet<AiCredentialReport>(`${AI}/credentials`) });
 
 export const useAiUsage = (filters: AiUsageQuery) =>
   useQuery({
@@ -83,6 +88,25 @@ export const useStartProviderTest = () => {
   const client = useQueryClient();
   return useMutation({
     mutationFn: (id: string) => apiPost<AiProviderTest>(`${providerPath(id)}/test`, {}),
+    onSuccess: () => void client.invalidateQueries({ queryKey: ["dashboard"] }),
+  });
+};
+
+/** Queue an ``ai.model_check`` job: one metadata request, no text generation. */
+export const useStartModelCheck = () => {
+  const client = useQueryClient();
+  return useMutation({
+    mutationFn: (modelId: string) => apiPost<AiProviderTest>(`${AI}/models/check`, { model_id: modelId }),
+    onSuccess: () => void client.invalidateQueries({ queryKey: ["dashboard"] }),
+  });
+};
+
+/** Queue an ``ai.credential_cleanup`` job. Only called after the user confirmed in a dialog. */
+export const useStartCredentialCleanup = () => {
+  const client = useQueryClient();
+  return useMutation({
+    mutationFn: (providerId: string) =>
+      apiPost<AiProviderTest>(`${AI}/credentials/cleanup`, { provider_id: providerId, confirm: true }),
     onSuccess: () => void client.invalidateQueries({ queryKey: ["dashboard"] }),
   });
 };

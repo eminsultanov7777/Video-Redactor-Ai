@@ -1,6 +1,5 @@
 import { useQueryClient } from "@tanstack/react-query";
-import { useEffect, useId, useRef, useState, type FormEvent } from "react";
-import { Link } from "react-router";
+import { useId, useState, type FormEvent } from "react";
 import {
   saveProviderKey,
   useAiProviders,
@@ -9,10 +8,10 @@ import {
   useStartProviderTest,
 } from "../../api/aiQueries";
 import type { AiProvider } from "../../api/client";
-import { isActive, useCancelJob, useJob } from "../../api/queries";
-import { JobStatusBadge } from "../JobStatusBadge";
 import { formatTime } from "../JobsTable";
+import { CredentialsPanel } from "./CredentialsPanel";
 import { errorCategoryLabel, withoutSecret } from "./format";
+import { JobProgress } from "./JobProgress";
 
 function LastTest({ provider }: { provider: AiProvider }) {
   if (provider.last_test_status === null) return <span className="badge badge-neutral">Not tested</span>;
@@ -137,38 +136,6 @@ function KeyForm({ provider }: { provider: AiProvider }) {
   );
 }
 
-function TestJob({ jobId, onFinished }: { jobId: string; onFinished: () => void }) {
-  const job = useJob(jobId);
-  const cancel = useCancelJob();
-  const status = job.data?.status;
-  const finished = status !== undefined && !isActive(status);
-  const notified = useRef(false);
-
-  useEffect(() => {
-    if (finished && !notified.current) {
-      notified.current = true;
-      onFinished();
-    }
-  }, [finished, onFinished]);
-
-  if (job.isError) return <p className="error">The test job could not be loaded.</p>;
-  return (
-    <div className="test-job" aria-live="polite">
-      <span>
-        Test job <Link to={`/jobs/${jobId}`}>{jobId}</Link>
-      </span>{" "}
-      {job.data ? <JobStatusBadge status={job.data.status} /> : <span className="muted">Loading…</span>}
-      {job.data?.error && <p className="error">{job.data.error}</p>}
-      {job.data && (job.data.status === "queued" || job.data.status === "running") && !job.data.cancel_requested && (
-        <button type="button" onClick={() => cancel.mutate(jobId)} disabled={cancel.isPending}>
-          Cancel test
-        </button>
-      )}
-      {job.data?.cancel_requested && job.data.status === "running" && <span className="muted"> stopping…</span>}
-    </div>
-  );
-}
-
 function ConnectionTest({ provider }: { provider: AiProvider }) {
   const client = useQueryClient();
   const start = useStartProviderTest();
@@ -194,9 +161,10 @@ function ConnectionTest({ provider }: { provider: AiProvider }) {
         {start.error && <span className="error">{start.error.message}</span>}
       </div>
       {jobId && (
-        <TestJob
+        <JobProgress
           key={jobId}
           jobId={jobId}
+          noun="test"
           onFinished={() => void client.invalidateQueries({ queryKey: ["ai", "providers"] })}
         />
       )}
@@ -257,6 +225,7 @@ export function ProvidersPage() {
       {providers.data.map((provider) => (
         <ProviderCard key={provider.id} provider={provider} />
       ))}
+      <CredentialsPanel providers={providers.data} />
     </div>
   );
 }
