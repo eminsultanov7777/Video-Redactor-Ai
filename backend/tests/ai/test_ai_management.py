@@ -156,6 +156,8 @@ def everything_text(app) -> str:
     ("put", "/api/v1/ai/default-model", {"model_id": "gemini-3.8-flash"}),
     ("get", "/api/v1/ai/usage", None),
     ("get", "/api/v1/ai/usage/summary", None),
+    ("get", "/api/v1/ai/credentials", None),
+    ("post", "/api/v1/ai/credentials/cleanup", {"provider_id": "gemini", "confirm": True}),
 ])
 def test_ai_routes_require_the_studio_token_and_a_local_origin(app_client, method, path, body):
     _app, client = app_client

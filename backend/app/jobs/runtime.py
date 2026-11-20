@@ -477,8 +477,9 @@ class JobRunner:
             return
         # Revalidate what will be stored: an instance of the right type can still be invalid if it
         # was built with ``model_construct``/``model_copy(update=...)`` or mutated after construction.
+        # Serializer warnings are off: they would print the malformed value to stderr.
         try:
-            checked = spec.result_model.model_validate(result.model_dump(mode="json"))
+            checked = spec.result_model.model_validate(result.model_dump(mode="json", warnings=False))
         except ValidationError as exc:
             fields = ", ".join(sorted({".".join(str(part) for part in error["loc"]) or "result"
                                        for error in exc.errors()}))

@@ -10,6 +10,8 @@ from __future__ import annotations
 import importlib
 import sys
 from collections.abc import Callable
+from dataclasses import dataclass
+from datetime import UTC, datetime
 from enum import StrEnum
 from typing import Protocol, runtime_checkable
 from uuid import UUID, uuid4
@@ -124,6 +126,39 @@ class SecretReference(StrictContract):
         return f"{TARGET_PREFIX}:{self.provider_id}:{self.opaque_id.hex}"
 
 
+@dataclass(frozen=True)
+class StoredReference:
+    """A credential found in the store: its locator and when it was last written (never its value)."""
+
+    reference: SecretReference
+    #: UTC; ``None`` when the store did not report a usable time.
+    last_written_at: datetime | None
+
+
+@dataclass(frozen=True)
+class SecretListing:
+    """Every credential under this application's target prefix, without any credential value."""
+
+    references: tuple[StoredReference, ...]
+    #: Targets under the prefix that are not exactly in the ``{prefix}:{provider}:{hex}`` format or
+    #: are not Generic credentials. They are reported, never parsed further and never deleted.
+    unrecognized: int
+
+
+def parse_target(target: object) -> SecretReference | None:
+    """The reference whose ``target_name`` is exactly ``target``, or ``None``. Never raises."""
+    if not isinstance(target, str) or not target.startswith(TARGET_PREFIX + ":"):
+        return None
+    parts = target[len(TARGET_PREFIX) + 1:].split(":")
+    if len(parts) != 2 or len(parts[1]) != 32:
+        return None
+    try:
+        reference = SecretReference(provider_id=parts[0], opaque_id=UUID(hex=parts[1]))
+    except (ValueError, TypeError):
+        return None
+    return reference if reference.target_name == target else None
+
+
 @runtime_checkable
 class SecretStore(Protocol):
     """Small OS secret-store contract. The value is masked at Python boundaries."""
@@ -135,6 +170,8 @@ class SecretStore(Protocol):
     def delete(self, reference: SecretReference) -> None: ...
 
     def contains(self, reference: SecretReference) -> bool: ...
+
+    def list_references(self) -> SecretListing: ...
 
 
 def _encode_secret(value: SecretStr) -> str:
@@ -254,6 +291,42 @@ class WindowsCredentialManagerSecretStore:
         except SecretNotFoundError:
             return False
         return True
+
+    def list_references(self) -> SecretListing:
+        """Enumerate this application's targets. Credential blobs are discarded immediately."""
+        try:
+            credentials = self._win32cred.CredEnumerate(f"{TARGET_PREFIX}:*", 0)
+        except Exception as exc:
+            if _error_code(exc) == _ERROR_NOT_FOUND:  # no credential matches the filter
+                return SecretListing(references=(), unrecognized=0)
+            raise SecretStoreOperationError() from None
+        found: dict[SecretReference, StoredReference] = {}
+        unrecognized = 0
+        try:
+            for credential in credentials or ():
+                reference = parse_target(credential.get("TargetName"))
+                if reference is None or credential.get("Type") != self._win32cred.CRED_TYPE_GENERIC:
+                    unrecognized += 1
+                    continue
+                found[reference] = StoredReference(reference, _utc_or_none(credential.get("LastWritten")))
+        except Exception:
+            raise SecretStoreOperationError() from None
+        finally:
+            del credentials  # drop the enumerated blobs as soon as possible
+        return SecretListing(references=tuple(found.values()), unrecognized=unrecognized)
+
+
+def _utc_or_none(value: object) -> datetime | None:
+    """A credential's FILETIME as UTC. pywin32 may return it naive (FILETIME is UTC) or aware."""
+    if not isinstance(value, datetime):
+        return None
+    try:
+        if value.tzinfo is None or value.utcoffset() is None:
+            return datetime(value.year, value.month, value.day, value.hour, value.minute, value.second,
+                            value.microsecond, tzinfo=UTC)
+        return value.astimezone(UTC)
+    except (ValueError, OverflowError):
+        return None
 
 
 def create_secret_store() -> SecretStore:

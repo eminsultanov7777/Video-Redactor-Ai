@@ -329,6 +329,49 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/ai/credentials": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Credential Report
+         * @description Compare stored credentials with the configured keys. Read-only; nothing is deleted.
+         */
+        get: operations["credential_report_api_v1_ai_credentials_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/ai/credentials/cleanup": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Cleanup Credentials
+         * @description Queue an ``ai.credential_cleanup`` job for one provider; poll ``status_url``.
+         *
+         *     Deletes only that provider's unused credentials written more than 10 minutes ago; the configured
+         *     key is never deleted. Requires ``confirm: true``.
+         */
+        post: operations["cleanup_credentials_api_v1_ai_credentials_cleanup_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/ai/usage": {
         parameters: {
             query?: never;
@@ -383,6 +426,39 @@ export interface components {
             cost_nano_units: number;
             /** Attempts */
             attempts: number;
+        };
+        /** CredentialCleanupIn */
+        CredentialCleanupIn: {
+            /** Provider Id */
+            provider_id: string;
+            /**
+             * Confirm
+             * @constant
+             */
+            confirm: true;
+        };
+        /**
+         * CredentialReportOut
+         * @description Counts and timestamps only: never a credential value, target name or reference.
+         */
+        CredentialReportOut: {
+            /** Providers */
+            providers: components["schemas"]["ProviderCredentialsOut"][];
+            /**
+             * Unregistered Provider
+             * @description Credentials of provider IDs this installation does not register. Reported, never deleted.
+             */
+            unregistered_provider: number;
+            /**
+             * Unrecognized
+             * @description Credentials under this application's prefix in an unexpected format. Reported, never deleted.
+             */
+            unrecognized: number;
+            /**
+             * Checked At
+             * Format: date-time
+             */
+            checked_at: string;
         };
         /** DashboardOut */
         DashboardOut: {
@@ -653,6 +729,29 @@ export interface components {
             is_default: boolean;
             /** Last Validated At */
             last_validated_at: string | null;
+        };
+        /** ProviderCredentialsOut */
+        ProviderCredentialsOut: {
+            /** Provider Id */
+            provider_id: string;
+            /**
+             * Active
+             * @description none: no API key configured. present: the configured key's credential exists in Windows Credential Manager. missing: a key is configured but its credential is gone; add the key again.
+             * @enum {string}
+             */
+            active: "none" | "present" | "missing";
+            /**
+             * Unused
+             * @description Stored credentials of this provider that are not the configured key.
+             */
+            unused: number;
+            /**
+             * Unused Recent
+             * @description Of unused: written in the last 10 minutes (or at an unknown time). Cleanup keeps them.
+             */
+            unused_recent: number;
+            /** Oldest Unused Written At */
+            oldest_unused_written_at: string | null;
         };
         /** ProviderOut */
         ProviderOut: {
@@ -1441,6 +1540,59 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["DefaultModelOut"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    credential_report_api_v1_ai_credentials_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CredentialReportOut"];
+                };
+            };
+        };
+    };
+    cleanup_credentials_api_v1_ai_credentials_cleanup_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CredentialCleanupIn"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ProviderTestOut"];
                 };
             };
             /** @description Validation Error */

@@ -125,6 +125,34 @@ class ProviderTestOut(_Strict):
     status_url: str
 
 
+class ProviderCredentialsOut(_Strict):
+    provider_id: str
+    active: Literal["none", "present", "missing"] = Field(description=(
+        "none: no API key configured. present: the configured key's credential exists in Windows Credential "
+        "Manager. missing: a key is configured but its credential is gone; add the key again."))
+    unused: int = Field(description="Stored credentials of this provider that are not the configured key.")
+    unused_recent: int = Field(description=(
+        "Of unused: written in the last 10 minutes (or at an unknown time). Cleanup keeps them."))
+    oldest_unused_written_at: datetime | None
+
+
+class CredentialReportOut(_Strict):
+    """Counts and timestamps only: never a credential value, target name or reference."""
+
+    providers: list[ProviderCredentialsOut]
+    unregistered_provider: int = Field(description=(
+        "Credentials of provider IDs this installation does not register. Reported, never deleted."))
+    unrecognized: int = Field(description=(
+        "Credentials under this application's prefix in an unexpected format. Reported, never deleted."))
+    checked_at: datetime
+
+
+class CredentialCleanupIn(_Strict):
+    provider_id: ProviderId
+    #: Must be ``true``: deleting credentials is never done without an explicit confirmation.
+    confirm: Literal[True]
+
+
 class UsageOut(_Strict):
     id: str
     provider_id: str
@@ -273,6 +301,36 @@ def get_default_model(request: Request) -> DefaultModelOut:
 @router.put("/default-model", response_model=DefaultModelOut)
 def put_default_model(request: Request, body: DefaultModelIn) -> DefaultModelOut:
     return DefaultModelOut(**vars(_call(_admin(request).set_default, body.model_id)))
+
+
+@router.get("/credentials", response_model=CredentialReportOut)
+def credential_report(request: Request, response: Response) -> CredentialReportOut:
+    """Compare stored credentials with the configured keys. Read-only; nothing is deleted."""
+    _no_store(response)
+    report = _call(_admin(request).credential_report)
+    return CredentialReportOut(
+        providers=[ProviderCredentialsOut(**vars(item)) for item in report.providers],
+        unregistered_provider=report.unregistered_provider, unrecognized=report.unrecognized,
+        checked_at=report.checked_at,
+    )
+
+
+@router.post("/credentials/cleanup", response_model=ProviderTestOut, status_code=status.HTTP_202_ACCEPTED)
+def cleanup_credentials(request: Request, response: Response, body: CredentialCleanupIn) -> ProviderTestOut:
+    """Queue an ``ai.credential_cleanup`` job for one provider; poll ``status_url``.
+
+    Deletes only that provider's unused credentials written more than 10 minutes ago; the configured
+    key is never deleted. Requires ``confirm: true``.
+    """
+    _no_store(response)
+    _call(_admin(request).ensure_cleanable, body.provider_id)
+    registry: HandlerRegistry = request.app.state.registry
+    queue: JobQueue = request.app.state.queue
+    try:
+        job = registry.enqueue(queue, "ai.credential_cleanup", {"provider_id": body.provider_id})
+    except (UnsafePayloadError, InvalidJobInputError):
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, "invalid credential cleanup request") from None
+    return ProviderTestOut(job_id=job.id, status=job.status, status_url=f"/api/v1/jobs/{job.id}")
 
 
 CURSOR_SEPARATOR = "~"

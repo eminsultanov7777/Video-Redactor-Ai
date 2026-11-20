@@ -1,14 +1,14 @@
 # M2 Batch 8 — Implementation Report
 
 Batch 8 is implemented in sub-batches (see `M2_BATCH_8_IMPLEMENTATION_PLAN.md`). This report gains one
-section per sub-batch. **M2 is not released:** 8.4–8.6 are still open.
+section per sub-batch. **M2 is not released:** 8.5 and 8.6 are still open, and 8.3 is evidence-gated.
 
 | Sub-batch | Status | Commit |
 |---|---|---|
 | 8.1 Provider-test cancellation race | Done | `3b932607e3fee63e54e0a0b28683108c68bc27a9` |
 | 8.2 Gemini model availability check | Done; audit findings M1/M2 remediated (see the remediation section) | `29effbe7e5b5fdbb8804ae9e0df45377d679d0af`, remediation in the commit that adds that section |
 | 8.3 OpenRouter availability | Resolved as a documented limitation; no check implemented | `57a11b95fe4c70d5641bfeb1e13b910a84c6b1ec` |
-| 8.4 Credential cleanup | Not started | — |
+| 8.4 Credential cleanup | Done; awaiting independent audit | the commit that adds the 8.4 section |
 | 8.5 Frontend | Not started | — |
 | 8.6 Release gate | Not started | — |
 
@@ -420,3 +420,125 @@ and this report.
 * Full `scripts/check.ps1`: **all checks passed**. Backend 622 passed, 7 skipped (opt-in Windows tests and one
   symlink test that needs privileges). API contract current. Frontend type check and lint passed, and the
   frontend tests had 36 passed.
+
+## 8.4 — Credential inventory and explicit cleanup
+
+**Starting commit:** `1024d0870c0cf6aa5e77275c4917ad747f2d8434`. No migration.
+
+### Runtime regression test first (Codex P2 on `1024d08`)
+
+`tests/test_job_runtime.py::test_malformed_handler_output_fails_the_job_and_the_worker_keeps_running`: a
+handler returns a right-typed but malformed result (`model_construct`). The job ends `failed` with no stored
+result, the error names the field and never the value, and the same worker then runs a valid job to
+`succeeded`. The runner's revalidation now serializes with `warnings=False`, because Pydantic's serializer
+warning printed the malformed value to stderr. The test asserts that no warning carries it.
+
+### What was built
+
+* **`SecretStore.list_references()`** (`app/ai/secrets.py`). The Windows backend calls
+  `CredEnumerate("GTA6MediaStudio:ai:v1:*", 0)` and returns a `SecretListing`:
+  * `StoredReference(reference, last_written_at)` for each Generic credential whose target is exactly
+    `{prefix}:{provider}:{32 lowercase hex}`. `parse_target` must round-trip exactly.
+  * The count of other targets under the prefix (`unrecognized`). These are never parsed further or deleted.
+  * Credential blobs are dropped immediately. `ERROR_NOT_FOUND` means an empty listing. Any other failure
+    raises a sanitized `SecretStoreOperationError`.
+  * `LastWritten` is normalized to UTC. A missing or unusable time becomes `None`.
+  * The test fake (`InMemorySecretStore`) implements the same method.
+* **Inventory** (`app/ai/credentials.py`, `AIAdmin.credential_report`, `GET /api/v1/ai/credentials`). The
+  endpoint is read-only and sends `no-store`. It compares the store with `ai_providers.secret_ref`. For each
+  registered provider it reports:
+  * `active`: `none`, `present` or `missing`. `missing` means "add the key again" and is not auto-repaired.
+  * `unused`: credentials that are not the configured key.
+  * `unused_recent`: of those, the ones cleanup would skip.
+  * `oldest_unused_written_at`.
+
+  Globally it reports `unregistered_provider` and `unrecognized`. The response holds counts and timestamps
+  only, never a value, target name or opaque reference. If the store is unavailable it returns `503`; if the
+  store fails it returns `500`.
+* **Explicit cleanup** (`POST /api/v1/ai/credentials/cleanup` with `{"provider_id": ..., "confirm": true}`
+  returns `202` and a job). Without `confirm: true` the request is refused with `422`; an unregistered
+  provider gets `404`. The `ai.credential_cleanup` job is light, `RetryPolicy.FAIL`, one attempt, and not
+  startable through `/api/v1/jobs`. For each candidate of that one provider, `delete_unused_credentials` does
+  this:
+  1. A credential written less than `CLEANUP_MIN_AGE` (10 minutes) ago, or at an unknown time, is kept
+     (`skipped_recent`). This protects a key replacement whose activation has not committed yet.
+  2. Otherwise, inside `BEGIN IMMEDIATE`, it stops if the job has a cancel request. It re-reads the active
+     reference, keeps the credential if it is now active (`skipped_active`), and else deletes it **while the
+     write lock is held**, so a key activation cannot commit between the check and the delete. The deletion
+     is a single local OS call.
+  3. A store failure on one deletion is counted (`failed`) and the cleanup continues. Running the job again
+     retries it.
+
+  The result is `{provider_id, deleted, skipped_recent, skipped_active, failed}` (a frozen model). The job
+  log gets a one-line summary. The worker gets the store through the gateway's existing `secret_store()`;
+  there is no new store, backend or fallback.
+* **Structured warnings** in `AIAdmin.set_key` now say `state=<cleanup state> provider=<id>` and point to the
+  credential report. They still contain no reference.
+
+### Never deleted
+
+* The configured key, even when its write time is old.
+* Another provider's credentials.
+* Credentials of provider IDs this installation does not register.
+* Unrecognized targets.
+* Recent credentials, and credentials whose write time is unknown.
+
+Discovery never deletes anything.
+
+### Unchanged
+
+Key replacement (`SecretLifecycle`, compare-and-set activation), provider-test and model-check protections,
+OpenRouter privacy preferences, availability semantics and ledger behaviour are unchanged. No provider
+request is made.
+
+### Files
+
+* `backend/app/ai/secrets.py`, `backend/app/ai/credentials.py` (new), `backend/app/ai/admin.py`
+* `backend/app/jobs/ai_jobs.py`, `backend/app/jobs/catalog.py`, `backend/app/jobs/runtime.py`
+  (`warnings=False`), `backend/app/api/ai.py`
+* `frontend/src/api/schema.d.ts` (regenerated; no UI change, which belongs to 8.5)
+* Tests: `backend/tests/ai/fakes.py`, `test_secrets.py`, `test_credential_cleanup.py` (new),
+  `test_ai_management.py` (route security list), `test_windows_secret_store_integration.py`, and
+  `backend/tests/test_job_runtime.py`
+
+### Tests
+
+* **Windows backend with a fake `win32cred`:** exact target parsing (13 malformed forms rejected), naive and
+  aware `LastWritten` normalized to UTC, missing time becomes `None`, wrong-format and non-Generic targets
+  counted as unrecognized, no-match is empty, failures sanitized with no canary.
+* **Report:** empty state; `present`, `missing`, unused, recent, unknown time, other provider, unregistered
+  and unrecognized; a failed old-credential deletion appears as unused; discovery deletes nothing; no
+  reference, target or key canary in the response; `503` and `500` fail closed; opaque IDs are never matched
+  across providers.
+* **Cleanup request:** confirmation is required (missing, `false`, wrong type, extra field); unknown or
+  invalid provider is refused; no job is created on refusal; the job type is refused through the generic jobs
+  endpoint; the token and Host/Origin checks cover both new routes.
+* **Cleanup job, real JobRunner:**
+  * It deletes only old unused credentials of the requested provider and keeps the active, recent,
+    unknown-time, other-provider and unregistered ones.
+  * The result counts are exact. Logs, result, error and every SQLite table contain no identifier or canary.
+  * A second run deletes nothing (idempotent).
+  * A failed deletion is kept and a rerun resolves it.
+  * A listing failure, or an unavailable store, fails the job with a fixed message and deletes nothing.
+* **Races (direct):**
+  * A candidate activated after listing is kept (`skipped_active`).
+  * A concurrent `BEGIN IMMEDIATE` attempted at the moment of deletion finds the database locked.
+  * A cancel request stops the cleanup before any deletion.
+* **Opt-in Windows Credential Manager** (`STUDIO_RUN_WINDOWS_CREDENTIAL_INTEGRATION=1`, run on this machine
+  with throwaway credentials only): **2 passed**. Enumeration found exactly the throwaway targets, with
+  timezone-aware UTC write times within two minutes of now (a local-time misreading would be off by the UTC
+  offset), no value in the listing, and nothing left after deletion.
+
+### Remaining limitations
+
+* **Shared prefix.** The target prefix is per application, not per data root. A second studio installation
+  under the same Windows user would count this installation's credentials as unused and could delete them
+  with an explicit cleanup, and vice versa. Fixing this needs a per-install target format, which is not
+  proposed here.
+* **Clock dependence.** The safety window relies on the credential's write time and the local clock. An
+  unknown time is always kept, but a clock set far into the future could make a fresh credential look old.
+* **Uncertain activation.** A credential left by an uncertain activation is either the active one (kept) or,
+  after 10 minutes, unused (deletable on request). The report does not say which failure created it.
+* **No UI.** The report and cleanup action have no frontend yet; that is Batch 8.5.
+* **No `no-store` on errors.** Error responses from the new routes (`404`, `422`, `503`) do not carry
+  `Cache-Control: no-store`, the same as the existing AI routes. They contain no credential data.

@@ -79,6 +79,16 @@ class FakeWin32Cred:
         except KeyError:
             raise SimulatedWindowsError(1168, "not found") from None
 
+    def CredEnumerate(self, filter_: str, flags: int) -> tuple[dict[str, object], ...]:
+        self._fail("enumerate")
+        assert flags == 0 and filter_.endswith("*")
+        self.last_filter = filter_
+        prefix = filter_[:-1].lower()  # Credential Manager matches the filter case-insensitively
+        found = tuple(dict(item) for target, item in self.items.items() if target.lower().startswith(prefix))
+        if not found:
+            raise SimulatedWindowsError(1168, "not found")
+        return found
+
     def CredDelete(self, target: str, credential_type: int, flags: int) -> None:
         self._fail("delete")
         assert credential_type == self.CRED_TYPE_GENERIC and flags == 0
@@ -371,3 +381,80 @@ def test_successful_replacement_activates_new_then_removes_old():
     assert active == [new_reference]
     assert not store.contains(old_reference)
     assert_secret_matches(lifecycle.get(new_reference).get_secret_value(), CANARY_NEW)
+
+
+# --------------------------------------------------------------------------- list_references (Batch 8.4)
+
+def test_in_memory_fake_lists_references_without_values():
+    store = InMemorySecretStore()
+    reference = SecretReference.new("gemini")
+    store.put(reference, SecretStr(CANARY_NEW))
+    listing = store.list_references()
+    assert [item.reference for item in listing.references] == [reference]
+    assert_secret_absent(CANARY_NEW, repr(listing))
+
+
+@pytest.mark.parametrize("target", [
+    None, 42, "", "GTA6MediaStudio:ai:v1", "GTA6MediaStudio:ai:v1:gemini",
+    "GTA6MediaStudio:ai:v1:gemini:" + "0" * 31,
+    "GTA6MediaStudio:ai:v1:gemini:" + "z" * 32,
+    "GTA6MediaStudio:ai:v1:gemini:" + "A" * 32,                      # not the canonical lowercase hex
+    "GTA6MediaStudio:ai:v1:gemini:" + "a" * 32 + ":extra",
+    "GTA6MediaStudio:ai:v1:Gemini:" + "a" * 32,                      # invalid provider id
+    "gta6mediastudio:ai:v1:gemini:" + "a" * 32,                      # wrong case prefix
+    "GTA6MediaStudio:ai:v2:gemini:" + "a" * 32,
+    "OtherApp:ai:v1:gemini:" + "a" * 32,
+])
+def test_parse_target_accepts_only_the_exact_format(target):
+    assert secrets.parse_target(target) is None
+
+
+def test_parse_target_round_trips_a_reference():
+    reference = SecretReference.new("openrouter")
+    assert secrets.parse_target(reference.target_name) == reference
+
+
+def test_windows_list_references_parses_targets_and_discards_values(monkeypatch):
+    from datetime import UTC, datetime, timedelta, timezone
+
+    store, api = _windows_store(monkeypatch)
+    naive, aware = SecretReference.new("gemini"), SecretReference.new("openrouter")
+    unknown_time = SecretReference.new("gemini")
+    store.put(naive, SecretStr(CANARY_OLD))
+    store.put(aware, SecretStr(CANARY_NEW))
+    store.put(unknown_time, SecretStr(CANARY_NEW))
+    api.items[naive.target_name]["LastWritten"] = datetime(2026, 11, 1, 12, 0, 0)  # FILETIME is UTC
+    api.items[aware.target_name]["LastWritten"] = datetime(2026, 11, 1, 16, 0, 0,
+                                                           tzinfo=timezone(timedelta(hours=4)))
+    # A target under the prefix in the wrong format, and a non-generic credential with a valid name.
+    api.items["GTA6MediaStudio:ai:v1:gemini:not-a-uuid"] = {"TargetName": "GTA6MediaStudio:ai:v1:gemini:not-a-uuid",
+                                                            "Type": 1, "CredentialBlob": b"x\x00"}
+    other = SecretReference.new("gemini")
+    api.items[other.target_name] = {"TargetName": other.target_name, "Type": 2, "CredentialBlob": b"x\x00"}
+    api.items["Unrelated:target"] = {"TargetName": "Unrelated:target", "Type": 1}
+
+    listing = store.list_references()
+    assert api.last_filter == "GTA6MediaStudio:ai:v1:*"
+    found = {item.reference: item.last_written_at for item in listing.references}
+    assert set(found) == {naive, aware, unknown_time}
+    assert found[naive] == datetime(2026, 11, 1, 12, 0, 0, tzinfo=UTC)
+    assert found[aware] == datetime(2026, 11, 1, 12, 0, 0, tzinfo=UTC)
+    assert found[unknown_time] is None
+    assert listing.unrecognized == 2
+    for secret in (CANARY_OLD, CANARY_NEW):
+        assert_secret_absent(secret, repr(listing))
+
+
+def test_windows_list_references_with_no_match_is_empty(monkeypatch):
+    store, _api = _windows_store(monkeypatch)
+    listing = store.list_references()
+    assert listing.references == () and listing.unrecognized == 0
+
+
+def test_windows_list_references_failure_is_sanitized(monkeypatch):
+    store, api = _windows_store(monkeypatch)
+    api.fail_next.add("enumerate")
+    with pytest.raises(SecretStoreOperationError) as caught:
+        store.list_references()
+    assert_secret_absent(CANARY_NEW, str(caught.value) + repr(caught.value))
+    assert caught.value.__cause__ is None and caught.value.__suppress_context__

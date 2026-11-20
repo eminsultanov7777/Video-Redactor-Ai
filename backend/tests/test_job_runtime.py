@@ -7,7 +7,7 @@ import time
 from pathlib import Path
 
 import pytest
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import update
 
 from app.db.engine import Database
@@ -120,6 +120,49 @@ async def test_a_resumed_job_skips_verified_steps_and_reruns_changed_ones(queue,
     await run_until(make_runner(queue, registry, layout, worker_id="w3"), finished(queue, job.id))
     assert calls == ["first", "second", "first"]
     assert any("missing or changed" in line.message_redacted for line in queue.logs(job.id))
+
+
+class CountResult(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    count: int = Field(ge=0)
+
+
+async def test_malformed_handler_output_fails_the_job_and_the_worker_keeps_running(queue, layout, recwarn):
+    async def malformed(ctx: JobContext):
+        return CountResult.model_construct(count="not a number")  # right type, skips validation
+
+    async def valid(ctx: JobContext):
+        return CountResult(count=3)
+
+    registry = HandlerRegistry([JobType("t.malformed", malformed, RetryPolicy.FAIL, result_model=CountResult),
+                                JobType("t.valid", valid, RetryPolicy.FAIL, result_model=CountResult)])
+    bad = registry.enqueue(queue, "t.malformed")
+    runner = make_runner(queue, registry, layout)
+    stop = asyncio.Event()
+    task = asyncio.create_task(runner.run(stop))
+    try:
+        await run_until_done(task, finished(queue, bad.id))
+        failed = queue.get(bad.id)
+        assert failed.status == "failed" and failed.result_json is None
+        assert failed.error_redacted == "handler returned an invalid CountResult (count)"
+        assert "not a number" not in failed.error_redacted
+        assert not [w for w in recwarn if "not a number" in str(w.message)]  # not even in a warning
+        # The same worker is still alive and runs the next job.
+        good = registry.enqueue(queue, "t.valid")
+        await run_until_done(task, finished(queue, good.id))
+        assert queue.get(good.id).status == "succeeded" and queue.get(good.id).result_json == '{"count": 3}'
+        assert not task.done()
+    finally:
+        stop.set()
+        await asyncio.wait_for(task, timeout=30)
+
+
+async def run_until_done(task: asyncio.Task, condition, timeout: float = 20.0) -> None:
+    deadline = time.monotonic() + timeout
+    while not await asyncio.to_thread(condition):
+        assert time.monotonic() < deadline, "condition not reached"
+        assert not task.done(), "the worker stopped"
+        await asyncio.sleep(0.05)
 
 
 async def test_handler_errors_fail_the_job_with_a_redacted_message(queue, layout):

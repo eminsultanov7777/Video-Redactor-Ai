@@ -22,15 +22,17 @@ runs in the worker on the M1 job runner, never in an API request:
 
 from __future__ import annotations
 
-from typing import Literal
+from typing import Literal, Protocol, runtime_checkable
 from uuid import uuid4
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 from sqlalchemy import exists, select, update
 
 from app.ai.contracts import ModelId, ModelReference, ProviderId, UsageAttribution
+from app.ai.credentials import CLEANUP_MIN_AGE, delete_unused_credentials
 from app.ai.errors import ProviderError, ProviderErrorCategory
 from app.ai.ledger import MODEL_CHECK_PURPOSE, PROVIDER_TEST_PURPOSE
+from app.ai.secrets import SecretStore, SecretStoreUnavailableError
 from app.db.engine import Database
 from app.db.models import AIModel, AIProvider, Job, utc_now
 from app.jobs.runtime import JobCancelled, JobContext, run_owned_thread
@@ -265,7 +267,80 @@ async def model_check(ctx: JobContext) -> ModelCheckResult:
                             recorded=outcome == "stored")
 
 
+# -- ai.credential_cleanup (Batch 8.4) --------------------------------------------------------
+
+
+class CredentialCleanupInput(BaseModel):
+    model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
+
+    provider_id: ProviderId
+
+
+class CredentialCleanupResult(BaseModel):
+    """Counts only: no target name, opaque reference or credential value."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    provider_id: ProviderId
+    deleted: int = Field(ge=0)
+    #: Written within the safety window (or at an unknown time); kept.
+    skipped_recent: int = Field(ge=0)
+    #: Became the configured key before it could be deleted; kept.
+    skipped_active: int = Field(ge=0)
+    #: The OS credential store refused the deletion; kept, the cleanup can be run again.
+    failed: int = Field(ge=0)
+
+
+class CredentialCleanupFailed(Exception):
+    """The cleanup could not run; the message is fixed public text."""
+
+
+@runtime_checkable
+class SecretStoreSource(Protocol):
+    def secret_store(self) -> SecretStore: ...
+
+
+def _cleanup_summary(provider_id: str, deleted: int, recent: int, active: int, failed: int) -> str:
+    minutes = int(CLEANUP_MIN_AGE.total_seconds() // 60)
+    return (f"{provider_id}: removed {deleted} unused credential(s); kept {recent} written in the last {minutes} "
+            f"minutes, {active} that became the configured key, {failed} the credential store could not remove")
+
+
+async def credential_cleanup(ctx: JobContext) -> CredentialCleanupResult:
+    """Delete one provider's unused credentials. Started only by an explicit user request."""
+    options = CredentialCleanupInput.model_validate(ctx.payload)
+    source = ctx.ai_gateway
+    if not isinstance(source, SecretStoreSource):
+        raise CredentialCleanupFailed("the OS credential store is not available to the worker")
+    minutes = int(CLEANUP_MIN_AGE.total_seconds() // 60)
+    await ctx.log(f"removing unused {options.provider_id} credentials older than {minutes} minutes; "
+                  "the configured key is never removed")
+    try:
+        store = await run_owned_thread(source.secret_store)
+        counts = await run_owned_thread(
+            delete_unused_credentials, ctx.queue.database, store, options.provider_id, job_id=ctx.job.id,
+        )
+    except SecretStoreUnavailableError:
+        raise CredentialCleanupFailed("the OS credential store is unavailable") from None
+    except Exception:
+        raise CredentialCleanupFailed("the OS credential store operation failed") from None
+    await ctx.log(_cleanup_summary(options.provider_id, counts.deleted, counts.skipped_recent,
+                                   counts.skipped_active, counts.failed))
+    if counts.cancelled:  # requested but not yet seen by the lease keeper; the rest was left untouched
+        await ctx.log("cancelled before every unused credential was handled; the rest were kept")
+        raise JobCancelled from None
+    try:
+        ctx.check_cancelled()
+    except JobCancelled:
+        await ctx.log("the deletions above happened before the cancellation request")
+        raise
+    return CredentialCleanupResult(provider_id=options.provider_id, deleted=counts.deleted,
+                                   skipped_recent=counts.skipped_recent, skipped_active=counts.skipped_active,
+                                   failed=counts.failed)
+
+
 __all__ = [
-    "ModelCheckFailed", "ModelCheckInput", "ModelCheckResult", "ProviderTestFailed", "ProviderTestInput",
-    "ProviderTestResult", "model_check", "provider_test",
+    "CredentialCleanupFailed", "CredentialCleanupInput", "CredentialCleanupResult", "ModelCheckFailed",
+    "ModelCheckInput", "ModelCheckResult", "ProviderTestFailed", "ProviderTestInput", "ProviderTestResult",
+    "credential_cleanup", "model_check", "provider_test",
 ]

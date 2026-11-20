@@ -69,3 +69,38 @@ def test_real_windows_credential_manager_round_trip_replace_and_delete():
         for reference in created:
             # References were generated here and confirmed absent before the first write.
             store.delete(reference)
+
+
+def test_real_windows_credential_manager_lists_throwaway_references():
+    """Enumeration finds exactly the throwaway targets written here, with a UTC write time and no value."""
+    from datetime import UTC, datetime, timedelta
+
+    store = WindowsCredentialManagerSecretStore()
+    value = "throwaway-wincred-enumerate-" + os.urandom(16).hex()
+    references = [SecretReference.new("gemini"), SecretReference.new("openrouter")]
+    created: set[SecretReference] = set()
+    try:
+        for reference in references:
+            if store.contains(reference):
+                pytest.fail("random credential reference unexpectedly already exists")
+            store.put(reference, SecretStr(value))
+            created.add(reference)
+        listing = store.list_references()
+        found = {item.reference: item.last_written_at for item in listing.references}
+        assert set(references) <= set(found)
+        now = datetime.now(UTC)
+        for reference in references:
+            written = found[reference]
+            assert written is not None and written.tzinfo is not None
+            # A local-time misreading would be off by the UTC offset; allow only clock jitter.
+            assert abs(now - written) < timedelta(minutes=2)
+        if value in repr(listing):
+            raise AssertionError("a credential value appeared in the listing")
+        for reference in references:
+            store.delete(reference)
+            created.discard(reference)
+        remaining = {item.reference for item in store.list_references().references}
+        assert not set(references) & remaining
+    finally:
+        for reference in created:
+            store.delete(reference)

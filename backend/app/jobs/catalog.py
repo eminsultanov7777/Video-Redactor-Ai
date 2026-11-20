@@ -4,10 +4,13 @@ from __future__ import annotations
 
 from app.config import Settings
 from app.jobs.ai_jobs import (
+    CredentialCleanupInput,
+    CredentialCleanupResult,
     ModelCheckInput,
     ModelCheckResult,
     ProviderTestInput,
     ProviderTestResult,
+    credential_cleanup,
     model_check,
     provider_test,
 )
@@ -35,6 +38,14 @@ AI_MODEL_CHECK = JobType(
     description="Check one AI model's availability from provider metadata (no text generation).",
 )
 
+#: Started through ``POST /api/v1/ai/credentials/cleanup`` with an explicit confirmation. Deletes only
+#: unused credentials of one provider; never the configured key. One attempt, no automatic retry.
+AI_CREDENTIAL_CLEANUP = JobType(
+    "ai.credential_cleanup", credential_cleanup, RetryPolicy.FAIL, payload_model=CredentialCleanupInput,
+    result_model=CredentialCleanupResult, heavy=False, user_startable=False, max_attempts=1,
+    description="Remove a provider's unused AI credentials from Windows Credential Manager (never the active key).",
+)
+
 DEMO_TYPES = tuple(
     JobType(name, demo_steps, policy, payload_model=DemoInput, result_model=DemoResult, heavy=True,
             user_startable=True, description=description)
@@ -48,7 +59,7 @@ DEMO_TYPES = tuple(
 
 def default_registry(settings: Settings) -> HandlerRegistry:
     """Job types available to the worker and, where marked user-startable, to the API."""
-    registry = HandlerRegistry([SYSTEM_BACKUP, AI_PROVIDER_TEST, AI_MODEL_CHECK])
+    registry = HandlerRegistry([SYSTEM_BACKUP, AI_PROVIDER_TEST, AI_MODEL_CHECK, AI_CREDENTIAL_CLEANUP])
     if settings.enable_demo_jobs:
         for job_type in DEMO_TYPES:
             registry.register(job_type)

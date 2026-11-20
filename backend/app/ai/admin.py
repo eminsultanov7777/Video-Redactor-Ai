@@ -33,6 +33,7 @@ from sqlalchemy import case, func, select, update
 from app.ai.adapters.base import ModelAvailabilityChecker, ProviderAdapter
 from app.ai.catalog import CuratedModel, curated_models
 from app.ai.contracts import ModelCapability
+from app.ai.credentials import CredentialInventory, credential_inventory
 from app.ai.secrets import (
     SecretCleanupPendingError,
     SecretCleanupState,
@@ -337,22 +338,26 @@ class AIAdmin:
                 except Exception:
                     # Commit state is uncertain: keep the new credential rather than risk deleting
                     # the one the database may now reference.
-                    log.warning("AI key activation for %s had an uncertain outcome", provider_id)
+                    log.warning("AI key activation had an uncertain outcome: state=activation_uncertain "
+                                "provider=%s (see the credential report)", provider_id)
                     raise _store_error() from None
                 if not activated:
                     try:
                         lifecycle.delete(new_reference)
                     except SecretStoreError:
-                        log.warning("an unused AI credential for %s could not be removed", provider_id)
+                        log.warning("an unused AI credential could not be removed: state=declined_replacement "
+                                    "provider=%s (see the credential report)", provider_id)
                     raise AdminError(AdminErrorKind.CONFLICT, "the key was changed concurrently; try again")
         except AdminError:
             raise
         except SecretCleanupPendingError as exc:
             if exc.state is not SecretCleanupState.OLD_CREDENTIAL:
-                log.warning("AI key replacement for %s needs cleanup (%s)", provider_id, exc.state.value)
+                log.warning("AI key replacement needs cleanup: state=%s provider=%s (see the credential report)",
+                            exc.state.value, provider_id)
                 raise _store_error() from None
             # The new key is active; only the old credential could not be removed.
-            log.warning("the previous AI credential for %s could not be removed", provider_id)
+            log.warning("the previous AI credential could not be removed: state=old_credential provider=%s "
+                        "(see the credential report)", provider_id)
         except SecretReplacementError:
             raise AdminError(AdminErrorKind.CONFLICT, "the key was changed concurrently; try again") from None
         except SecretSizeError:
@@ -394,6 +399,22 @@ class AIAdmin:
     def key_status(self, provider_id: str) -> KeyStatus:
         status = self.get_provider(provider_id)
         return KeyStatus(provider_id, status.key_configured, status.key_updated_at)
+
+    # -- credential inventory (Batch 8.4) --------------------------------------------------
+
+    def credential_report(self) -> CredentialInventory:
+        """Compare stored credentials with configured keys. Read-only; no reference or value is returned."""
+        try:
+            listing = self._secret_store().list_references()
+        except SecretStoreUnavailableError:
+            raise _STORE_UNAVAILABLE from None
+        except Exception:
+            raise _store_error() from None
+        return credential_inventory(self._database, listing, self._provider_ids)
+
+    def ensure_cleanable(self, provider_id: str) -> None:
+        """Raise unless an explicit credential cleanup can be queued for this provider."""
+        self._require_registered(provider_id)
 
     # -- models and default ----------------------------------------------------------------
 
