@@ -10,7 +10,8 @@ from app.ai.admin import AIAdmin
 from app.ai.gateway import SQLAlchemyModelGateway
 from app.ai.ledger import UsageLedger
 from app.ai.manager import ProviderManager
-from app.ai.secrets import SecretStore
+from app.ai.credentials import credential_namespace
+from app.ai.secrets import SecretStore, create_secret_store
 from app.db.engine import Database
 
 
@@ -50,9 +51,10 @@ def create_ai_runtime(
     manager = ProviderManager(database, dict(adapters or {}))
     ledger = UsageLedger(database)
     if secret_store_factory is None:
-        gateway = SQLAlchemyModelGateway(manager, ledger)
-    else:
-        gateway = SQLAlchemyModelGateway(manager, ledger, secret_store_factory=secret_store_factory)
+        # Windows Credential Manager in this installation's namespace (read or created on first use).
+        def secret_store_factory() -> SecretStore:
+            return create_secret_store(credential_namespace(database))
+    gateway = SQLAlchemyModelGateway(manager, ledger, secret_store_factory=secret_store_factory)
     admin = AIAdmin(database, manager.adapters, gateway.secret_store)
     return AIRuntime(manager=manager, ledger=ledger, gateway=gateway, admin=admin)
 

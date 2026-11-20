@@ -531,7 +531,7 @@ request is made.
 
 ### Remaining limitations
 
-* **Shared prefix.** The target prefix is per application, not per data root. A second studio installation
+* **Shared prefix** (resolved by the namespace hardening below). The target prefix was per application, not per data root. A second studio installation
   under the same Windows user would count this installation's credentials as unused and could delete them
   with an explicit cleanup, and vice versa. Fixing this needs a per-install target format, which is not
   proposed here.
@@ -542,3 +542,85 @@ request is made.
 * **No UI.** The report and cleanup action have no frontend yet; that is Batch 8.5.
 * **No `no-store` on errors.** Error responses from the new routes (`404`, `422`, `503`) do not carry
   `Cache-Control: no-store`, the same as the existing AI routes. They contain no credential data.
+
+## 8.4 hardening — per-installation credential namespace
+
+**Starting commit:** `2ff07c2ea7e8b68d4cdf1010709666929887c741`. No migration. The stored `secret_ref` format is
+unchanged.
+
+**Problem:** every installation used the shared target prefix `GTA6MediaStudio:ai:v1:`. Two installations with
+different data roots under the same Windows user enumerated each other's credentials. A cleanup in one could
+delete a key the other was using.
+
+### Design
+
+* **Namespace.** Each installation has a credential namespace: 32 random lowercase hex characters.
+  * It is stored in its own database, in the existing `settings` table under `ai.credential_namespace`, as a
+    JSON string. It is not a secret.
+  * `credential_namespace(database)` creates it on first use with `INSERT … ON CONFLICT DO NOTHING` and reads
+    it back in the same `BEGIN IMMEDIATE` transaction, so the API and worker always agree.
+  * It is never regenerated or overwritten. A malformed stored value fails closed
+    (`SecretStoreUnavailableError`).
+  * It travels with the database, so backups and restores keep it.
+* **Target format.** New credentials are written to `GTA6MediaStudio:ai:v2:{namespace}:{provider}:{hex}`.
+  * `WindowsCredentialManagerSecretStore(namespace)` and `create_secret_store(namespace)` now require the
+    namespace. `create_ai_runtime` passes this installation's namespace. The gateway no longer has an implicit
+    default store factory.
+* **Enumeration.** `list_references()` enumerates `…:v2:{namespace}:*`, so another installation's
+  credentials are never listed. It also enumerates `…:v1:*` (legacy) and returns those separately in
+  `SecretListing.legacy`. Malformed targets under either prefix are counted as `unrecognized`.
+* **Legacy compatibility** (the shared v1 format):
+  * `get` and `contains` fall back to the legacy target, so a key configured before this change keeps working.
+  * `delete` (used only for the configured or previous key, during an explicit key replacement or removal)
+    removes the namespaced and the legacy target for that reference, as before.
+  * The new `delete_owned` removes only the namespaced target. Cleanup uses only `delete_owned`.
+  * Nothing is migrated or deleted automatically.
+* **Inventory.**
+  * A legacy credential that is this installation's configured key counts as `active: present`, with
+    `active_legacy: true`.
+  * Every other legacy credential counts as `legacy_uncertain` and is never a cleanup candidate.
+  * `unused_recent` (known time inside the window) and `unused_unknown_time` are now separate.
+    `unused_cleanable` says what an explicit cleanup would delete now.
+  * The job result gains `skipped_unknown_time`.
+
+### Why no stop for a proposal
+
+The change adds a new target format with read compatibility for the old one. The database is unchanged (no
+migration, `secret_ref` stays 32 hex characters), existing keys keep working, and nothing is rewritten. It
+is therefore not a breaking credential format change.
+
+### Tests
+
+* **Two `WindowsCredentialManagerSecretStore` instances with different namespaces on one fake
+  `win32cred`:**
+  * Neither enumerates the other; there are not even unrecognized counts.
+  * Neither can read the other's credentials, or delete them with `delete` or `delete_owned`.
+* **Legacy credentials:**
+  * They are read, listed separately, never removed by `delete_owned`, and removed by an explicit `delete`.
+  * Replacing a legacy key writes the new key only in the namespace.
+* **Two installations, each with its own SQLite database and namespace, sharing one Credential Manager:**
+  * The namespaces are distinct and stable.
+  * A cleanup in A deletes only A's old unused credential. A's active key is protected, and B's active and
+    unused credentials survive.
+  * A second run deletes nothing.
+  * Shared legacy credentials survive cleanup in both installations and are reported as `legacy_uncertain`.
+  * A cancel request still prevents every deletion.
+  * A malformed stored namespace fails closed and is never replaced.
+  * The production runtime uses the database's namespace.
+* **API level:** legacy credentials are reported as uncertain and never cleaned. A configured legacy key is
+  `present` and `active_legacy`, survives cleanup, and an explicit replacement moves it into the namespace.
+* **Opt-in Windows Credential Manager** (throwaway namespaces and values, on this machine): **2 passed**.
+  Enumeration lists exactly the throwaway namespace's entries, a second namespace lists none of them, and its
+  `delete_owned` cannot remove them.
+* **Full `scripts/check.ps1`:** all checks passed. Backend 682 passed, 8 skipped. API contract current, with
+  `schema.d.ts` regenerated for the report and result fields. Frontend type check and lint passed, and the
+  frontend tests had 36 passed.
+
+### Remaining limitations
+
+* **Cloned data roots.** A copy of a whole data root (database included) has the same namespace and is
+  treated as the same installation.
+* **Deleted databases.** Credentials of a deleted database's namespace stay in Credential Manager and are
+  invisible to every installation. They have to be removed manually.
+* **Legacy ownership.** Legacy credentials that are not the configured key stay until the user removes them
+  manually, because their ownership cannot be established.

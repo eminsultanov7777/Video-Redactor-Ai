@@ -362,8 +362,9 @@ export interface paths {
          * Cleanup Credentials
          * @description Queue an ``ai.credential_cleanup`` job for one provider; poll ``status_url``.
          *
-         *     Deletes only that provider's unused credentials written more than 10 minutes ago; the configured
-         *     key is never deleted. Requires ``confirm: true``.
+         *     Deletes only that provider's unused credentials in this installation's namespace written more than
+         *     10 minutes ago. The configured key, legacy shared-format credentials and other installations'
+         *     credentials are never deleted. Requires ``confirm: true``.
          */
         post: operations["cleanup_credentials_api_v1_ai_credentials_cleanup_post"];
         delete?: never;
@@ -439,19 +440,24 @@ export interface components {
         };
         /**
          * CredentialReportOut
-         * @description Counts and timestamps only: never a credential value, target name or reference.
+         * @description Counts and timestamps only: never a credential value, target name, namespace or reference.
          */
         CredentialReportOut: {
             /** Providers */
             providers: components["schemas"]["ProviderCredentialsOut"][];
             /**
              * Unregistered Provider
-             * @description Credentials of provider IDs this installation does not register. Reported, never deleted.
+             * @description This installation's credentials of provider IDs it does not register. Reported, never deleted.
              */
             unregistered_provider: number;
             /**
+             * Legacy Uncertain
+             * @description Credentials in the shared pre-namespace format that are not this installation's configured key. Another installation may own them: reported, never deleted.
+             */
+            legacy_uncertain: number;
+            /**
              * Unrecognized
-             * @description Credentials under this application's prefix in an unexpected format. Reported, never deleted.
+             * @description Credentials under this application's prefixes in an unexpected format. Reported, never deleted.
              */
             unrecognized: number;
             /**
@@ -741,15 +747,30 @@ export interface components {
              */
             active: "none" | "present" | "missing";
             /**
+             * Active Legacy
+             * @description The configured key is stored in the shared pre-namespace format. It still works; replacing the key stores it in this installation's namespace.
+             */
+            active_legacy: boolean;
+            /**
              * Unused
-             * @description Stored credentials of this provider that are not the configured key.
+             * @description This installation's stored credentials of this provider that are not the configured key.
              */
             unused: number;
             /**
              * Unused Recent
-             * @description Of unused: written in the last 10 minutes (or at an unknown time). Cleanup keeps them.
+             * @description Of unused: written in the last 10 minutes. Cleanup keeps them.
              */
             unused_recent: number;
+            /**
+             * Unused Unknown Time
+             * @description Of unused: the credential store reported no usable write time. Cleanup keeps them.
+             */
+            unused_unknown_time: number;
+            /**
+             * Unused Cleanable
+             * @description Of unused: what an explicit cleanup would delete now.
+             */
+            unused_cleanable: number;
             /** Oldest Unused Written At */
             oldest_unused_written_at: string | null;
         };

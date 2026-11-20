@@ -95,10 +95,10 @@ def job_logs(app, job_id) -> str:
 def assert_no_identifiers(text: str, store) -> None:
     for reference in store.references():
         assert reference.opaque_id.hex not in text and str(reference.opaque_id) not in text
-        assert reference.target_name not in text
+        assert reference.legacy_target_name not in text
     for secret in (KEY, KEY_2, ORPHAN_CANARY):
         assert secret not in text
-    assert "GTA6MediaStudio:ai:v1" not in text
+    assert "GTA6MediaStudio:ai:" not in text
 
 
 # --------------------------------------------------------------------------- report (read-only)
@@ -106,9 +106,10 @@ def assert_no_identifiers(text: str, store) -> None:
 def test_report_without_keys_is_empty_and_reveals_nothing(client, store):
     body, providers = report(client)
     assert set(providers) == {"gemini", "openrouter"}
-    assert all(item == {"provider_id": pid, "active": "none", "unused": 0, "unused_recent": 0,
+    assert all(item == {"provider_id": pid, "active": "none", "active_legacy": False, "unused": 0,
+                        "unused_recent": 0, "unused_unknown_time": 0, "unused_cleanable": 0,
                         "oldest_unused_written_at": None} for pid, item in providers.items())
-    assert body["unregistered_provider"] == 0 and body["unrecognized"] == 0
+    assert body["unregistered_provider"] == 0 and body["unrecognized"] == 0 and body["legacy_uncertain"] == 0
 
 
 def test_report_counts_active_unused_missing_unregistered_and_unrecognized(app_client, store):
@@ -116,7 +117,7 @@ def test_report_counts_active_unused_missing_unregistered_and_unrecognized(app_c
     configure(client)
     old_orphan = add_credential(store)
     add_credential(store, age=timedelta(minutes=1))           # recent
-    add_credential(store, age=None)                            # unknown write time counts as recent
+    add_credential(store, age=None)                            # unknown write time
     add_credential(store, "openrouter")                        # provider without a configured key
     add_credential(store, "anthropic")                         # not registered by this installation
     store.unrecognized = 2
@@ -124,9 +125,11 @@ def test_report_counts_active_unused_missing_unregistered_and_unrecognized(app_c
 
     body, providers = report(client)
     assert providers["gemini"]["active"] == "present"
-    assert providers["gemini"]["unused"] == 3 and providers["gemini"]["unused_recent"] == 2
+    assert providers["gemini"]["unused"] == 3 and providers["gemini"]["unused_recent"] == 1
+    assert providers["gemini"]["unused_unknown_time"] == 1 and providers["gemini"]["unused_cleanable"] == 1
     assert providers["gemini"]["oldest_unused_written_at"] is not None
-    assert providers["openrouter"] == {**providers["openrouter"], "active": "none", "unused": 1, "unused_recent": 0}
+    assert providers["openrouter"] == {**providers["openrouter"], "active": "none", "unused": 1, "unused_recent": 0,
+                                       "unused_cleanable": 1}
     assert body["unregistered_provider"] == 1 and body["unrecognized"] == 2
     assert store.references() == before                       # discovery never deletes
     assert old_orphan in store.references()
@@ -176,7 +179,7 @@ def test_inventory_never_matches_another_providers_reference_by_opaque_id(app_cl
     shared = UUID(hex=active_ref(app))
     listing = SecretListing(references=(
         StoredReference(SecretReference(provider_id="openrouter", opaque_id=shared), utc_now() - OLD),
-    ), unrecognized=0)
+    ), legacy=(), unrecognized=0)
     inventory = credential_inventory(app.state.database, listing, ["gemini", "openrouter"])
     by_id = {item.provider_id: item for item in inventory.providers}
     assert by_id["gemini"].active == "missing" and by_id["openrouter"].unused == 1
@@ -221,7 +224,8 @@ def test_cleanup_deletes_only_old_unused_credentials_of_that_provider(app_client
     job_id = run_cleanup(app, settings, provider, store, client)
     status, result, error = job_row(app, job_id)
     assert status == "succeeded", error
-    assert result == {"provider_id": "gemini", "deleted": 2, "skipped_recent": 2, "skipped_active": 1, "failed": 0}
+    assert result == {"provider_id": "gemini", "deleted": 2, "skipped_recent": 1, "skipped_unknown_time": 1,
+                      "skipped_active": 1, "failed": 0}
     remaining = store.references()
     assert not old_orphans & remaining
     assert {active, recent, unknown_time, other_provider, unregistered} <= remaining
@@ -235,8 +239,8 @@ def test_cleanup_deletes_only_old_unused_credentials_of_that_provider(app_client
     # Idempotent: a second run finds nothing old enough to delete and changes nothing.
     before = store.references()
     second = run_cleanup(app, settings, provider, store, client)
-    assert job_row(app, second)[1] == {"provider_id": "gemini", "deleted": 0, "skipped_recent": 2,
-                                       "skipped_active": 1, "failed": 0}
+    assert job_row(app, second)[1] == {"provider_id": "gemini", "deleted": 0, "skipped_recent": 1,
+                                       "skipped_unknown_time": 1, "skipped_active": 1, "failed": 0}
     assert store.references() == before
 
 
@@ -367,3 +371,208 @@ def test_a_cancel_request_stops_cleanup_before_any_deletion(app_client, settings
     counts = delete_unused_credentials(app.state.database, store, "gemini", job_id=job.id)
     assert counts.cancelled and counts.deleted == 0
     assert orphans <= store.references()
+
+
+# --------------------------------------------------------------------------- legacy credentials
+
+def test_legacy_credentials_are_reported_as_uncertain_and_never_cleaned(app_client, settings, provider, store):
+    from pydantic import SecretStr
+
+    app, client = app_client
+    configure(client)
+    foreign_legacy = SecretReference.new("gemini")
+    store.put_legacy(foreign_legacy, SecretStr(ORPHAN_CANARY), utc_now() - timedelta(days=30))  # old: still kept
+    store.put_legacy(SecretReference.new("openrouter"), SecretStr(ORPHAN_CANARY), None)
+
+    body, providers = report(client)
+    assert body["legacy_uncertain"] == 2
+    assert providers["gemini"]["unused"] == 0 and providers["gemini"]["unused_cleanable"] == 0
+    job_id = run_cleanup(app, settings, provider, store, client)
+    assert job_row(app, job_id)[1]["deleted"] == 0
+    assert foreign_legacy in store.legacy and len(store.legacy) == 2
+    assert_no_identifiers(json.dumps(body) + job_logs(app, job_id), store)
+
+
+def test_a_configured_key_in_the_legacy_format_is_active_and_protected(app_client, settings, provider, store):
+    from pydantic import SecretStr
+
+    app, client = app_client
+    client.put("/api/v1/ai/providers/gemini", json={"enabled": True})
+    legacy = SecretReference.new("gemini")
+    store.put_legacy(legacy, SecretStr(KEY), utc_now() - timedelta(days=30))
+    connection = sqlite3.connect(app.state.database.path)
+    with connection:  # a key configured by a pre-namespace version
+        connection.execute("UPDATE ai_providers SET secret_ref = ? WHERE id = 'gemini'", (legacy.opaque_id.hex,))
+    connection.close()
+
+    body, providers = report(client)
+    assert providers["gemini"]["active"] == "present" and providers["gemini"]["active_legacy"] is True
+    assert body["legacy_uncertain"] == 0
+    run_cleanup(app, settings, provider, store, client)
+    assert legacy in store.legacy
+
+    # An explicit key replacement stores the new key in the namespace and removes the configured legacy one.
+    assert client.put("/api/v1/ai/providers/gemini/key", json={"api_key": KEY_2}).status_code == 200
+    assert legacy not in store.legacy
+    _body, providers = report(client)
+    assert providers["gemini"]["active"] == "present" and providers["gemini"]["active_legacy"] is False
+
+
+# --------------------------------------------------------------------------- two installations, one Windows user
+
+@pytest.fixture
+def two_installations(tmp_path, monkeypatch):
+    """Two data roots with their own databases and namespaces, sharing one (fake) Credential Manager."""
+    import importlib
+
+    import app.ai.secrets as secrets_module
+    from app.ai.credentials import credential_namespace
+    from app.ai.secrets import WindowsCredentialManagerSecretStore
+    from app.db.engine import Database
+    from app.db.schema import ensure_database
+    from tests.ai.fakes import FakeWin32Cred
+
+    api = FakeWin32Cred()
+    monkeypatch.setattr(secrets_module.sys, "platform", "win32")
+    original_import = importlib.import_module
+    monkeypatch.setattr(secrets_module.importlib, "import_module",
+                        lambda name, *a, **k: api if name == "win32cred" else original_import(name, *a, **k))
+    installations = []
+    for name in ("a", "b"):
+        path = tmp_path / name / "studio.sqlite"
+        path.parent.mkdir()
+        ensure_database(path)
+        database = Database(path)
+        namespace = credential_namespace(database)
+        installations.append((database, WindowsCredentialManagerSecretStore(namespace), namespace))
+    yield api, installations
+    for database, _store, _ns in installations:
+        database.dispose()
+
+
+def _configure_key(database, store, provider_id="gemini", *, age=OLD):
+    """Write a credential and make it the configured key of ``provider_id`` in ``database``."""
+    from pydantic import SecretStr
+
+    from app.ai.secrets import SecretLifecycle
+    from app.db.models import AIProvider
+
+    reference = SecretLifecycle(store).create(provider_id, SecretStr(ORPHAN_CANARY))
+    with database.write() as session:
+        now = utc_now()
+        session.add(AIProvider(id=provider_id, enabled=1, config_json="{}", created_at=now, updated_at=now,
+                               secret_ref=reference.opaque_id.hex, key_updated_at=now))
+    return reference
+
+
+def _make_old(api, store, reference, age=OLD):
+    target = reference.target_in(store._namespace)
+    api.items[target]["LastWritten"] = (utc_now() - age).replace(tzinfo=None)
+
+
+def _enqueue(database):
+    from app.jobs.catalog import AI_CREDENTIAL_CLEANUP
+    from app.jobs.runtime import HandlerRegistry
+
+    queue = JobQueue(database, lease_seconds=60)
+    return HandlerRegistry([AI_CREDENTIAL_CLEANUP]).enqueue(queue, "ai.credential_cleanup", {"provider_id": "gemini"})
+
+
+def test_each_installation_gets_a_distinct_stable_namespace(two_installations):
+    from app.ai.credentials import credential_namespace
+
+    _api, ((db_a, _s, ns_a), (db_b, _t, ns_b)) = two_installations
+    assert ns_a != ns_b
+    assert credential_namespace(db_a) == ns_a and credential_namespace(db_b) == ns_b  # stable across calls
+
+
+def test_a_malformed_stored_namespace_fails_closed_and_is_never_replaced(two_installations):
+    from app.ai.credentials import NAMESPACE_SETTING, credential_namespace
+
+    _api, ((database, _s, _ns), _b) = two_installations
+    connection = sqlite3.connect(database.path)
+    with connection:
+        connection.execute("UPDATE settings SET value_json = ? WHERE key = ?", ('"not-hex"', NAMESPACE_SETTING))
+    connection.close()
+    with pytest.raises(SecretStoreUnavailableError):
+        credential_namespace(database)
+    assert db_value(database, NAMESPACE_SETTING) == '"not-hex"'
+
+
+def db_value(database, key):
+    connection = sqlite3.connect(database.path)
+    try:
+        return connection.execute("SELECT value_json FROM settings WHERE key = ?", (key,)).fetchone()[0]
+    finally:
+        connection.close()
+
+
+def test_installation_a_cleanup_never_deletes_installation_b_credentials(two_installations, monkeypatch):
+    api, ((db_a, store_a, _), (db_b, store_b, _)) = two_installations
+    active_a = _configure_key(db_a, store_a)
+    active_b = _configure_key(db_b, store_b)
+    unused_a = SecretReference.new("gemini")
+    unused_b = SecretReference.new("gemini")
+    from pydantic import SecretStr
+
+    store_a.put(unused_a, SecretStr(ORPHAN_CANARY))
+    store_b.put(unused_b, SecretStr(ORPHAN_CANARY))
+    for store, reference in ((store_a, active_a), (store_b, active_b), (store_a, unused_a), (store_b, unused_b)):
+        _make_old(api, store, reference)
+
+    # A sees only its own credentials: B's active key is not "unused" from A's point of view.
+    inventory = credential_inventory(db_a, store_a.list_references(), ["gemini"])
+    assert inventory.providers[0].unused == 1 and inventory.providers[0].active == "present"
+
+    counts = delete_unused_credentials(db_a, store_a, "gemini", job_id=_enqueue(db_a).id)
+    assert (counts.deleted, counts.skipped_active) == (1, 1)
+    assert not store_a.contains(unused_a)
+    assert store_a.contains(active_a)                      # A's active key is protected
+    assert store_b.contains(active_b) and store_b.contains(unused_b)  # B is untouched
+
+    again = delete_unused_credentials(db_a, store_a, "gemini", job_id=_enqueue(db_a).id)
+    assert (again.deleted, again.skipped_active) == (0, 1)  # idempotent
+    assert store_b.contains(active_b) and store_b.contains(unused_b)
+
+
+def test_two_installations_leave_shared_legacy_credentials_untouched(two_installations):
+    api, ((db_a, store_a, _), (db_b, store_b, _)) = two_installations
+    _configure_key(db_a, store_a)
+    legacy = SecretReference.new("gemini")
+    api.items[legacy.legacy_target_name] = {"TargetName": legacy.legacy_target_name, "Type": 1,
+                                            "CredentialBlob": b"x\x00", "LastWritten": None}
+    for database, store in ((db_a, store_a), (db_b, store_b)):
+        inventory = credential_inventory(database, store.list_references(), ["gemini"])
+        assert inventory.legacy_uncertain == 1 and inventory.providers[0].unused_cleanable == 0
+        delete_unused_credentials(database, store, "gemini", job_id=_enqueue(database).id)
+    assert legacy.legacy_target_name in api.items
+
+
+def test_cancellation_still_prevents_deletions_with_namespaces(two_installations):
+    api, ((db_a, store_a, _), _b) = two_installations
+    _configure_key(db_a, store_a)
+    from pydantic import SecretStr
+
+    orphans = [SecretReference.new("gemini"), SecretReference.new("gemini")]
+    for reference in orphans:
+        store_a.put(reference, SecretStr(ORPHAN_CANARY))
+        _make_old(api, store_a, reference)
+    job = _enqueue(db_a)
+    connection = sqlite3.connect(db_a.path)
+    with connection:
+        connection.execute("UPDATE jobs SET cancel_requested = 1 WHERE id = ?", (job.id,))
+    connection.close()
+    counts = delete_unused_credentials(db_a, store_a, "gemini", job_id=job.id)
+    assert counts.cancelled and counts.deleted == 0
+    assert all(store_a.contains(reference) for reference in orphans)
+
+
+def test_the_production_runtime_uses_this_installations_namespace(two_installations):
+    from app.ai.credentials import credential_namespace
+    from app.ai.secrets import WindowsCredentialManagerSecretStore
+
+    _api, ((database, _s, namespace), _b) = two_installations
+    runtime = create_ai_runtime(database, adapters={})
+    store = runtime.gateway.secret_store()
+    assert isinstance(store, WindowsCredentialManagerSecretStore)
+    assert store._namespace == namespace == credential_namespace(database)

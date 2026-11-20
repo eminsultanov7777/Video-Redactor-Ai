@@ -29,7 +29,6 @@ from app.ai.secrets import (
     SecretNotFoundError,
     SecretStore,
     SecretStoreError,
-    create_secret_store,
 )
 
 SecretStoreFactory = Callable[[], SecretStore]
@@ -67,7 +66,7 @@ class SQLAlchemyModelGateway:
         manager: ProviderManager,
         ledger: UsageLedger,
         *,
-        secret_store_factory: SecretStoreFactory = create_secret_store,
+        secret_store_factory: SecretStoreFactory,
     ) -> None:
         self._manager = manager
         self._ledger = ledger

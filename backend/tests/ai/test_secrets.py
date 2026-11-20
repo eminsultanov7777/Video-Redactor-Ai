@@ -22,7 +22,7 @@ from app.ai.secrets import (
     _encode_secret,
     create_secret_store,
 )
-from tests.ai.fakes import InMemorySecretStore
+from tests.ai.fakes import OTHER_NAMESPACE, TEST_NAMESPACE, FakeWin32Cred, InMemorySecretStore
 
 CANARY_OLD = "sk-or-v1-old-secret-canary-8f1c"
 CANARY_NEW = "AIza-new-secret-canary-9d2a"
@@ -38,67 +38,8 @@ def assert_secret_absent(secret: str, rendered: str) -> None:
         raise AssertionError("secret canary appeared in safe output")
 
 
-class SimulatedWindowsError(OSError):
-    def __init__(self, code: int, detail: str) -> None:
-        super().__init__(code, detail)
-        self.winerror = code
-
-
-class FakeWin32Cred:
-    CRED_TYPE_GENERIC = 1
-    CRED_PERSIST_LOCAL_MACHINE = 2
-
-    def __init__(self) -> None:
-        self.items: dict[str, dict[str, object]] = {}
-        self.fail_next: set[str] = set()
-        self.last_write: dict[str, object] | None = None
-
-    def __repr__(self) -> str:
-        return f"FakeWin32Cred(entries={len(self.items)})"
-
-    def _fail(self, operation: str) -> None:
-        if operation in self.fail_next:
-            self.fail_next.remove(operation)
-            raise SimulatedWindowsError(5, "backend failure with " + CANARY_NEW)
-
-    def CredWrite(self, credential: dict[str, object], flags: int) -> None:
-        self._fail("write")
-        assert flags == 0
-        target = str(credential["TargetName"])
-        credential = dict(credential)
-        if isinstance(credential.get("CredentialBlob"), str):
-            credential["CredentialBlob"] = credential["CredentialBlob"].encode("utf-16-le")
-        self.items[target] = credential
-        self.last_write = dict(credential)
-
-    def CredRead(self, target: str, credential_type: int, flags: int) -> dict[str, object]:
-        self._fail("read")
-        assert credential_type == self.CRED_TYPE_GENERIC and flags == 0
-        try:
-            return dict(self.items[target])
-        except KeyError:
-            raise SimulatedWindowsError(1168, "not found") from None
-
-    def CredEnumerate(self, filter_: str, flags: int) -> tuple[dict[str, object], ...]:
-        self._fail("enumerate")
-        assert flags == 0 and filter_.endswith("*")
-        self.last_filter = filter_
-        prefix = filter_[:-1].lower()  # Credential Manager matches the filter case-insensitively
-        found = tuple(dict(item) for target, item in self.items.items() if target.lower().startswith(prefix))
-        if not found:
-            raise SimulatedWindowsError(1168, "not found")
-        return found
-
-    def CredDelete(self, target: str, credential_type: int, flags: int) -> None:
-        self._fail("delete")
-        assert credential_type == self.CRED_TYPE_GENERIC and flags == 0
-        try:
-            del self.items[target]
-        except KeyError:
-            raise SimulatedWindowsError(1168, "not found") from None
-
-
-def _windows_store(monkeypatch, api: FakeWin32Cred | None = None) -> tuple[WindowsCredentialManagerSecretStore, FakeWin32Cred]:
+def _windows_store(monkeypatch, api: FakeWin32Cred | None = None, namespace: str = TEST_NAMESPACE,
+                   ) -> tuple[WindowsCredentialManagerSecretStore, FakeWin32Cred]:
     api = api or FakeWin32Cred()
     monkeypatch.setattr(secrets.sys, "platform", "win32")
     original_import = importlib.import_module
@@ -109,7 +50,7 @@ def _windows_store(monkeypatch, api: FakeWin32Cred | None = None) -> tuple[Windo
         return original_import(name, *args, **kwargs)
 
     monkeypatch.setattr(secrets.importlib, "import_module", fake_import)
-    return WindowsCredentialManagerSecretStore(), api
+    return WindowsCredentialManagerSecretStore(namespace), api
 
 
 def test_test_fake_implements_the_same_protocol_and_basic_operations():
@@ -160,8 +101,9 @@ def test_create_retries_a_collision_without_overwriting_existing_secret(monkeypa
 
 def test_reference_and_target_are_stable_and_do_not_contain_user_material():
     reference = SecretReference.new("openrouter")
-    target = reference.target_name
-    assert target == f"{APPLICATION_ID}:ai:v1:openrouter:{reference.opaque_id.hex}"
+    target = reference.target_in(TEST_NAMESPACE)
+    assert target == f"{APPLICATION_ID}:ai:v2:{TEST_NAMESPACE}:openrouter:{reference.opaque_id.hex}"
+    assert reference.legacy_target_name == f"{APPLICATION_ID}:ai:v1:openrouter:{reference.opaque_id.hex}"
     assert_secret_absent(CANARY_OLD, target)
     assert "@" not in target
     assert "opaque_id" in reference.model_dump_json()
@@ -197,7 +139,7 @@ def test_credential_blob_requires_secretstr_and_safe_utf16le():
 def test_unsupported_platform_fails_closed_without_fallback(monkeypatch, tmp_path):
     monkeypatch.setattr(secrets.sys, "platform", "linux")
     with pytest.raises(SecretStoreUnavailableError) as raised:
-        create_secret_store()
+        create_secret_store(TEST_NAMESPACE)
     assert "Windows Credential Manager" in str(raised.value)
     assert list(tmp_path.iterdir()) == []
 
@@ -212,7 +154,7 @@ def test_missing_pywin32_backend_fails_closed(monkeypatch):
 
     monkeypatch.setattr(secrets.importlib, "import_module", unavailable)
     with pytest.raises(SecretStoreUnavailableError) as raised:
-        create_secret_store()
+        create_secret_store(TEST_NAMESPACE)
     assert_secret_absent(CANARY_NEW, str(raised.value))
 
 
@@ -220,8 +162,9 @@ def test_factory_selects_explicit_windows_backend_not_test_fake(monkeypatch):
     api = FakeWin32Cred()
     monkeypatch.setattr(secrets.sys, "platform", "win32")
     monkeypatch.setattr(secrets.importlib, "import_module", lambda name: api if name == "win32cred" else None)
-    store = create_secret_store()
+    store = create_secret_store(TEST_NAMESPACE)
     assert type(store) is WindowsCredentialManagerSecretStore
+    assert TEST_NAMESPACE not in repr(store)
 
 
 def test_credential_manager_payload_uses_generic_type_and_explicit_persistence(monkeypatch):
@@ -229,7 +172,7 @@ def test_credential_manager_payload_uses_generic_type_and_explicit_persistence(m
     reference = SecretReference.new("gemini")
     store.put(reference, SecretStr(CANARY_OLD))
     assert api.last_write is not None
-    assert api.last_write["TargetName"] == reference.target_name
+    assert api.last_write["TargetName"] == reference.target_in(TEST_NAMESPACE)
     assert api.last_write["Type"] == api.CRED_TYPE_GENERIC
     assert api.last_write["Persist"] == api.CRED_PERSIST_LOCAL_MACHINE
     written_blob = api.last_write["CredentialBlob"]
@@ -391,27 +334,45 @@ def test_in_memory_fake_lists_references_without_values():
     store.put(reference, SecretStr(CANARY_NEW))
     listing = store.list_references()
     assert [item.reference for item in listing.references] == [reference]
+    assert listing.legacy == ()
     assert_secret_absent(CANARY_NEW, repr(listing))
 
 
-@pytest.mark.parametrize("target", [
-    None, 42, "", "GTA6MediaStudio:ai:v1", "GTA6MediaStudio:ai:v1:gemini",
-    "GTA6MediaStudio:ai:v1:gemini:" + "0" * 31,
-    "GTA6MediaStudio:ai:v1:gemini:" + "z" * 32,
-    "GTA6MediaStudio:ai:v1:gemini:" + "A" * 32,                      # not the canonical lowercase hex
-    "GTA6MediaStudio:ai:v1:gemini:" + "a" * 32 + ":extra",
-    "GTA6MediaStudio:ai:v1:Gemini:" + "a" * 32,                      # invalid provider id
-    "gta6mediastudio:ai:v1:gemini:" + "a" * 32,                      # wrong case prefix
-    "GTA6MediaStudio:ai:v2:gemini:" + "a" * 32,
-    "OtherApp:ai:v1:gemini:" + "a" * 32,
+@pytest.mark.parametrize("namespace", [
+    None, 42, "", "0" * 31, "0" * 33, "A" * 32, "g" * 32, "0123456789abcdef0123456789abcde:",
 ])
-def test_parse_target_accepts_only_the_exact_format(target):
-    assert secrets.parse_target(target) is None
+def test_an_invalid_namespace_fails_closed(monkeypatch, namespace):
+    with pytest.raises(SecretStoreUnavailableError):
+        _windows_store(monkeypatch, namespace=namespace)
+    with pytest.raises(SecretStoreUnavailableError):
+        SecretReference.new("gemini").target_in(namespace)
 
 
-def test_parse_target_round_trips_a_reference():
+@pytest.mark.parametrize("suffix", [
+    "", "gemini", "gemini:" + "0" * 31, "gemini:" + "z" * 32,
+    "gemini:" + "A" * 32,                                            # not the canonical lowercase hex
+    "gemini:" + "a" * 32 + ":extra",
+    "Gemini:" + "a" * 32,                                            # invalid provider id
+])
+def test_parse_target_accepts_only_the_exact_format(suffix):
+    assert secrets.parse_target(f"GTA6MediaStudio:ai:v2:{TEST_NAMESPACE}:{suffix}", TEST_NAMESPACE) is None
+    assert secrets.parse_legacy_target(f"GTA6MediaStudio:ai:v1:{suffix}") is None
+
+
+@pytest.mark.parametrize("target", [
+    None, 42, f"gta6mediastudio:ai:v2:{TEST_NAMESPACE}:gemini:{'a' * 32}",   # wrong-case prefix
+    f"GTA6MediaStudio:ai:v2:{OTHER_NAMESPACE}:gemini:{'a' * 32}",          # another installation
+    f"GTA6MediaStudio:ai:v1:gemini:{'a' * 32}",                            # legacy is not namespaced
+    f"OtherApp:ai:v2:{TEST_NAMESPACE}:gemini:{'a' * 32}",
+])
+def test_parse_target_rejects_other_namespaces_and_formats(target):
+    assert secrets.parse_target(target, TEST_NAMESPACE) is None
+
+
+def test_parse_targets_round_trip_a_reference():
     reference = SecretReference.new("openrouter")
-    assert secrets.parse_target(reference.target_name) == reference
+    assert secrets.parse_target(reference.target_in(TEST_NAMESPACE), TEST_NAMESPACE) == reference
+    assert secrets.parse_legacy_target(reference.legacy_target_name) == reference
 
 
 def test_windows_list_references_parses_targets_and_discards_values(monkeypatch):
@@ -423,24 +384,26 @@ def test_windows_list_references_parses_targets_and_discards_values(monkeypatch)
     store.put(naive, SecretStr(CANARY_OLD))
     store.put(aware, SecretStr(CANARY_NEW))
     store.put(unknown_time, SecretStr(CANARY_NEW))
-    api.items[naive.target_name]["LastWritten"] = datetime(2026, 11, 1, 12, 0, 0)  # FILETIME is UTC
-    api.items[aware.target_name]["LastWritten"] = datetime(2026, 11, 1, 16, 0, 0,
-                                                           tzinfo=timezone(timedelta(hours=4)))
-    # A target under the prefix in the wrong format, and a non-generic credential with a valid name.
-    api.items["GTA6MediaStudio:ai:v1:gemini:not-a-uuid"] = {"TargetName": "GTA6MediaStudio:ai:v1:gemini:not-a-uuid",
-                                                            "Type": 1, "CredentialBlob": b"x\x00"}
+    api.items[naive.target_in(TEST_NAMESPACE)]["LastWritten"] = datetime(2026, 11, 1, 12, 0, 0)  # FILETIME is UTC
+    api.items[aware.target_in(TEST_NAMESPACE)]["LastWritten"] = datetime(2026, 11, 1, 16, 0, 0,
+                                                                         tzinfo=timezone(timedelta(hours=4)))
+    del api.items[unknown_time.target_in(TEST_NAMESPACE)]["LastWritten"]
+    # Malformed targets under both prefixes, a non-generic credential with a valid name, and noise.
+    bad = f"GTA6MediaStudio:ai:v2:{TEST_NAMESPACE}:gemini:not-a-uuid"
+    api.items[bad] = {"TargetName": bad, "Type": 1, "CredentialBlob": b"x\x00"}
+    api.items["GTA6MediaStudio:ai:v1:junk"] = {"TargetName": "GTA6MediaStudio:ai:v1:junk", "Type": 1}
     other = SecretReference.new("gemini")
-    api.items[other.target_name] = {"TargetName": other.target_name, "Type": 2, "CredentialBlob": b"x\x00"}
+    api.items[other.target_in(TEST_NAMESPACE)] = {"TargetName": other.target_in(TEST_NAMESPACE), "Type": 2}
     api.items["Unrelated:target"] = {"TargetName": "Unrelated:target", "Type": 1}
 
     listing = store.list_references()
-    assert api.last_filter == "GTA6MediaStudio:ai:v1:*"
+    assert api.filters == [f"GTA6MediaStudio:ai:v2:{TEST_NAMESPACE}:*", "GTA6MediaStudio:ai:v1:*"]
     found = {item.reference: item.last_written_at for item in listing.references}
     assert set(found) == {naive, aware, unknown_time}
     assert found[naive] == datetime(2026, 11, 1, 12, 0, 0, tzinfo=UTC)
     assert found[aware] == datetime(2026, 11, 1, 12, 0, 0, tzinfo=UTC)
     assert found[unknown_time] is None
-    assert listing.unrecognized == 2
+    assert listing.legacy == () and listing.unrecognized == 3
     for secret in (CANARY_OLD, CANARY_NEW):
         assert_secret_absent(secret, repr(listing))
 
@@ -448,7 +411,7 @@ def test_windows_list_references_parses_targets_and_discards_values(monkeypatch)
 def test_windows_list_references_with_no_match_is_empty(monkeypatch):
     store, _api = _windows_store(monkeypatch)
     listing = store.list_references()
-    assert listing.references == () and listing.unrecognized == 0
+    assert listing.references == () and listing.legacy == () and listing.unrecognized == 0
 
 
 def test_windows_list_references_failure_is_sanitized(monkeypatch):
@@ -458,3 +421,61 @@ def test_windows_list_references_failure_is_sanitized(monkeypatch):
         store.list_references()
     assert_secret_absent(CANARY_NEW, str(caught.value) + repr(caught.value))
     assert caught.value.__cause__ is None and caught.value.__suppress_context__
+
+
+# --------------------------------------------------------------------------- namespace isolation
+
+def _legacy_write(api: FakeWin32Cred, reference: SecretReference, value: str) -> None:
+    """A credential written by a pre-namespace version (shared v1 format)."""
+    api.items[reference.legacy_target_name] = {
+        "TargetName": reference.legacy_target_name, "Type": api.CRED_TYPE_GENERIC,
+        "CredentialBlob": value.encode("utf-16-le"), "LastWritten": None,
+    }
+
+
+def test_installations_cannot_enumerate_read_or_delete_each_others_credentials(monkeypatch):
+    api = FakeWin32Cred()  # one Windows user, two data roots
+    store_a, _ = _windows_store(monkeypatch, api, TEST_NAMESPACE)
+    store_b, _ = _windows_store(monkeypatch, api, OTHER_NAMESPACE)
+    ref_a, ref_b = SecretReference.new("gemini"), SecretReference.new("gemini")
+    store_a.put(ref_a, SecretStr(CANARY_OLD))
+    store_b.put(ref_b, SecretStr(CANARY_NEW))
+
+    assert [item.reference for item in store_a.list_references().references] == [ref_a]
+    assert [item.reference for item in store_b.list_references().references] == [ref_b]
+    assert store_a.list_references().unrecognized == 0  # B's targets are not even enumerated by A
+    assert not store_a.contains(ref_b) and not store_b.contains(ref_a)
+    with pytest.raises(SecretNotFoundError):
+        store_a.get(ref_b)
+
+    store_a.delete_owned(ref_b)
+    store_a.delete(ref_b)
+    assert_secret_matches(store_b.get(ref_b).get_secret_value(), CANARY_NEW)
+    assert len(api.items) == 2
+
+
+def test_legacy_credentials_are_read_listed_separately_and_never_deleted_by_owned_delete(monkeypatch):
+    store, api = _windows_store(monkeypatch)
+    legacy = SecretReference.new("gemini")
+    _legacy_write(api, legacy, CANARY_OLD)
+
+    assert_secret_matches(store.get(legacy).get_secret_value(), CANARY_OLD)  # a pre-namespace key keeps working
+    assert store.contains(legacy)
+    listing = store.list_references()
+    assert listing.references == ()
+    assert [item.reference for item in listing.legacy] == [legacy]
+    assert listing.legacy[0].last_written_at is None
+
+    store.delete_owned(legacy)
+    assert legacy.legacy_target_name in api.items
+    store.delete(legacy)  # explicit key removal or replacement of the configured reference
+    assert legacy.legacy_target_name not in api.items
+
+
+def test_replacing_a_legacy_key_writes_the_new_key_in_the_namespace(monkeypatch):
+    store, api = _windows_store(monkeypatch)
+    legacy = SecretReference.new("gemini")
+    _legacy_write(api, legacy, CANARY_OLD)
+    new = SecretLifecycle(store).replace(legacy, SecretStr(CANARY_NEW), activate_reference=lambda _ref: True)
+    assert set(api.items) == {new.target_in(TEST_NAMESPACE)}
+    assert_secret_matches(store.get(new).get_secret_value(), CANARY_NEW)

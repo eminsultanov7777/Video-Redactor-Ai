@@ -130,20 +130,29 @@ class ProviderCredentialsOut(_Strict):
     active: Literal["none", "present", "missing"] = Field(description=(
         "none: no API key configured. present: the configured key's credential exists in Windows Credential "
         "Manager. missing: a key is configured but its credential is gone; add the key again."))
-    unused: int = Field(description="Stored credentials of this provider that are not the configured key.")
-    unused_recent: int = Field(description=(
-        "Of unused: written in the last 10 minutes (or at an unknown time). Cleanup keeps them."))
+    active_legacy: bool = Field(description=(
+        "The configured key is stored in the shared pre-namespace format. It still works; replacing the key "
+        "stores it in this installation's namespace."))
+    unused: int = Field(description=(
+        "This installation's stored credentials of this provider that are not the configured key."))
+    unused_recent: int = Field(description="Of unused: written in the last 10 minutes. Cleanup keeps them.")
+    unused_unknown_time: int = Field(description=(
+        "Of unused: the credential store reported no usable write time. Cleanup keeps them."))
+    unused_cleanable: int = Field(description="Of unused: what an explicit cleanup would delete now.")
     oldest_unused_written_at: datetime | None
 
 
 class CredentialReportOut(_Strict):
-    """Counts and timestamps only: never a credential value, target name or reference."""
+    """Counts and timestamps only: never a credential value, target name, namespace or reference."""
 
     providers: list[ProviderCredentialsOut]
     unregistered_provider: int = Field(description=(
-        "Credentials of provider IDs this installation does not register. Reported, never deleted."))
+        "This installation's credentials of provider IDs it does not register. Reported, never deleted."))
+    legacy_uncertain: int = Field(description=(
+        "Credentials in the shared pre-namespace format that are not this installation's configured key. "
+        "Another installation may own them: reported, never deleted."))
     unrecognized: int = Field(description=(
-        "Credentials under this application's prefix in an unexpected format. Reported, never deleted."))
+        "Credentials under this application's prefixes in an unexpected format. Reported, never deleted."))
     checked_at: datetime
 
 
@@ -310,8 +319,8 @@ def credential_report(request: Request, response: Response) -> CredentialReportO
     report = _call(_admin(request).credential_report)
     return CredentialReportOut(
         providers=[ProviderCredentialsOut(**vars(item)) for item in report.providers],
-        unregistered_provider=report.unregistered_provider, unrecognized=report.unrecognized,
-        checked_at=report.checked_at,
+        unregistered_provider=report.unregistered_provider, legacy_uncertain=report.legacy_uncertain,
+        unrecognized=report.unrecognized, checked_at=report.checked_at,
     )
 
 
@@ -319,8 +328,9 @@ def credential_report(request: Request, response: Response) -> CredentialReportO
 def cleanup_credentials(request: Request, response: Response, body: CredentialCleanupIn) -> ProviderTestOut:
     """Queue an ``ai.credential_cleanup`` job for one provider; poll ``status_url``.
 
-    Deletes only that provider's unused credentials written more than 10 minutes ago; the configured
-    key is never deleted. Requires ``confirm: true``.
+    Deletes only that provider's unused credentials in this installation's namespace written more than
+    10 minutes ago. The configured key, legacy shared-format credentials and other installations'
+    credentials are never deleted. Requires ``confirm: true``.
     """
     _no_store(response)
     _call(_admin(request).ensure_cleanable, body.provider_id)

@@ -3,6 +3,20 @@
 The production implementation is explicitly Windows Credential Manager via
 ``pywin32.win32cred``. There is no alternate backend or plaintext fallback.
 SQLite is deliberately absent from this module.
+
+Credential target names (Batch 8.4 hardening):
+
+* ``GTA6MediaStudio:ai:v2:{namespace}:{provider}:{opaque hex}``: every credential
+  written now. ``namespace`` is this installation's credential namespace (32
+  lowercase hex characters, created once and kept in the installation's own
+  database), so installations with different data roots under the same Windows
+  user never enumerate, clean up or overwrite each other's credentials.
+* ``GTA6MediaStudio:ai:v1:{provider}:{opaque hex}``: the earlier, shared
+  format. Such credentials are still *read* (a key configured before namespaces
+  existed keeps working) and are removed only by an explicit key replacement or
+  key removal of the configured reference. Their ownership is otherwise
+  uncertain, so enumeration reports them separately and cleanup never deletes
+  them. Nothing migrates them automatically.
 """
 
 from __future__ import annotations
@@ -21,8 +35,11 @@ from pydantic import ConfigDict, SecretStr
 from app.ai.contracts import ProviderId, StrictContract
 
 APPLICATION_ID = "GTA6MediaStudio"
-TARGET_VERSION = "v1"
+TARGET_VERSION = "v2"
 TARGET_PREFIX = f"{APPLICATION_ID}:ai:{TARGET_VERSION}"
+#: Shared, pre-namespace format: read for compatibility, never written, never cleaned up.
+LEGACY_TARGET_PREFIX = f"{APPLICATION_ID}:ai:v1"
+_NAMESPACE_LENGTH = 32
 CRED_MAX_CREDENTIAL_BLOB_SIZE = 5 * 512
 _ERROR_NOT_FOUND = 1168  # ERROR_NOT_FOUND from WinError.h
 _FIXED_USERNAME = "GTA6MediaStudio"
@@ -120,10 +137,22 @@ class SecretReference(StrictContract):
     def new(cls, provider_id: ProviderId) -> "SecretReference":
         return cls(provider_id=provider_id, opaque_id=uuid4())
 
+    def target_in(self, namespace: str) -> str:
+        """This installation's target name, from validated non-secret identifiers only."""
+        return f"{TARGET_PREFIX}:{validate_namespace(namespace)}:{self.provider_id}:{self.opaque_id.hex}"
+
     @property
-    def target_name(self) -> str:
-        """Stable bounded target name from validated non-secret identifiers only."""
-        return f"{TARGET_PREFIX}:{self.provider_id}:{self.opaque_id.hex}"
+    def legacy_target_name(self) -> str:
+        """The shared pre-namespace target name (read and explicit-removal compatibility only)."""
+        return f"{LEGACY_TARGET_PREFIX}:{self.provider_id}:{self.opaque_id.hex}"
+
+
+def validate_namespace(namespace: object) -> str:
+    """Return ``namespace`` if it is exactly 32 lowercase hex characters; otherwise fail closed."""
+    if (not isinstance(namespace, str) or len(namespace) != _NAMESPACE_LENGTH
+            or any(ch not in "0123456789abcdef" for ch in namespace)):
+        raise SecretStoreUnavailableError()
+    return namespace
 
 
 @dataclass(frozen=True)
@@ -137,26 +166,43 @@ class StoredReference:
 
 @dataclass(frozen=True)
 class SecretListing:
-    """Every credential under this application's target prefix, without any credential value."""
+    """This installation's credentials and the shared legacy ones, without any credential value."""
 
+    #: Credentials in this installation's namespace. Only these can ever be cleaned up.
     references: tuple[StoredReference, ...]
-    #: Targets under the prefix that are not exactly in the ``{prefix}:{provider}:{hex}`` format or
-    #: are not Generic credentials. They are reported, never parsed further and never deleted.
+    #: Well-formed credentials in the shared legacy format. Ownership is uncertain: reported, never cleaned up.
+    legacy: tuple[StoredReference, ...]
+    #: Targets under either prefix that are not exactly in the expected format or are not Generic
+    #: credentials. They are reported, never parsed further and never deleted.
     unrecognized: int
 
 
-def parse_target(target: object) -> SecretReference | None:
-    """The reference whose ``target_name`` is exactly ``target``, or ``None``. Never raises."""
-    if not isinstance(target, str) or not target.startswith(TARGET_PREFIX + ":"):
-        return None
-    parts = target[len(TARGET_PREFIX) + 1:].split(":")
+def _parse_reference(rest: str) -> SecretReference | None:
+    parts = rest.split(":")
     if len(parts) != 2 or len(parts[1]) != 32:
         return None
     try:
-        reference = SecretReference(provider_id=parts[0], opaque_id=UUID(hex=parts[1]))
+        return SecretReference(provider_id=parts[0], opaque_id=UUID(hex=parts[1]))
     except (ValueError, TypeError):
         return None
-    return reference if reference.target_name == target else None
+
+
+def parse_target(target: object, namespace: str) -> SecretReference | None:
+    """The reference whose target in ``namespace`` is exactly ``target``, or ``None``. Never raises."""
+    prefix = f"{TARGET_PREFIX}:{namespace}:"
+    if not isinstance(target, str) or not target.startswith(prefix):
+        return None
+    reference = _parse_reference(target[len(prefix):])
+    return reference if reference is not None and reference.target_in(namespace) == target else None
+
+
+def parse_legacy_target(target: object) -> SecretReference | None:
+    """The reference whose legacy target name is exactly ``target``, or ``None``. Never raises."""
+    prefix = LEGACY_TARGET_PREFIX + ":"
+    if not isinstance(target, str) or not target.startswith(prefix):
+        return None
+    reference = _parse_reference(target[len(prefix):])
+    return reference if reference is not None and reference.legacy_target_name == target else None
 
 
 @runtime_checkable
@@ -167,7 +213,14 @@ class SecretStore(Protocol):
 
     def get(self, reference: SecretReference) -> SecretStr: ...
 
-    def delete(self, reference: SecretReference) -> None: ...
+    def delete(self, reference: SecretReference) -> None:
+        """Remove the credential of a reference this installation configured (key replacement or
+        removal): this installation's credential and a legacy one with the same reference."""
+        ...
+
+    def delete_owned(self, reference: SecretReference) -> None:
+        """Remove only this installation's namespaced credential; never a legacy one. Idempotent."""
+        ...
 
     def contains(self, reference: SecretReference) -> bool: ...
 
@@ -222,7 +275,8 @@ class WindowsCredentialManagerSecretStore:
     target name. Raw pywin32 exceptions are never propagated.
     """
 
-    def __init__(self) -> None:
+    def __init__(self, namespace: str) -> None:
+        self._namespace = validate_namespace(namespace)
         if sys.platform != "win32":
             raise SecretStoreUnavailableError()
         try:
@@ -230,15 +284,24 @@ class WindowsCredentialManagerSecretStore:
         except (ImportError, OSError):
             raise SecretStoreUnavailableError() from None
 
+    def __repr__(self) -> str:
+        return "WindowsCredentialManagerSecretStore(namespace=redacted)"
+
     @staticmethod
-    def _target(reference: SecretReference) -> str:
+    def _checked(reference: SecretReference, target: Callable[[SecretReference], str]) -> str:
         if not isinstance(reference, SecretReference):
             raise SecretStoreOperationError()
-        target = reference.target_name
-        # CRED_MAX_GENERIC_TARGET_NAME_LENGTH is 32767; this format is far below it.
-        if len(target) > 256:
+        name = target(reference)
+        # CRED_MAX_GENERIC_TARGET_NAME_LENGTH is 32767; these formats are far below it.
+        if len(name) > 256:
             raise SecretStoreOperationError()
-        return target
+        return name
+
+    def _target(self, reference: SecretReference) -> str:
+        return self._checked(reference, lambda ref: ref.target_in(self._namespace))
+
+    def _legacy_target(self, reference: SecretReference) -> str:
+        return self._checked(reference, lambda ref: ref.legacy_target_name)
 
     def put(self, reference: SecretReference, value: SecretStr) -> None:
         blob_text = _encode_secret(value)
@@ -262,7 +325,13 @@ class WindowsCredentialManagerSecretStore:
             raise SecretStoreOperationError() from None
 
     def get(self, reference: SecretReference) -> SecretStr:
-        target = self._target(reference)
+        """This installation's credential, or else a legacy one with the same reference."""
+        try:
+            return self._read(self._target(reference))
+        except SecretNotFoundError:
+            return self._read(self._legacy_target(reference))
+
+    def _read(self, target: str) -> SecretStr:
         try:
             credential = self._win32cred.CredRead(target, self._win32cred.CRED_TYPE_GENERIC, 0)
         except Exception as exc:
@@ -276,14 +345,20 @@ class WindowsCredentialManagerSecretStore:
         except (KeyError, TypeError):
             raise SecretStoreOperationError() from None
 
-    def delete(self, reference: SecretReference) -> None:
-        target = self._target(reference)
+    def _delete_target(self, target: str) -> None:
         try:
             self._win32cred.CredDelete(target, self._win32cred.CRED_TYPE_GENERIC, 0)
         except Exception as exc:
             if _error_code(exc) == _ERROR_NOT_FOUND:
                 return
             raise SecretStoreOperationError() from None
+
+    def delete(self, reference: SecretReference) -> None:
+        self._delete_target(self._target(reference))
+        self._delete_target(self._legacy_target(reference))
+
+    def delete_owned(self, reference: SecretReference) -> None:
+        self._delete_target(self._target(reference))
 
     def contains(self, reference: SecretReference) -> bool:
         try:
@@ -293,18 +368,27 @@ class WindowsCredentialManagerSecretStore:
         return True
 
     def list_references(self) -> SecretListing:
-        """Enumerate this application's targets. Credential blobs are discarded immediately."""
+        """This installation's namespace (only) and the shared legacy format. No other namespace is listed."""
+        owned, bad_owned = self._enumerate(f"{TARGET_PREFIX}:{self._namespace}:",
+                                           lambda target: parse_target(target, self._namespace))
+        legacy, bad_legacy = self._enumerate(f"{LEGACY_TARGET_PREFIX}:", parse_legacy_target)
+        return SecretListing(references=owned, legacy=legacy, unrecognized=bad_owned + bad_legacy)
+
+    def _enumerate(
+        self, prefix: str, parse: Callable[[object], SecretReference | None],
+    ) -> tuple[tuple[StoredReference, ...], int]:
+        """Credentials whose target starts with ``prefix``. Credential blobs are discarded immediately."""
         try:
-            credentials = self._win32cred.CredEnumerate(f"{TARGET_PREFIX}:*", 0)
+            credentials = self._win32cred.CredEnumerate(f"{prefix}*", 0)
         except Exception as exc:
             if _error_code(exc) == _ERROR_NOT_FOUND:  # no credential matches the filter
-                return SecretListing(references=(), unrecognized=0)
+                return (), 0
             raise SecretStoreOperationError() from None
         found: dict[SecretReference, StoredReference] = {}
         unrecognized = 0
         try:
             for credential in credentials or ():
-                reference = parse_target(credential.get("TargetName"))
+                reference = parse(credential.get("TargetName"))
                 if reference is None or credential.get("Type") != self._win32cred.CRED_TYPE_GENERIC:
                     unrecognized += 1
                     continue
@@ -313,7 +397,7 @@ class WindowsCredentialManagerSecretStore:
             raise SecretStoreOperationError() from None
         finally:
             del credentials  # drop the enumerated blobs as soon as possible
-        return SecretListing(references=tuple(found.values()), unrecognized=unrecognized)
+        return tuple(found.values()), unrecognized
 
 
 def _utc_or_none(value: object) -> datetime | None:
@@ -329,9 +413,9 @@ def _utc_or_none(value: object) -> datetime | None:
         return None
 
 
-def create_secret_store() -> SecretStore:
-    """Create the one explicitly supported production backend, or fail closed."""
-    return WindowsCredentialManagerSecretStore()
+def create_secret_store(namespace: str) -> SecretStore:
+    """Create the one explicitly supported production backend for this installation, or fail closed."""
+    return WindowsCredentialManagerSecretStore(namespace)
 
 
 class SecretLifecycle:

@@ -5,6 +5,7 @@ from __future__ import annotations
 import hmac
 import os
 import sys
+from uuid import uuid4
 
 import pytest
 from pydantic import SecretStr
@@ -25,7 +26,8 @@ pytestmark = pytest.mark.skipif(
 def test_real_windows_credential_manager_round_trip_replace_and_delete():
     import win32cred
 
-    store = WindowsCredentialManagerSecretStore()
+    namespace = uuid4().hex  # a throwaway installation namespace
+    store = WindowsCredentialManagerSecretStore(namespace)
     lifecycle = SecretLifecycle(store)
     first = SecretStr("throwaway-wincred-first-" + os.urandom(16).hex())
     replacement = SecretStr("throwaway-wincred-replacement-" + os.urandom(16).hex())
@@ -46,7 +48,7 @@ def test_real_windows_credential_manager_round_trip_replace_and_delete():
         if not hmac.compare_digest(fetched, first.get_secret_value()):
             raise AssertionError("Windows credential round trip failed")
         assert store.contains(old_reference)
-        actual = win32cred.CredRead(old_reference.target_name, win32cred.CRED_TYPE_GENERIC, 0)
+        actual = win32cred.CredRead(old_reference.target_in(namespace), win32cred.CRED_TYPE_GENERIC, 0)
         if actual["Type"] != win32cred.CRED_TYPE_GENERIC:
             raise AssertionError("Windows credential type was not Generic")
         if actual["Persist"] != win32cred.CRED_PERSIST_LOCAL_MACHINE:
@@ -75,7 +77,8 @@ def test_real_windows_credential_manager_lists_throwaway_references():
     """Enumeration finds exactly the throwaway targets written here, with a UTC write time and no value."""
     from datetime import UTC, datetime, timedelta
 
-    store = WindowsCredentialManagerSecretStore()
+    store = WindowsCredentialManagerSecretStore(uuid4().hex)  # a throwaway installation namespace
+    other = WindowsCredentialManagerSecretStore(uuid4().hex)
     value = "throwaway-wincred-enumerate-" + os.urandom(16).hex()
     references = [SecretReference.new("gemini"), SecretReference.new("openrouter")]
     created: set[SecretReference] = set()
@@ -87,7 +90,10 @@ def test_real_windows_credential_manager_lists_throwaway_references():
             created.add(reference)
         listing = store.list_references()
         found = {item.reference: item.last_written_at for item in listing.references}
-        assert set(references) <= set(found)
+        assert set(found) == set(references)  # only this throwaway namespace is listed
+        assert not other.list_references().references  # another namespace sees none of them
+        other.delete_owned(references[0])
+        assert store.contains(references[0])
         now = datetime.now(UTC)
         for reference in references:
             written = found[reference]
