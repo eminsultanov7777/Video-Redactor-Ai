@@ -21,3 +21,10 @@ storage/
 
 # Local host report scratch data
 .host-report.tmp
+
+# Frontend
+node_modules/
+frontend/dist/
+
+# Generated OpenAPI document (types are generated into frontend/src/api)
+backend/openapi.json
