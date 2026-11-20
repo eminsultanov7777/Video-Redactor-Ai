@@ -6,8 +6,8 @@ section per sub-batch. **M2 is not released:** 8.4–8.6 are still open.
 | Sub-batch | Status | Commit |
 |---|---|---|
 | 8.1 Provider-test cancellation race | Done | `3b932607e3fee63e54e0a0b28683108c68bc27a9` |
-| 8.2 Gemini model availability check | Done (independent audit pending follow-up, see 8.3 notes) | `29effbe7e5b5fdbb8804ae9e0df45377d679d0af` |
-| 8.3 OpenRouter availability | Resolved as a documented limitation; no check implemented | the commit that adds section 8.3 (SHA given in the delivery message) |
+| 8.2 Gemini model availability check | Done; audit findings M1/M2 remediated (see the remediation section) | `29effbe7e5b5fdbb8804ae9e0df45377d679d0af`, remediation in the commit that adds that section |
+| 8.3 OpenRouter availability | Resolved as a documented limitation; no check implemented | `57a11b95fe4c70d5641bfeb1e13b910a84c6b1ec` |
 | 8.4 Credential cleanup | Not started | — |
 | 8.5 Frontend | Not started | — |
 | 8.6 Release gate | Not started | — |
@@ -219,10 +219,95 @@ FINDINGS":
 * **L1:** the version-suffix name match is loose; `baseModelId` is not checked.
 * **L2:** a succeeded ledger row can sit on a cancelled job (the probe did complete).
 
-These are outside 8.3's scope and are left for a separate, narrowly scoped follow-up.
+These were outside 8.3's scope. M1 and M2 were remediated afterwards (next section); L1 and L2 remain open.
 
 ### Tests
 
 * `tests/ai/test_model_check.py`: **38 passed**.
 * Focused regressions: `tests/ai`, `test_jobs_api.py`, `test_api_security.py`, `test_ai_schema.py`,
   `test_ai_migration_0004.py` and `test_db_baseline.py` (results are in the delivery message).
+
+## 8.2 audit remediation (findings M1 and M2)
+
+**Starting commit:** `57a11b95fe4c70d5641bfeb1e13b910a84c6b1ec`. **Source:**
+`docs/roadmap/CODEX_M2_BATCH_8_2_AUDIT.md` (verdict PASS WITH FINDINGS; the file is not committed here).
+**Ordering note:** the request was to remediate before 8.3. 8.3 had already been pushed as a documentation-only
+limitation that changed no application code, so this remediation is applied on top of it.
+
+### M1 — `available` must not imply generation access
+
+* The state machine is unchanged: `unknown` → (explicit metadata check) → `available` / `unavailable`;
+  inconclusive leaves the value; a key change resets to `unknown`. Generation still requires `available`.
+* The meaning is now stated accurately everywhere:
+  * `ModelAvailability` docstring (`contracts.py`) and the Gemini `check_model` docstring;
+  * `ModelOut.availability` and `DefaultModelOut.usable` OpenAPI descriptions (`api/ai.py`; types regenerated);
+  * the `DefaultModel.usable` comment (`admin.py`).
+* UI labels (`frontend/src/pages/ai/ModelsPage.tsx`):
+  * `available` → "Listed by provider metadata";
+  * `unavailable` → "Not found by provider";
+  * the default model's usable state, previously "Ready for generation", is now "Metadata confirmed", with
+    the note that generation access, quota and tier are only known when a request is made;
+  * the catalog intro explains the same.
+* No generation request was added. Quota, free-tier eligibility and generation access are not claimed.
+
+### M2 — distinguish model-not-found 404 from a generic 404
+
+* **Documented structure:** Google's API errors reference shows `{"error": {"code": "<snake_case>", "message": ...}}`
+  and lists `model_not_found` ("The specified model was not found") separately from the generic `not_found`
+  ("Verify the resource path and parameters"). That reference is framed around the Interactions API; no
+  404 body for `models.get` is documented.
+* **Implementation** (`gemini.py`): for `models.get` only, a 404 body is read with the existing bounded,
+  enum-token-only parser (`error.code` / `error.status` strings and `error.details[].reason`; the message
+  text is never used).
+  * `unavailable` only if a token is `model_not_found` or `MODEL_NOT_FOUND`.
+  * Otherwise the result is inconclusive (`configuration` category). This covers generic `not_found` /
+    `NOT_FOUND`, messages that merely say "not found", lookalike tokens, a non-object `error`, HTML,
+    empty and oversized bodies. The previous availability is preserved.
+* **Consequence (documented honestly):** if Gemini's v1beta `models.get` returns only the generic
+  `NOT_FOUND` for unknown models, those models now stay at their previous value instead of becoming
+  `unavailable`. That is the conservative outcome the audit asked for.
+
+### Protections kept
+
+These are unchanged and still covered by the existing tests:
+
+* the M1 JobRunner, with one attempt, no retry and no automatic or background checks;
+* the transactional cancellation and key-replacement guards;
+* one ledger row per outbound attempt; the generic-404 test asserts one `failed` / `configuration` row
+  with NULL tokens, cost and currency;
+* the SecretStore handling, OpenRouter's privacy preferences and the `no_real_network` fixture.
+
+### Files
+
+`backend/app/ai/adapters/gemini.py`, `backend/app/ai/contracts.py`, `backend/app/api/ai.py`,
+`backend/app/ai/admin.py`, `backend/tests/ai/test_model_check.py`, `frontend/src/pages/ai/ModelsPage.tsx`,
+`frontend/src/pages/ai/ai.test.tsx`, `frontend/src/api/schema.d.ts` (regenerated), and the docs (spec,
+plan, this report).
+
+### Tests
+
+* **New backend tests:**
+  * three explicit model-not-found 404 body shapes, which give `unavailable`;
+  * nine generic, ambiguous or malformed 404 bodies, which are inconclusive, with no raw text in errors
+    and no exception chain;
+  * a job-level test: a generic 404 keeps a previous `available`, writes one NULL-usage ledger row, and
+    no raw body reaches the database or logs.
+* **New frontend test:** the labels do not claim generation access.
+* `tests/ai/test_model_check.py`: **51 passed**.
+* Full `scripts/check.ps1`: **all checks passed**. Backend 608 passed, 7 skipped (the opt-in Windows
+  Credential Manager and Job Object tests, and one symlink test that needs privileges). The API contract
+  is current. The frontend type check and lint passed, and 35 frontend tests passed.
+
+### Remaining limitations
+
+* **L1:** the name check accepts any `models/{code}-…` suffix; `baseModelId` is not checked.
+* **L2:** a `succeeded` ledger row can sit on a cancelled job if the cancel lands after the response.
+  This is intended (the ledger records the real HTTP attempt), but it is not yet asserted by a test.
+* Whether Gemini `models.get` ever returns `model_not_found` is undocumented and cannot be verified without
+  live calls. Unknown models may therefore never become `unavailable`.
+* Whether `models.get` is billed or has its own quota is not documented.
+* The broader UI copy for model checks (8.5), credential cleanup (8.4) and the release gate (8.6) are open.
+
+No real or paid provider calls were made (the research read Google documentation pages only). The three
+`.patch` files were preserved, `main` was not modified, and the untracked `docs/research/` and Codex audit
+files were not committed.

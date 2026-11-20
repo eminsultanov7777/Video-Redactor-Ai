@@ -84,6 +84,10 @@ _FINISH_REASONS = {
     "IMAGE_RECITATION": FinishReason.SAFETY,
 }
 _AUTH_TOKENS = {"UNAUTHENTICATED", "API_KEY_INVALID", "API_KEY_EXPIRED", "authentication"}
+#: Only an explicit model-not-found token makes a 404 a definite "unavailable" (M2 Batch 8.2 audit,
+#: finding M2). Google documents ``model_not_found`` separately from the generic ``not_found``
+#: ("verify the resource path"); a generic, ambiguous, malformed or empty 404 body is inconclusive.
+_MODEL_NOT_FOUND_TOKENS = {"model_not_found", "MODEL_NOT_FOUND"}
 
 
 def _error(category: ProviderErrorCategory, *, request_id: str | None = None, retryable: bool = False,
@@ -144,10 +148,12 @@ class GeminiAdapter:
     async def check_model(self, model: ModelInfo, *, credential: SecretStr, timeout_seconds: float) -> ModelAvailability:
         """Read one model's metadata with ``models.get``; no prompt, no generation.
 
-        Available only if Google returns the model (``name`` is ``models/{code}``, optionally
-        with a version suffix) and lists ``generateContent`` among its supported methods. A 404
-        is a definite "not available to this key"; every other failure is inconclusive and
-        raises :class:`ProviderError`. Curated limits are never rewritten from the response.
+        ``available`` only if Google returns the model (``name`` is ``models/{code}``, optionally
+        with a version suffix) and lists ``generateContent`` among its supported methods. This is
+        **metadata-confirmed** availability: it does not prove that this key or project may
+        generate, nor quota or tier. ``unavailable`` only for a 404 whose error body carries an
+        explicit model-not-found code; a generic or unrecognised 404 and every other failure are
+        inconclusive and raise :class:`ProviderError`. Curated limits are never rewritten.
         """
         timeout_seconds = self._timeout(timeout_seconds)
         code = self._model_code(model)
@@ -260,7 +266,11 @@ class GeminiAdapter:
     ) -> tuple[int, httpx.Headers, Any]:
         status = response.status_code
         if status == 404 and not_found_is_answer:
-            return status, response.headers, None  # body is not read or used
+            # Bounded read of fixed enum-like tokens only; the error text is never used or surfaced.
+            if await self._error_tokens(response) & _MODEL_NOT_FOUND_TOKENS:
+                return status, response.headers, None
+            # Generic not_found (path, API version, resource) or an unrecognised body: inconclusive.
+            raise _error(ProviderErrorCategory.CONFIGURATION)
         if 200 <= status < 300:
             raw = await self._read(response, MAX_RESPONSE_BYTES)
             try:

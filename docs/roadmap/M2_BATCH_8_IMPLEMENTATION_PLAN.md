@@ -205,6 +205,12 @@ model. (2) The adapter capability is an optional `ModelAvailabilityChecker` prot
 Verified against Google's API reference (`GET /v1beta/models/{model}`, `name` = `models/{model}`,
 `supportedGenerationMethods` such as `generateContent`); the reference states nothing about billing or 404s.
 
+**Audit remediation (Codex 8.2 audit, findings M1 and M2):** `available` is now described everywhere
+(API field descriptions, contract docstring, UI labels "Listed by provider metadata" / "Metadata confirmed")
+as metadata-confirmed, not generation access. A 404 is `unavailable` only with an explicit model-not-found
+code; a generic, ambiguous or malformed 404 is inconclusive and leaves the stored state unchanged. Low
+findings L1 (loose version-suffix name match) and L2 (succeeded ledger row on a cancelled job) remain open.
+
 ### 8.3 OpenRouter model availability (blocker if verifiable)
 
 **Difference from Gemini:** OpenRouter's model list is a public catalog; listing a model does not prove that

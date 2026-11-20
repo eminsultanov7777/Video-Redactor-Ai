@@ -4,8 +4,8 @@ import { formatTime } from "../JobsTable";
 import { formatLimit } from "./format";
 
 const AVAILABILITY: Record<AiModel["availability"], { label: string; tone: string }> = {
-  available: { label: "Available", tone: "ok" },
-  unavailable: { label: "Unavailable", tone: "bad" },
+  available: { label: "Listed by provider metadata", tone: "ok" },
+  unavailable: { label: "Not found by provider", tone: "bad" },
   unknown: { label: "Availability unknown", tone: "warn" },
 };
 
@@ -37,7 +37,13 @@ function DefaultModelCard({ models }: { models: AiModel[] }) {
           </p>
           <p className="muted">Selected {formatTime(data.updated_at)}</p>
           {data.usable ? (
-            <span className="badge badge-ok">Ready for generation</span>
+            <p>
+              <span className="badge badge-ok">Metadata confirmed</span>{" "}
+              <span className="muted">
+                The provider lists this model for text generation. Whether this key may generate, and its quota or
+                tier, is only known when a request is made.
+              </span>
+            </p>
           ) : (
             <p className="warning">
               Not usable for generation yet: the provider or model is disabled, or the model's availability has not
@@ -66,7 +72,8 @@ export function ModelsPage() {
       <h2>Curated models</h2>
       <p className="muted">
         A maintained list of verified models. Models are registered with unknown availability when their provider
-        is enabled; nothing here checks or claims that a model is available. Prices are not included.
+        is enabled. "Listed by provider metadata" means the provider's model metadata lists the model for text
+        generation; it does not confirm generation access, quota or free-tier eligibility. Prices are not included.
       </p>
       {select.error && <p className="error">The default could not be changed: {select.error.message}</p>}
       {models.data.length === 0 ? (

@@ -417,7 +417,10 @@ export interface components {
             provider_id: string | null;
             /** Updated At */
             updated_at: string | null;
-            /** Usable */
+            /**
+             * Usable
+             * @description The gateway will attempt generation with this model: provider and model enabled and availability metadata-confirmed. It does not guarantee the provider accepts the request.
+             */
             usable: boolean;
         };
         /** DiagnosticsOut */
@@ -634,6 +637,7 @@ export interface components {
             enabled: boolean;
             /**
              * Availability
+             * @description available: provider metadata lists the model for text generation (metadata-confirmed; generation access, quota and tier are not verified). unavailable: the provider reported the model as not found. unknown: not checked, inconclusive, or reset by a key change.
              * @enum {string}
              */
             availability: "available" | "unavailable" | "unknown";

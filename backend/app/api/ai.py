@@ -82,7 +82,10 @@ class ModelOut(_Strict):
     registered: bool
     curated: bool
     enabled: bool
-    availability: Literal["available", "unavailable", "unknown"]
+    availability: Literal["available", "unavailable", "unknown"] = Field(description=(
+        "available: provider metadata lists the model for text generation (metadata-confirmed; "
+        "generation access, quota and tier are not verified). unavailable: the provider reported the "
+        "model as not found. unknown: not checked, inconclusive, or reset by a key change."))
     context_window_tokens: int | None
     max_output_tokens: int | None
     #: ``free`` or ``paid`` as listed by the provider when the catalog was verified; informational.
@@ -105,7 +108,9 @@ class DefaultModelOut(_Strict):
     model_id: str | None
     provider_id: str | None
     updated_at: datetime | None
-    usable: bool
+    usable: bool = Field(description=(
+        "The gateway will attempt generation with this model: provider and model enabled and availability "
+        "metadata-confirmed. It does not guarantee the provider accepts the request."))
 
 
 class ProviderTestIn(_Strict):

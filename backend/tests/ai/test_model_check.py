@@ -64,7 +64,10 @@ class MetadataProvider(Provider):
             if self.behaviour == "timeout":
                 raise httpx.ReadTimeout("timed out", request=request)
             if self.behaviour == "missing":
-                return httpx.Response(404, json={"error": {"code": 404, "status": "NOT_FOUND"}})
+                return httpx.Response(404, json={"error": {"code": "model_not_found", "message": RAW_BODY_CANARY}})
+            if self.behaviour == "generic_404":
+                return httpx.Response(404, json={"error": {"code": 404, "status": "NOT_FOUND",
+                                                           "message": RAW_BODY_CANARY}})
             if self.behaviour == "unauthorized":
                 return httpx.Response(401, json={"error": {"message": RAW_BODY_CANARY}})
             if self.behaviour == "garbage":
@@ -131,10 +134,38 @@ async def test_a_versioned_name_is_the_same_model():
     assert (await check(httpx.Response(200, json=body)))[0].available is True
 
 
-async def test_a_model_without_generate_content_or_not_found_is_unavailable():
+async def test_a_model_without_generate_content_is_unavailable():
     body = {"name": f"models/{FLASH}", "supportedGenerationMethods": ["embedContent"]}
     assert (await check(httpx.Response(200, json=body)))[0].available is False
-    assert (await check(httpx.Response(404, json={"error": {"message": RAW_BODY_CANARY}})))[0].available is False
+
+
+@pytest.mark.parametrize("body", [
+    {"error": {"code": "model_not_found", "message": RAW_BODY_CANARY}},
+    {"error": {"code": 404, "status": "MODEL_NOT_FOUND"}},
+    {"error": {"code": 404, "status": "NOT_FOUND", "details": [{"reason": "MODEL_NOT_FOUND"}]}},
+])
+async def test_an_explicit_model_not_found_404_is_unavailable(body):
+    result, recorder = await check(httpx.Response(404, json=body))
+    assert result == ModelAvailability(model_id=FLASH, available=False)
+    assert len(recorder.requests) == 1
+
+
+@pytest.mark.parametrize("response", [
+    httpx.Response(404, json={"error": {"code": "not_found", "message": "Verify the resource path"}}),
+    httpx.Response(404, json={"error": {"code": 404, "status": "NOT_FOUND", "message": RAW_BODY_CANARY}}),
+    httpx.Response(404, json={"error": {"code": 404, "message": f"models/{FLASH} is not found"}}),
+    httpx.Response(404, json={"error": {"code": "MODEL_NOT_FOUND_ISH"}}),
+    httpx.Response(404, json={"error": "model_not_found"}),
+    httpx.Response(404, json=["model_not_found"]),
+    httpx.Response(404, content=b"<html>Not Found</html>"),
+    httpx.Response(404, content=b""),
+    httpx.Response(404, content=b"{" + b"x" * (64 * 1024)),
+])
+async def test_a_generic_ambiguous_or_malformed_404_is_inconclusive(response):
+    with pytest.raises(ProviderError) as caught:
+        await check(response)
+    assert caught.value.category is ProviderErrorCategory.CONFIGURATION
+    assert RAW_BODY_CANARY not in str(caught.value) and caught.value.__cause__ is None
 
 
 @pytest.mark.parametrize("response", [
@@ -214,6 +245,20 @@ def test_a_provider_connectivity_test_never_changes_model_availability(app_clien
     job_id = client.post("/api/v1/ai/providers/gemini/test", json={}).json()["job_id"]
     run_worker(app, settings, provider, store, lambda: job_status(app, job_id) == "succeeded")
     assert db_rows(app, "SELECT DISTINCT availability FROM ai_models") == [("unknown",)]
+
+
+def test_a_generic_404_keeps_the_previous_availability(app_client, settings, provider, store):
+    app, client = app_client
+    configure(client)
+    _set_available(app)
+    provider.behaviour = "generic_404"
+    job_id = start_check(client)
+    run_worker(app, settings, provider, store, lambda: job_status(app, job_id) == "failed")
+    assert "model check failed (configuration)" in client.get(f"/api/v1/jobs/{job_id}").json()["error"]
+    assert model_row(app) == ("available", "2026-11-20T00:00:00.000000Z")
+    assert ledger(app)[0][3:5] == ("failed", "configuration")  # still one ledger row, NULL usage/cost
+    assert ledger(app)[0][5:12] == (None, None, None, "unavailable", None, None, "unavailable")
+    assert RAW_BODY_CANARY not in everything_text(app) + client.get(f"/api/v1/jobs/{job_id}/logs").text
 
 
 def test_a_missing_model_is_marked_unavailable(app_client, settings, provider, store):

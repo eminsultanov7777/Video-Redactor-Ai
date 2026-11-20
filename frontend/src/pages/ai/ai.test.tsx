@@ -349,7 +349,20 @@ describe("models and default", () => {
     fireEvent.click(await screen.findByRole("button", { name: "Set as default" }));
     expect(await screen.findByText(/Not usable for generation yet/)).toBeTruthy();
     expect(api.calls.find((c) => c.method === "PUT")!.body).toEqual({ model_id: "gemini-3.8-flash" });
-    expect(screen.queryByText("Ready for generation")).toBeNull();
+    expect(screen.queryByText("Metadata confirmed")).toBeNull();
+  });
+
+  it("labels metadata availability without claiming generation access", async () => {
+    api.route("GET", "/api/v1/ai/models", () => [model({ availability: "available", is_default: true })]);
+    api.route("GET", "/api/v1/ai/default-model", () => ({
+      model_id: "gemini-3.8-flash", provider_id: "gemini", updated_at: "2026-11-21T12:00:00Z", usable: true,
+    }));
+    renderAt("/providers/models");
+    expect(await screen.findByText("Listed by provider metadata")).toBeTruthy();
+    expect(await screen.findByText("Metadata confirmed")).toBeTruthy();
+    expect(screen.getByText(/only known when a request is made/)).toBeTruthy();
+    expect(screen.queryByText(/Ready for generation/)).toBeNull();
+    expect(document.body.textContent).not.toMatch(/generation (is )?(confirmed|verified)/i);
   });
 
   it("shows the backend's refusal of a default", async () => {

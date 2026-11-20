@@ -125,7 +125,8 @@ class DefaultModel:
     model_id: str | None
     provider_id: str | None
     updated_at: datetime | None
-    #: Provider and model enabled and availability "available": generation would be attempted.
+    #: Provider and model enabled and availability "available" (metadata-confirmed): the gateway
+    #: would attempt generation. The provider may still refuse it (access, quota, tier).
     usable: bool
 
 

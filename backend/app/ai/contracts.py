@@ -181,8 +181,9 @@ class ProviderHealth(StrictContract):
 class ModelAvailability(StrictContract):
     """A definite answer from provider model metadata; inconclusive checks raise ``ProviderError``.
 
-    ``available`` means the provider's metadata, read with this key, lists the model for text
-    generation. It does not mean the model is free, within quota or on a given privacy tier.
+    ``available`` is metadata-confirmed: the provider's metadata, read with this key, lists the
+    model for text generation. It does not confirm that this key or project may generate, nor
+    quota, free-tier eligibility or privacy tier; a generation request can still be refused.
     """
 
     model_id: ModelId
