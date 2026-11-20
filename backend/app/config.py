@@ -10,7 +10,7 @@ from __future__ import annotations
 import os
 from pathlib import Path
 
-from pydantic import Field, field_validator
+from pydantic import Field, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 #: The API only ever binds to loopback; this is not configurable.
@@ -35,6 +35,14 @@ class Settings(BaseSettings):
     dev_origins: tuple[str, ...] = ("http://127.0.0.1:5173", "http://localhost:5173")
     worker_heartbeat_seconds: float = Field(default=5.0, gt=0, le=60)
     worker_offline_after_seconds: float = Field(default=15.0, gt=0, le=600)
+    #: Concurrent media/disk-heavy jobs (FFmpeg, transcription, backups).
+    worker_heavy_slots: int = Field(default=1, ge=1, le=4)
+    #: Concurrent light jobs (AI calls, metadata, I/O).
+    worker_light_slots: int = Field(default=2, ge=1, le=16)
+    job_lease_seconds: float = Field(default=60.0, ge=1, le=3600)
+    job_heartbeat_seconds: float = Field(default=15.0, gt=0, le=600)
+    #: Enables the demo.steps job type (development and tests only).
+    enable_demo_jobs: bool = False
 
     @field_validator("data_root")
     @classmethod
@@ -45,6 +53,12 @@ class Settings(BaseSettings):
         if str(value).startswith(("\\\\", "//")):
             raise ValueError("STUDIO_DATA_ROOT cannot be a network (UNC) path")
         return value
+
+    @model_validator(mode="after")
+    def _heartbeat_inside_lease(self) -> "Settings":
+        if self.job_heartbeat_seconds * 2 > self.job_lease_seconds:
+            raise ValueError("STUDIO_JOB_HEARTBEAT_SECONDS must be at most half of STUDIO_JOB_LEASE_SECONDS")
+        return self
 
     @property
     def api_origin(self) -> str:

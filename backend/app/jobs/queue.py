@@ -233,6 +233,19 @@ class JobQueue:
                 self._log(session, job_id, level, message)
         return updated == 1
 
+    def release_lease(self, job_id: str, worker_id: str) -> bool:
+        """Graceful worker shutdown: expire the lease now so the restart rule handles the job at once."""
+        now = self.clock()
+        with self.database.write() as session:
+            updated = session.execute(
+                update(Job)
+                .where(Job.id == job_id, Job.status == JobStatus.RUNNING.value, Job.lease_owner == worker_id)
+                .values(lease_expires_at=now - timedelta(microseconds=1))
+            ).rowcount
+            if updated == 1:
+                self._log(session, job_id, LogLevel.WARNING, f"worker {worker_id} stopped while the job was running")
+        return updated == 1
+
     def recover_expired(self) -> list[Recovery]:
         """Apply the restart rule to every running job whose lease has expired."""
         now = self.clock()
