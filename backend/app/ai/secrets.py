@@ -1,0 +1,343 @@
+"""Fail-closed local secret storage for AI provider credentials.
+
+The production implementation is explicitly Windows Credential Manager via
+``pywin32.win32cred``. There is no alternate backend or plaintext fallback.
+SQLite is deliberately absent from this module.
+"""
+
+from __future__ import annotations
+
+import importlib
+import sys
+from collections.abc import Callable
+from enum import StrEnum
+from typing import Protocol, runtime_checkable
+from uuid import UUID, uuid4
+
+from pydantic import ConfigDict, SecretStr
+
+from app.ai.contracts import ProviderId, StrictContract
+
+APPLICATION_ID = "GTA6MediaStudio"
+TARGET_VERSION = "v1"
+TARGET_PREFIX = f"{APPLICATION_ID}:ai:{TARGET_VERSION}"
+CRED_MAX_CREDENTIAL_BLOB_SIZE = 5 * 512
+_ERROR_NOT_FOUND = 1168  # ERROR_NOT_FOUND from WinError.h
+_FIXED_USERNAME = "GTA6MediaStudio"
+_FIXED_COMMENT = "GTA VI Media Studio provider credential"
+
+
+class SecretStoreError(Exception):
+    """Base for safe, value-free secret-storage errors."""
+
+    public_message = "Secure credential storage operation failed."
+
+    def __init__(self) -> None:
+        super().__init__(self.public_message)
+
+
+class SecretStoreUnavailableError(SecretStoreError):
+    """The approved OS credential store cannot be used on this host."""
+
+    public_message = "Windows Credential Manager is unavailable on this platform or could not be loaded."
+
+
+class SecretStoreOperationError(SecretStoreError):
+    """An OS credential operation failed; the backend detail is suppressed."""
+
+
+class SecretNotFoundError(SecretStoreError):
+    """A reference has no matching credential in the selected store."""
+
+    public_message = "Credential reference was not found."
+
+
+class SecretSizeError(SecretStoreError):
+    """A credential is empty, invalid UTF-16LE text, or exceeds the OS blob limit."""
+
+    public_message = "Credential value is invalid or exceeds the secure store limit."
+
+
+class SecretReplacementError(SecretStoreError):
+    """Reference activation failed and the original credential was preserved."""
+
+    public_message = "Replacement was not activated; the previous credential is unchanged."
+
+
+class SecretCleanupState(StrEnum):
+    ACTIVATION_UNCERTAIN = "activation_uncertain"
+    DECLINED_REPLACEMENT = "declined_replacement"
+    OLD_CREDENTIAL = "old_credential"
+
+
+class SecretCleanupPendingError(SecretStoreError):
+    """A credential cleanup failed; references identify safe recovery state."""
+
+    def __init__(
+        self,
+        state: SecretCleanupState,
+        *,
+        active_reference: "SecretReference | None" = None,
+        stale_reference: "SecretReference | None" = None,
+        orphan_reference: "SecretReference | None" = None,
+        previous_reference: "SecretReference | None" = None,
+    ) -> None:
+        self.state = SecretCleanupState(state)
+        self.active_reference = active_reference
+        self.stale_reference = stale_reference
+        self.orphan_reference = orphan_reference
+        self.previous_reference = previous_reference
+        super().__init__()
+
+    @property
+    def public_message(self) -> str:
+        return {
+            SecretCleanupState.ACTIVATION_UNCERTAIN:
+                "Credential activation outcome is uncertain; references were preserved for recovery.",
+            SecretCleanupState.DECLINED_REPLACEMENT:
+                "Replacement was not activated; an unused credential needs cleanup.",
+            SecretCleanupState.OLD_CREDENTIAL:
+                "Replacement is active; the previous credential needs cleanup.",
+        }[self.state]
+
+    def __repr__(self) -> str:
+        return "SecretCleanupPendingError(state=redacted)"
+
+
+class SecretReference(StrictContract):
+    """Non-secret locator; it contains no key material or user identity."""
+
+    model_config = ConfigDict(
+        extra="forbid", frozen=True, strict=True, hide_input_in_errors=True, validate_default=True,
+    )
+
+    provider_id: ProviderId
+    opaque_id: UUID
+
+    @classmethod
+    def new(cls, provider_id: ProviderId) -> "SecretReference":
+        return cls(provider_id=provider_id, opaque_id=uuid4())
+
+    @property
+    def target_name(self) -> str:
+        """Stable bounded target name from validated non-secret identifiers only."""
+        return f"{TARGET_PREFIX}:{self.provider_id}:{self.opaque_id.hex}"
+
+
+@runtime_checkable
+class SecretStore(Protocol):
+    """Small OS secret-store contract. The value is masked at Python boundaries."""
+
+    def put(self, reference: SecretReference, value: SecretStr) -> None: ...
+
+    def get(self, reference: SecretReference) -> SecretStr: ...
+
+    def delete(self, reference: SecretReference) -> None: ...
+
+    def contains(self, reference: SecretReference) -> bool: ...
+
+
+def _encode_secret(value: SecretStr) -> str:
+    if not isinstance(value, SecretStr):
+        raise SecretSizeError()
+    try:
+        text = value.get_secret_value()
+        encoded = text.encode("utf-16-le", errors="strict")
+    except (UnicodeEncodeError, AttributeError):
+        raise SecretSizeError() from None
+    if not encoded or "\x00" in text:
+        raise SecretSizeError()
+    if len(encoded) > CRED_MAX_CREDENTIAL_BLOB_SIZE:
+        raise SecretSizeError()
+    return text
+
+
+def _decode_secret(blob: object) -> SecretStr:
+    if not isinstance(blob, (bytes, bytearray, memoryview)):
+        raise SecretStoreOperationError()
+    raw = bytes(blob)
+    if not raw or len(raw) > CRED_MAX_CREDENTIAL_BLOB_SIZE:
+        raise SecretStoreOperationError()
+    try:
+        value = raw.decode("utf-16-le", errors="strict")
+    except UnicodeDecodeError:
+        raise SecretStoreOperationError() from None
+    if "\x00" in value:
+        raise SecretStoreOperationError()
+    return SecretStr(value)
+
+
+def _error_code(exc: BaseException) -> int | None:
+    code = getattr(exc, "winerror", None)
+    if isinstance(code, int):
+        return code
+    args = getattr(exc, "args", ())
+    return args[0] if args and isinstance(args[0], int) else None
+
+
+class WindowsCredentialManagerSecretStore:
+    """Windows Generic Credential implementation using only ``win32cred``.
+
+    PyWin32's Unicode ``CredentialBlob`` binding writes UTF-16LE bytes, which
+    are decoded the same way on read. Credentials use ``CRED_TYPE_GENERIC`` and
+    ``CRED_PERSIST_LOCAL_MACHINE`` (available across logon sessions of this
+    same Windows user on this computer). No user name or key is used in a
+    target name. Raw pywin32 exceptions are never propagated.
+    """
+
+    def __init__(self) -> None:
+        if sys.platform != "win32":
+            raise SecretStoreUnavailableError()
+        try:
+            self._win32cred = importlib.import_module("win32cred")
+        except (ImportError, OSError):
+            raise SecretStoreUnavailableError() from None
+
+    @staticmethod
+    def _target(reference: SecretReference) -> str:
+        if not isinstance(reference, SecretReference):
+            raise SecretStoreOperationError()
+        target = reference.target_name
+        # CRED_MAX_GENERIC_TARGET_NAME_LENGTH is 32767; this format is far below it.
+        if len(target) > 256:
+            raise SecretStoreOperationError()
+        return target
+
+    def put(self, reference: SecretReference, value: SecretStr) -> None:
+        blob_text = _encode_secret(value)
+        target = self._target(reference)
+        try:
+            self._win32cred.CredWrite(
+                {
+                    "Flags": 0,
+                    "Type": self._win32cred.CRED_TYPE_GENERIC,
+                    "TargetName": target,
+                    "Comment": _FIXED_COMMENT,
+                    # pywin32 expects Unicode here and stores its UTF-16LE bytes.
+                    "CredentialBlob": blob_text,
+                    "Persist": self._win32cred.CRED_PERSIST_LOCAL_MACHINE,
+                    "UserName": _FIXED_USERNAME,
+                    "Attributes": [],
+                },
+                0,
+            )
+        except Exception:
+            raise SecretStoreOperationError() from None
+
+    def get(self, reference: SecretReference) -> SecretStr:
+        target = self._target(reference)
+        try:
+            credential = self._win32cred.CredRead(target, self._win32cred.CRED_TYPE_GENERIC, 0)
+        except Exception as exc:
+            if _error_code(exc) == _ERROR_NOT_FOUND:
+                raise SecretNotFoundError() from None
+            raise SecretStoreOperationError() from None
+        if credential is None:
+            raise SecretNotFoundError()
+        try:
+            return _decode_secret(credential["CredentialBlob"])
+        except (KeyError, TypeError):
+            raise SecretStoreOperationError() from None
+
+    def delete(self, reference: SecretReference) -> None:
+        target = self._target(reference)
+        try:
+            self._win32cred.CredDelete(target, self._win32cred.CRED_TYPE_GENERIC, 0)
+        except Exception as exc:
+            if _error_code(exc) == _ERROR_NOT_FOUND:
+                return
+            raise SecretStoreOperationError() from None
+
+    def contains(self, reference: SecretReference) -> bool:
+        try:
+            self.get(reference)
+        except SecretNotFoundError:
+            return False
+        return True
+
+
+def create_secret_store() -> SecretStore:
+    """Create the one explicitly supported production backend, or fail closed."""
+    return WindowsCredentialManagerSecretStore()
+
+
+class SecretLifecycle:
+    """Create, access and replace credentials without coupling to SQLite.
+
+    Replacement writes a fresh reference before asking the caller to activate
+    that reference in its metadata transaction. If activation returns ``False``,
+    the new credential is cleaned up and the old remains active. If activation
+    raises or returns an invalid result, both credentials are preserved because
+    commit state may be ambiguous. After successful activation, failure to delete
+    the old credential is reported as cleanup-pending with both references.
+    """
+
+    def __init__(self, store: SecretStore) -> None:
+        self._store = store
+
+    def create(self, provider_id: ProviderId, value: SecretStr) -> SecretReference:
+        # Avoid CredWrite's replace-on-same-target behavior on the vanishingly
+        # unlikely event of a UUID collision; never overwrite an existing target.
+        for _attempt in range(3):
+            reference = SecretReference.new(provider_id)
+            if not self._store.contains(reference):
+                self._store.put(reference, value)
+                return reference
+        raise SecretStoreOperationError()
+
+    def get(self, reference: SecretReference) -> SecretStr:
+        return self._store.get(reference)
+
+    def contains(self, reference: SecretReference) -> bool:
+        return self._store.contains(reference)
+
+    def delete(self, reference: SecretReference) -> None:
+        self._store.delete(reference)
+
+    def replace(
+        self,
+        old_reference: SecretReference,
+        value: SecretStr,
+        *,
+        activate_reference: Callable[[SecretReference], bool],
+    ) -> SecretReference:
+        if not self._store.contains(old_reference):
+            raise SecretNotFoundError()
+
+        new_reference = self.create(old_reference.provider_id, value)
+
+        try:
+            activated = activate_reference(new_reference)
+        except Exception:
+            raise SecretCleanupPendingError(
+                SecretCleanupState.ACTIVATION_UNCERTAIN,
+                orphan_reference=new_reference,
+                previous_reference=old_reference,
+            ) from None
+
+        if activated is False:
+            try:
+                self._store.delete(new_reference)
+            except SecretStoreError:
+                raise SecretCleanupPendingError(
+                    SecretCleanupState.DECLINED_REPLACEMENT,
+                    active_reference=old_reference,
+                    orphan_reference=new_reference,
+                ) from None
+            raise SecretReplacementError()
+        if activated is not True:
+            raise SecretCleanupPendingError(
+                SecretCleanupState.ACTIVATION_UNCERTAIN,
+                orphan_reference=new_reference,
+                previous_reference=old_reference,
+            )
+
+        try:
+            self._store.delete(old_reference)
+        except SecretStoreError:
+            raise SecretCleanupPendingError(
+                SecretCleanupState.OLD_CREDENTIAL,
+                active_reference=new_reference,
+                stale_reference=old_reference,
+            ) from None
+        return new_reference
