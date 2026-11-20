@@ -1,0 +1,397 @@
+# M2 — AI Provider Gateway: Implementation Specification
+
+**Status:** Proposed implementation plan (planning only)
+**Baseline inspected:** `main` at `48d503a0c1c63ccdcc40ad2eb3ecdba047e32ec9`
+**Scope:** Local provider configuration, secret storage, model selection, gateway contracts and usage/cost ledger. No M2 runtime implementation is included in this document change.
+
+## 1. Executive summary
+
+M2 should add a small provider-independent Python service layer inside the existing FastAPI/worker application. Consumers depend on a `ModelGateway` contract, while provider adapters translate normalized requests to vendor APIs. Provider configuration and model metadata live in the existing SQLite database; provider credentials live only in an OS credential store behind a `SecretStore` interface. Gateway calls write one durable usage record per actual attempt, including estimated or provider-reported usage and the price snapshot used for accounting.
+
+The gateway does not own scheduling, retries across jobs, or a new event/queue system. Long-running or user-visible generation happens inside the existing M1 worker and uses its job lease, cancellation, checkpoints, logs, and retry policy. The first M2 release should support non-streaming text generation and connectivity testing through the configured adapters. Streaming, automatic provider failover, embeddings, image/audio generation, and cloud secret stores are deferred.
+
+The first implementation should establish contracts and a fail-closed Windows Credential Manager adapter before enabling a paid provider. Gemini and OpenRouter are candidate adapters identified in the current architecture; their exact API features and pricing must be represented as provider/model metadata, not assumed by consumers or hardcoded into application modules.
+
+## 2. Current architecture findings (verified)
+
+These are observations from the inspected baseline, not proposed features:
+
+| Area | Verified implementation | Source |
+|---|---|---|
+| Runtime and dependency wiring | FastAPI `create_app()` builds `Settings`, `DataLayout`, `Database`, `JobQueue`, and a handler registry in its lifespan and attaches them to `app.state`. The worker separately opens the same database, builds the same default handler registry and runs `JobRunner`. | `backend/app/main.py`, `backend/app/worker.py`, `backend/app/jobs/catalog.py` |
+| Configuration | Pydantic Settings reads `STUDIO_*` environment variables. Settings are frozen and documented as non-secret; no user-editable provider settings service exists. | `backend/app/config.py` |
+| Database | One local SQLite database shared by API and worker; SQLAlchemy 2.0, Alembic, WAL, foreign keys, 10-second busy timeout, `BEGIN IMMEDIATE` for writes. Startup checks migration head and refuses to upgrade an existing database. | `backend/app/db/engine.py`, `backend/app/db/schema.py`, `backend/app/db/migrations/` |
+| Existing tables | `settings` stores JSON non-secret values. M1 has `jobs`, `job_steps`, and `job_logs`; job payloads/results are strict-model validated/redacted and job steps can checkpoint hashed outputs. | `backend/app/db/models.py`, `backend/app/db/migrations/versions/0001_baseline.py`, `0002_jobs.py`, `backend/app/jobs/runtime.py` |
+| Queue/runtime | `JobRunner` claims jobs into configured heavy/light slots, renews leases, reacts to cancellation and shutdown, and waits for thread-backed operations. Gateway work can be a normal job handler; there is no AI job or gateway today. | `backend/app/jobs/runtime.py`, `backend/app/jobs/queue.py`, `backend/app/jobs/catalog.py` |
+| HTTP security | API middleware validates loopback Host, Origin, same-origin Fetch Metadata for session bootstrap, and per-install `X-Studio-Token`; writes require JSON. CORS is not enabled. This token is not an AI provider key. | `backend/app/security/local_auth.py`, `backend/app/main.py` |
+| Secret/log handling | `SecretRedactor` handles known credential shapes and recursively redacts structures; logging supports known secrets passed to `configure_logging`. Current app startup does not load provider credentials or pass them to logging. Provider adapters must therefore sanitize errors at source and must not rely on generic exception text being safe. | `backend/app/runtime/logging_setup.py`, `backend/app/jobs/queue.py`, `backend/app/api/jobs.py` |
+| Filesystem security | DATA_ROOT is checked for links/reparse points; root and sensitive-folder ACLs are validated on Windows before application data is used. The database, backups, logs and session token are kept under this root. | `backend/app/storage/paths.py`, `backend/app/storage/acl.py` |
+| Frontend conventions | React + TypeScript + Vite, React Router, TanStack Query. `SettingsPage.tsx` is the current diagnostics/backup surface. API types are generated from backend OpenAPI into `frontend/src/api/schema.d.ts`; `apiGet`/`apiPost` attach the local session token and expose `ApiError`. | `frontend/src/pages/SettingsPage.tsx`, `frontend/src/api/client.ts`, `frontend/src/api/queries.ts`, `frontend/package.json`, `frontend/src/api/schema.d.ts` |
+| Tests | Pytest tests backend services and APIs; tests compare fresh/upgraded schema with SQLAlchemy models. Vitest covers frontend pages and API client. A fake API is available to component tests. | `backend/tests/`, `backend/tests/test_db_baseline.py`, `frontend/src/**/*.test.tsx`, `frontend/src/test/fakeApi.ts` |
+
+There is no provider adapter, model registry, secret store, AI endpoint, cost ledger, project entity, or event outbox in the inspected M1 application code. The project architecture describes AI providers as M2 work. Do not assume archived Phase 0 proposals are implemented.
+
+## 3. Goals and non-goals
+
+### Goals
+
+- Keep Research, Script, and future production code independent of vendor SDKs and provider-specific response objects.
+- Configure more than one provider, but make routing explicit and auditable. One selected default model is sufficient for the first release.
+- Keep raw credentials out of SQLite, ordinary files, logs, job payloads/results, API responses, browser storage, and frontend query caches.
+- Persist enough usage and price evidence to reconcile provider-reported versus estimated costs without inventing prices.
+- Run expensive/long operations through M1 jobs, with safe timeout/cancel/retry boundaries.
+- Preserve the current local-first, single-user, single-database design and Windows filesystem protections.
+
+### Non-goals for M2
+
+- Autonomous agent orchestration, Research Studio, Script Studio, media timeline/rendering, YouTube upload, or any publish action.
+- Silent fallback, automatic model routing based on prompt content, or provider cascades.
+- A second queue, Redis, Celery, microservices, Kubernetes, cloud-only secret dependency, or distributed multi-user tenancy.
+- Streaming UX, tool/function calling, multimodal generation, embeddings, fine-tuning, batch APIs, or provider-specific agents.
+- Exact billing guarantees. The app ledger is an auditable local estimate/reconciliation record; the provider account remains billing authority.
+
+## 4. Proposed architecture and responsibilities
+
+Keep modules under `backend/app/ai/` and use existing app-state composition. Suggested layout:
+
+```text
+backend/app/ai/
+  contracts.py       normalized request/response and capability models
+  errors.py          safe gateway error taxonomy
+  gateway.py         ModelGateway orchestration, timeout boundary and ledger call
+  manager.py         enabled providers, models, defaults, adapter construction
+  pricing.py         validated model price metadata and cost calculation
+  secrets.py         SecretStore protocol and Windows Credential Manager adapter
+  adapters/
+    base.py          ProviderAdapter protocol
+    gemini.py        Google Gemini adapter
+    openrouter.py    OpenRouter adapter
+  service.py         application use cases (configuration, keys, test, usage)
+```
+
+`api/ai.py` should only validate HTTP contracts and call `request.app.state.ai_service`. `main.py` and `worker.py` should use a shared composition helper so adapter registration, secret-store choice and model registry do not diverge across processes. That helper must not introduce a second database or lifecycle manager. The API owns user configuration endpoints. Both processes may read configuration; only the worker performs production generation. A direct connectivity test is a bounded M1 job so it is visible, cancellable and logged consistently.
+
+```mermaid
+flowchart LR
+  UI[Settings: React + TanStack Query] -->|local authenticated REST| API[FastAPI AI routes]
+  API --> SVC[AI application service]
+  SVC --> DB[(Existing SQLite / Alembic)]
+  SVC --> VAULT[SecretStore interface]
+  JOBAPI[Future module / job handler] --> GW[ModelGateway]
+  WORKER[M1 JobRunner] --> JOBAPI
+  GW --> MAN[ProviderManager + model registry]
+  MAN --> AD[ProviderAdapter]
+  AD -->|HTTPS| PROVIDER[Configured AI provider]
+  GW --> LEDGER[Usage ledger]
+  LEDGER --> DB
+  VAULT --> OS[Windows Credential Manager]
+```
+
+### Component rules
+
+- **Gateway:** accepts a normalized request plus explicit provider/model or a resolved default; validates requested capability; applies a single-call timeout; normalizes response and usage; writes a ledger attempt. It does not choose a vendor implicitly.
+- **Provider manager:** loads enabled provider configuration and model records, resolves explicit/default selection, validates adapter availability. It must reject stale/disabled model selections rather than silently substituting another model.
+- **Adapters:** perform HTTP/API translation only. They do not read Settings pages, access SQLite, create jobs, decide policy, or calculate business workflow state.
+- **AI service:** coordinates configuration CRUD, connectivity-test job creation, key operations, and aggregate usage reads.
+- **SecretStore:** stores opaque references in SQLite and values in OS credential storage. Only backend code handling an outbound request may request a secret value, and it must discard references promptly.
+- **Cost ledger:** append-only attempt records. Corrections/reconciliation append a linked adjustment or update only a still-unfinalized record under a transaction; never silently overwrite provider-reported facts.
+
+## 5. Provider adapter and normalized contracts
+
+Use Pydantic strict models (`extra="forbid"`) for boundary validation and typed Python protocols. Initial capability is text generation only.
+
+```python
+class ProviderAdapter(Protocol):
+    provider_id: str
+    async def list_models(self) -> list[ProviderModelInfo]: ...
+    async def generate(self, request: GenerationRequest, *, api_key: SecretValue,
+                       timeout_seconds: float) -> ProviderResponse: ...
+    async def test_connection(self, *, api_key: SecretValue,
+                              timeout_seconds: float) -> ProviderHealth: ...
+
+class ModelGateway(Protocol):
+    async def generate(self, request: GenerationRequest, *, attribution: UsageAttribution,
+                       idempotency_key: str) -> GenerationResult: ...
+```
+
+`GenerationRequest` should contain model reference, system/user messages, optional temperature, max output tokens, and optional request metadata. M2 should exclude arbitrary tool schemas and raw provider JSON. Validate text/limits before dispatch; keep prompts out of ordinary logs and ledger rows. `ProviderResponse` should normalize text, provider request ID, finish reason, and optional input/output/cached token counts, while retaining only minimal provider metadata necessary for error support. Adapter responses with missing usage are valid but marked unreported.
+
+Adapter contract requirements:
+
+- Provider/model identifiers are stable lowercase IDs owned by the app; display names are metadata.
+- Provider-specific request construction and response parsing remain inside the adapter.
+- HTTP client uses TLS verification, bounded connect/read/overall timeouts, no redirects to a different host with credentials, and does not log headers or request bodies.
+- One adapter invocation is one billable attempt. It returns either a normalized response or a typed `ProviderError`; never return raw SDK exceptions to the app layer.
+- Provider-specific fields not understood by the gateway are not persisted by default.
+
+### Streaming decision
+
+Defer streaming. Current M1 API and UI conventions are request/response polling and job status/log polling. Streaming would add partial-output persistence, disconnect semantics, token-by-token accounting, cancellation races, and a new transport path before a complete M2 consumer exists. Start with final responses stored as hashed job artifacts/checkpoints where needed. Reconsider streaming when Script Studio has a measured UX requirement; use job log/progress events for coarse progress meanwhile.
+
+## 6. Provider manager and model registry
+
+Provider configuration is separate from model metadata. At least two provider adapters may be registered, each independently enabled/disabled. Configuration fields are allowlisted and provider-specific non-secret values are typed JSON (for example API base URL only if product policy explicitly permits custom endpoints). Do not permit arbitrary endpoint URLs in M2: they create SSRF, credential exfiltration and DNS-rebinding risks. Adapter endpoints should be fixed constants or constrained to provider-owned HTTPS hosts.
+
+Model record fields include provider ID, provider model ID, display name, enabled/available state, supported input/output modalities, context window (nullable), max output tokens (nullable), feature flags, source of metadata, last validation time, and optional configured price metadata. Unknown limits remain `null`; no fallback assumptions. Model list discovery may update availability metadata but must not delete user configuration or change the default silently. A default is a single `(provider_id, model_id)` reference and is valid only if both rows are enabled and text-generation capable.
+
+Provider status should distinguish `not_configured`, `disabled`, `configured`, `last_test_succeeded`, and `last_test_failed` with timestamp and sanitized category. Health is the last bounded probe, not a continuously guaranteed availability promise. Do not probe in a background loop.
+
+## 7. Secure API key storage and threat model
+
+### Design
+
+Define `SecretStore` with `put(reference, value)`, `get(reference)`, `delete(reference)`, and `contains(reference)`. SQLite stores only an opaque stable reference (random UUID-like value) and key metadata (`configured`, `updated_at`); it never stores even encrypted key bytes. The user enters a key once into an HTTPS-disabled local JSON write endpoint already protected by the M1 local token/Host/Origin controls. The service validates length/format conservatively, writes directly to the OS store, then returns only `{configured: true, updated_at: ...}`. GET/list APIs never include plaintext, prefix, suffix or reversible hint. Replacement is atomic from the app's perspective: write new credential under a new reference, transactionally switch reference, then remove old credential; on failure clean up the new credential and preserve old configuration.
+
+On supported Windows installations, use Windows Credential Manager Generic Credentials (OS-protected storage) through a narrow adapter. The application must verify that the selected backend is the approved Windows backend; reject fallback to plaintext/file-backed keyring stores. Credential target names should include app ID, provider ID and opaque reference, not email/key material. Set a bounded secret size compatible with the OS API. Do not claim protection against malware running as the same Windows user, memory inspection while a request is active, or a compromised process.
+
+The `SecretStore` protocol makes future platform backends replaceable. On non-Windows systems, M2 must either implement and explicitly verify the native secure backend for that platform or fail closed with “secure credential storage unavailable”; no environment-variable, SQLite, config-file or plaintext fallback is allowed for production. Unit tests use an in-memory fake only, clearly marked test-only.
+
+### Key lifecycle and leak controls
+
+- Key create/replace body is write-only and is never echoed, included in validation errors, telemetry, event payloads, query cache, browser storage or job payloads.
+- Key deletion removes both OS credential and reference metadata, with recoverable ordering and reconciliation for orphaned credentials. Missing credential on lookup is a safe configuration error, not a request to prompt in worker context.
+- Never log provider request headers, full URLs with query strings, prompts, raw responses, or raw provider exceptions. Adapter errors map to fixed category/code plus optional safe provider request ID. Do not attach original exceptions as loggable causes.
+- Mark key endpoints `Cache-Control: no-store`; limit body size, redact framework validation output, and ensure OpenAPI schema marks the input as write-only (the value may still appear in generated schema as a required string, never in responses).
+- Use memory-only secret values; avoid `repr`, debug dumps and settings models containing credentials. The gateway must not serialize them into dataclasses, logs or exceptions.
+- Provider connectivity tests may send a minimal fixed prompt only if the provider requires it; label possible billing to the user and ledger it. A health check must never echo the key or user prompt.
+
+Threats addressed: accidental persistence/exposure, local cross-site API requests (existing M1 middleware), broad local account access (existing DATA_ROOT ACL policy), exception/header leakage, malformed provider payloads, and untrusted custom endpoint SSRF. Remaining trust boundary: code executing as the same user can access OS credentials while the application is running.
+
+## 8. SQLite schema proposal
+
+Add one Alembic revision after `0002`; update `backend/app/db/models.py` in the same implementation batch. Preserve the project invariant that model metadata and fresh/upgraded migrations match exactly. Keep database transactions short and never hold a write transaction while making network calls.
+
+### `ai_providers`
+
+- `id TEXT PRIMARY KEY` (stable adapter ID, e.g. `gemini`, `openrouter`)
+- `enabled INTEGER NOT NULL CHECK (enabled IN (0,1))`
+- `config_json TEXT NOT NULL CHECK (json_valid(config_json))` (non-secret, strict provider config)
+- `secret_ref TEXT NULL UNIQUE` (opaque OS-store reference only)
+- `key_updated_at TEXT NULL` (UTC fixed-width format matching existing `UTCDateTime` convention)
+- `last_test_status TEXT NULL CHECK (...)`, `last_tested_at TEXT NULL`, `last_test_error_code TEXT NULL`
+- `created_at`, `updated_at` UTC timestamps
+
+### `ai_models`
+
+- `id TEXT PRIMARY KEY` (app-stable ID) and `provider_id TEXT NOT NULL REFERENCES ai_providers(id)`
+- `provider_model_id TEXT NOT NULL`; `display_name TEXT NOT NULL`
+- `enabled INTEGER NOT NULL CHECK (enabled IN (0,1))`; `availability TEXT NOT NULL CHECK (...)`
+- `capabilities_json TEXT NOT NULL CHECK (json_valid(...))`; nullable `context_limit`, `max_output_tokens`
+- `metadata_source TEXT NOT NULL CHECK (...)`, `last_validated_at TEXT NULL`
+- nullable `input_price_per_million`, `output_price_per_million`, `cached_input_price_per_million` as fixed-scale integer micros/nanos or decimal text (choose and document exact scale before implementation); `price_currency TEXT NULL`; `price_source TEXT NULL`; `price_effective_at TEXT NULL`
+- `UNIQUE(provider_id, provider_model_id)` and index on `(provider_id, enabled)`
+
+### `ai_defaults`
+
+One-row settings table (`singleton_id INTEGER PRIMARY KEY CHECK(singleton_id=1)`, `model_id TEXT REFERENCES ai_models(id)`, `updated_at`). A foreign key plus service-level transaction verifies provider and model are enabled. No default row means generation is unavailable until configured.
+
+### `ai_usage`
+
+Append-only per outbound attempt:
+
+- `id TEXT PRIMARY KEY` (gateway attempt UUID); `idempotency_key TEXT NOT NULL UNIQUE`
+- `provider_id`, `model_id` foreign keys; `provider_request_id TEXT NULL`
+- `requested_at TEXT NOT NULL`; `completed_at TEXT NULL`; `outcome TEXT NOT NULL CHECK (...)`; `error_category TEXT NULL`
+- `input_tokens`, `output_tokens`, `cached_input_tokens INTEGER NULL CHECK (... >= 0)`
+- `usage_source TEXT NOT NULL CHECK (usage_source IN ('provider_reported','estimated','unavailable'))`
+- `estimated_input_tokens`, `estimated_output_tokens` nullable (only if a documented tokenizer/estimator is available; otherwise remain null)
+- `cost_amount_minor INTEGER NULL CHECK (cost_amount_minor >= 0)`, `currency TEXT NULL`, `cost_source TEXT NOT NULL CHECK (...)`
+- immutable price snapshot fields copied from configured model metadata at dispatch: input/output/cached unit price, currency, `price_effective_at`; never infer price from vendor identity
+- `job_id TEXT NULL REFERENCES jobs(id)`, `project_id TEXT NULL` until a real projects table exists, `purpose TEXT NOT NULL`, `gateway_request_id TEXT NOT NULL`
+- indexes `(requested_at)`, `(provider_id, requested_at)`, `(job_id, requested_at)`, `(project_id, requested_at)`
+
+Use per-attempt idempotency key uniqueness to prevent duplicate local charging if a database write is retried. A provider may have processed a request even if the client timed out; that attempt is recorded as outcome `unknown`/`timeout` with usage unavailable and no invented zero-cost assertion. If usage arrives on a later provider reconciliation flow, add a linked adjustment/update with explicit source and timestamp. Do not automatically resubmit non-idempotent generation after an ambiguous timeout.
+
+The default price currency is `USD` only when explicit provider/model metadata states USD; otherwise store its declared currency or unknown. Cost is calculated from integer usage and an explicit captured price snapshot with documented rounding; if either price or usage is absent, cost remains `null`, never `$0`. No token prices are bundled in code as facts.
+
+## 9. Backend API contract proposal
+
+All routes use `/api/v1/ai/...`, existing `LocalAccessMiddleware`, strict Pydantic models (`extra="forbid"`), response models, bounded strings/lists and no CORS. Use generic error envelope compatible with current `{detail: string}` behavior, with a future stable `{error: {code, message, fields?}}` only if introduced consistently. Never put secret values in `detail`.
+
+| Method / path | Contract | Behavior / permission |
+|---|---|---|
+| `GET /ai/providers` | Provider summaries: id, name, enabled, configured, key state/update time, test state/time/error code, model counts. | Local authenticated read; no secret hints. |
+| `PUT /ai/providers/{id}` | Strict non-secret provider config and enabled state. | Local authenticated write; provider ID must be registered. Reject unsupported config and endpoint overrides. |
+| `PUT /ai/providers/{id}/key` | `{api_key: string}`; response contains only `configured`, `updated_at`. | Write-only, no-store, no echo. Replace key using staged reference switching. |
+| `DELETE /ai/providers/{id}/key` | Empty response/summary. | Deletes OS credential and DB reference safely. |
+| `GET /ai/models` | Filter by provider; normalized capability, limits, availability and configured price metadata. | Reads local registry, does not make network call. |
+| `POST /ai/models/refresh` | Optional provider IDs. | If implemented in M2, enqueue normal `ai.refresh_models` job; no silent removal/default changes. Can be deferred if adapters ship with curated model metadata. |
+| `PUT /ai/default-model` | `{model_id: string}`. | Validates enabled provider/model and text capability transactionally; returns selection. |
+| `POST /ai/providers/{id}/test` | Optional model ID. Response `{job_id, status_url}`. | Enqueue `ai.provider_test` M1 job; fixed bounded low-cost test, user warning, usage ledger. Do not synchronously block API worker on provider I/O. |
+| `GET /ai/usage` | `from`, `to`, optional provider/model/job/project, page limit/cursor. | Aggregates ledger rows; costs distinguish known totals from unknown/unpriced attempts. Prevent arbitrary SQL grouping. |
+| `GET /ai/usage/summary` | Totals by date/provider/model, success/error counts, reported/estimated/unavailable usage and cost currency buckets. | Local read; currencies are never summed together. |
+
+HTTP statuses: `404` unknown provider/model, `409` disabled/missing key/default invalid, `422` invalid fields, `429` local capacity/rate gate only if implemented, `502` sanitized provider failure for a bounded direct operation (prefer job status for tests), `503` secure secret backend unavailable. For job-based tests, provider failure is represented in the normal M1 job outcome with safe error category. Do not expose provider body or credentials.
+
+Generated OpenAPI and `frontend/src/api/schema.d.ts` must be regenerated together for API changes using the existing `frontend` `gen:api` script and backend OpenAPI export convention. Contract tests should compare generated schema to backend OpenAPI.
+
+## 10. Frontend UX specification
+
+Extend `frontend/src/pages/SettingsPage.tsx` or add a routed `AIProvidersPage.tsx` consistent with existing sections and TanStack Query patterns. Add typed API methods/hooks in `frontend/src/api/client.ts` and `queries.ts`; use existing loading/error states and invalidation patterns.
+
+The AI Providers screen should show provider cards with enable state, connection state and configured-key status; model rows with capability/limit metadata and user-configured price source; one default-model selector; a “Test connection” action that explains the provider may bill, starts the M1 job and links to job progress; and usage summaries split by currency and by known versus unknown cost. Key entry is a password input that is cleared on submit and never initialized from server data. Do not persist the key in localStorage, sessionStorage, URL, React Query cache, analytics or browser logs. “Replace key” and “Remove key” are explicit actions.
+
+States: no secure credential backend, missing key, disabled provider, no default model, unsupported model, test queued/running/succeeded/failed, provider rate limited, timeout/unknown outcome, unpriced usage, usage not reported, and offline API. Error copy uses safe server error codes; retrying a connectivity test may bill again. The UI should not imply a model is available merely because its record exists.
+
+## 11. M1 job integration and routing
+
+The gateway is a library service, not a job system. Future production callers should enqueue work using the existing registry and let `JobRunner` claim/lease/recover it. Add only the M2 job types needed for observable work, initially `ai.provider_test`; do not expose generic arbitrary prompt execution as a public user-startable job.
+
+Future script/research generation handlers call `ModelGateway` inside their existing job handler. Pass `job_id`, `project_id` when a real project model exists, stable `purpose`, a gateway request UUID, and per-attempt idempotency key to usage accounting. Do not put credentials or full prompts into job payload/results. If resumability is required, save normalized outputs as hashed M1 step artifacts, then persist only artifact references and sanitized result metadata.
+
+Cancellation: propagate the M1 handler cancellation token/deadline to the adapter's HTTP client; close the request and wait for the client operation to stop before marking the job cancelled. Client cancellation cannot prove that a remote provider stopped generation or billing. Record the attempt outcome as cancelled/unknown if the provider did not return usage. Timeout applies to connect, read inactivity and total operation. M1 owns retries of a whole job; the gateway must not add hidden retries that multiply paid calls. A transient retry may occur only when it is safe and explicitly bounded by the adapter's classified error and caller policy. Default M2 behavior: no automatic retry for generation; expose retryable classification to the job layer, which may retry only known-not-accepted requests with idempotency protection.
+
+Direct gateway calls are allowed only for bounded, non-generation local operations (for example resolving a configured model). Provider I/O from an HTTP request should be avoided; the connectivity test is queued. This keeps API availability independent of provider availability and uses the M1 job lifecycle.
+
+## 12. Errors, timeout, rate limit and retry semantics
+
+Normalize errors to fixed categories: `configuration`, `authentication`, `permission`, `rate_limited`, `timeout`, `connection`, `provider_unavailable`, `invalid_request`, `response_invalid`, `cancelled`, `unknown`. Persist category, safe status/code, and provider request ID only; cap lengths. No raw response body, stack trace, request URL query, prompt, or credential in `error_redacted`.
+
+Rate-limit responses may provide a bounded `retry_after_seconds` hint. Do not sleep/retry inside the API process. For M1 jobs, honor only a validated bounded delay and existing lease/attempt budget; otherwise fail visibly with retryable category for user or queue policy. Avoid retry on auth/permission/invalid request errors. Avoid retry after ambiguous timeouts unless the provider documents idempotency and the same idempotency key is supported. Keep provider usage attempt ledger separate for every actual outbound attempt.
+
+Model/provider health is best-effort metadata, not an admission guarantee. If the configured model becomes unavailable, fail with an actionable safe message; never switch to a different provider/model silently.
+
+## 13. Cost accounting
+
+Every gateway outbound attempt yields one ledger identity before the network call (state `started`), then exactly one terminal update/append outcome. A unique idempotency key protects local insertion from duplicate database writes; it does not guarantee provider-side deduplication. Separate provider `request_id` from local `gateway_request_id` and job id. Multiple retries are separate attempts, linked by `gateway_request_id` and attempt ordinal.
+
+Record token counts only when provider-reported; estimates are separately labeled and only supported when an identified tokenizer/estimator exists. Preserve cached-token counts separately. Use the dispatch-time price snapshot to calculate estimated cost and mark source (`configured_estimate` versus provider-reported invoice/usage if a later source is added). Unknown usage or price means unknown cost. Currency totals are grouped, never converted without an explicit exchange-rate source and timestamp. A connectivity test is ledgered like any other request, with purpose `provider_test`.
+
+Cost summaries must distinguish: completed reported-usage cost, estimated-cost subtotal, attempts with unavailable usage, and attempts with no configured price. This supports future Budget Governor work without falsely claiming a hard spend cap in M2. Budget reservations, hard limits, and invoice reconciliation are deferred unless independently approved as M2 scope.
+
+## 14. Security considerations
+
+- Extend existing local API controls; do not add permissive CORS or expose API keys to SPA responses.
+- Restrict provider IDs and adapter endpoints to compiled allowlists to prevent SSRF and credential forwarding to arbitrary hosts.
+- Bound JSON request size, prompt size, response size, timeout, tokens, rate and provider error body parsing.
+- Validate provider response JSON against normalized schemas and reject malformed/oversized responses.
+- Key entry uses POST JSON with `Cache-Control: no-store`; mask UI field and clear it immediately after submit. Never place keys into job state, SQLite, diagnostics, crash reports or logs.
+- Pin/lock dependencies and assess provider SDK vs direct HTTP client. Prefer a minimal maintained HTTP client already present or one additional dependency; avoid loading multiple vendor SDKs in API and worker. If SDKs are used, contract tests still verify redaction and no hidden retries.
+- Ensure migration backups follow existing verified backup practice before non-initial migrations; migrations remain explicit, not run silently during startup.
+- Preserve DATA_ROOT ACL, reparse-point validation, and private child folders. Credential Manager data is outside SQLite backup; document that a database restore may require re-entering provider keys.
+- A compromised local account or same-user process can invoke the API and use configured keys. M2 is not a multi-user security boundary; provider quotas remain necessary.
+- Never publish generated content. Human approval before publishing remains mandatory in later milestones.
+
+## 15. Testing strategy (no paid calls)
+
+- **Contract/unit:** strict request/response validation, capability and default resolution, adapter error normalization, timeout mapping, provider-ID allowlist, price arithmetic/rounding and unknown-cost behavior.
+- **Adapter contracts:** shared fake transport tests for each adapter covering request mapping, malformed JSON, missing usage, provider request IDs, 401/403/429/5xx, redirects, timeout, oversized body, and proof that Authorization/prompt/raw body never appears in logs/errors.
+- **HTTP integration:** mocked HTTP responses only; no real paid API calls. Verify the exact pinned API paths/headers without network dependency.
+- **Secret store:** fake store lifecycle in portable tests; Windows integration tests against a uniquely named throwaway Credential Manager target where the environment permits. Verify replacement/deletion/orphan cleanup and fail-closed behavior when the configured backend is unavailable or a plaintext backend is selected. Never use real keys in CI.
+- **Leak acceptance:** inject canary credentials in provider exception bodies/headers/URLs and assert absence in response, log files, job payload/result/error, database dumps and diagnostics. Test nested values and validation failures.
+- **DB/migrations:** fresh and upgraded migration tests, model/migration drift, FK/check/index tests, append/idempotency uniqueness, transaction rollback, and database backup compatibility.
+- **Gateway/job:** timeout/cancel tests, prove a cancelled request is not marked terminal while local client work is active, job lease remains held, no hidden retry happens, and every outbound attempt has exactly one ledger row. Simulate timeout after remote acceptance as `unknown`; do not claim no charge.
+- **Frontend:** Vitest tests for provider list, secret field never prefilled/retained, key replacement/removal, validation/offline states, model default selection, test-job polling/link, currency-separated usage, and safe error display.
+- **Acceptance:** all test suites use mock transport/fake credential store; no paid API call is required or allowed by default. Any opt-in live smoke test must be separately named, explicit and excluded from CI.
+
+## 16–17. Implementation batches and execution order
+
+Each batch should be a reviewable PR-sized unit. Keep the documented branch plan sequential; do not begin provider UI before the storage and contracts are reviewed.
+
+### Batch 1 — Contracts, errors and design invariants
+
+- **Scope:** normalized Pydantic models, adapter/gateway protocols, safe error taxonomy, capability and ID rules; no provider network code or API key storage.
+- **Expected modules:** `backend/app/ai/contracts.py`, `errors.py`, `adapters/base.py`, unit tests under `backend/tests/ai/`.
+- **Dependencies:** none beyond existing Pydantic/typing stack.
+- **Tests:** strict schemas, unknown fields, limits, normalized error serialization.
+- **Acceptance:** application-facing contract imports no vendor SDK and has no secret-bearing model in responses/log representations.
+- **Security implications:** defines the boundary; ensure prompts and secret values are excluded from `repr` and serialization.
+
+### Batch 2 — SecretStore and fail-closed Windows storage
+
+- **Scope:** SecretStore protocol, approved Windows Credential Manager implementation, backend verification, safe key lifecycle service, fake test store.
+- **Expected modules:** `backend/app/ai/secrets.py`, platform-specific helper, `backend/tests/ai/test_secrets.py`, Windows-only integration test.
+- **Dependencies:** Batch 1; choose and lock one credential-store dependency or use a narrowly reviewed native binding before coding.
+- **Tests:** put/get/replace/delete, unavailable backend, forbidden plaintext fallback, orphan recovery, no key in exceptions/logs.
+- **Acceptance:** supported Windows runtime can store/retrieve/delete a throwaway credential; unsupported runtime fails closed; SQLite/file inspection proves no key material persisted.
+- **Security implications:** P1-sensitive. Require independent review of backend selection, target names, access boundary and canary leak tests before proceeding.
+
+### Batch 3 — SQLite registry and migration
+
+- **Scope:** provider/model/default/usage tables, SQLAlchemy models, Alembic migration and schema registration.
+- **Expected files:** `backend/app/db/models.py`, new `backend/app/db/migrations/versions/0003_ai_gateway.py` (revision ID per repository convention), `backend/tests/test_db_baseline.py` extensions.
+- **Dependencies:** Batch 1 data contracts; schema decisions in §8 finalized.
+- **Tests:** fresh/upgraded schema parity, constraints/indexes/FKs, usage idempotency, rollback and verified backup-before-migration runbook.
+- **Acceptance:** migration is additive, explicit, downgrade behavior documented/tested where safe, and startup still refuses non-head schema.
+- **Security implications:** no key columns or prompt/body fields; only opaque secret reference and safe accounting metadata.
+
+### Batch 4 — Gateway core, ledger and dependency wiring
+
+- **Scope:** manager, normalized gateway execution, cost snapshot/accounting, timeout/error mapping, composition helper in API and worker. No frontend.
+- **Expected files:** `backend/app/ai/gateway.py`, `manager.py`, `pricing.py`, `service.py`; focused wiring in `backend/app/main.py`, `backend/app/worker.py`.
+- **Dependencies:** Batches 1–3.
+- **Tests:** fake adapters, exact-once ledger writes, unknown usage/cost, safe errors, timeout/no-hidden-retry; verify app and worker use same configuration semantics.
+- **Acceptance:** fake provider can be called from a handler and audited in SQLite; API starts and works with no AI key configured.
+- **Security implications:** keep secrets in transient call scope and sanitize adapter failures before they reach M1 logs/errors.
+
+### Batch 5 — First provider adapter(s)
+
+- **Scope:** implement one adapter first, then the second only after normalized behavior is demonstrated. Gemini and OpenRouter are candidates in current architecture; choose initial provider order before implementation.
+- **Expected files:** `backend/app/ai/adapters/<provider>.py`, lockfile only if necessary, mocked HTTP contract tests.
+- **Dependencies:** Batch 4; verify vendor API docs and current pricing/model metadata at implementation time.
+- **Tests:** all adapter contract cases in §15, no network/paid calls.
+- **Acceptance:** request/response and usage mapping pass, model limits/capabilities are explicit or null, endpoint host constrained, redaction canary passes.
+- **Security implications:** any SDK/HTTP behavior, redirects, retries and telemetry must be explicitly disabled or tested.
+
+### Batch 6 — AI management API and M1 connectivity-test job
+
+- **Scope:** provider/model/default/key/usage endpoints; `ai.provider_test` typed job and API state models; no generic prompt endpoint.
+- **Expected files:** `backend/app/api/ai.py`, `backend/app/jobs/catalog.py`, typed handler module, models/openapi and API tests.
+- **Dependencies:** Batches 2–5.
+- **Tests:** auth, strict payloads, no key response, status/error mapping, disabled provider, test job cancellation and usage attribution.
+- **Acceptance:** key is write-only; test job is visible in standard Jobs UI and ledger; provider outage does not take down API.
+- **Security implications:** local auth is mandatory, no CORS changes, no raw provider content in responses.
+
+### Batch 7 — Settings UI and generated OpenAPI client
+
+- **Scope:** provider management, key entry, default selection, test job link/status, usage/cost view and safe errors.
+- **Expected files:** `frontend/src/pages/AIProvidersPage.tsx` or `SettingsPage.tsx`, `frontend/src/api/client.ts`, `queries.ts`, `schema.d.ts`, tests, router only if a new page is used.
+- **Dependencies:** Batch 6 API contract frozen.
+- **Tests:** Vitest UI states, never retain key, API client contract, generated schema sync, typecheck/lint/build.
+- **Acceptance:** configured state is shown without a credential hint; sensitive values never enter frontend persistent storage; unknown cost is clearly differentiated.
+- **Security implications:** write-only password input cleared on submit, no key in query/mutation result cache or browser console.
+
+### Batch 8 — Hardening and release gate
+
+- **Scope:** end-to-end mocked workflow, threat review, performance bounds, migration/backup docs and M2 operational notes.
+- **Expected files:** focused tests, `docs/ARCHITECTURE.md`, testing/security docs and remediation notes as needed.
+- **Dependencies:** Batches 1–7.
+- **Tests:** complete backend/frontend suite once, Windows secret-store test where available, leak scan, migration path from M1 DB, no-key startup and provider-offline startup.
+- **Acceptance:** M2 criteria below all pass, with independent review of secret storage and actual no-plaintext artifacts.
+- **Security implications:** no release on unsupported/fallback key store, unresolved leak, or unpriced usage represented as zero.
+
+## 18. M2 acceptance criteria
+
+1. A provider-neutral text-generation contract is used by all consumers; no consumer imports provider SDKs.
+2. At least one provider adapter works through mocked contract tests; adding a second adapter requires no consumer changes.
+3. Provider/model/default configuration is validated, persisted in SQLite, and never silently rerouted.
+4. API keys can be added/replaced/deleted in an approved OS credential store; raw values never appear in SQLite, files, logs, API responses, job data, diagnostics or frontend persistence.
+5. Unavailable/unsupported secure storage fails closed and cannot fall back to plaintext.
+6. Every outbound provider attempt has one idempotent ledger record with safe outcome, attribution, reported/estimated/unavailable usage labels and explicit price provenance.
+7. Missing usage/pricing remains unknown, not zero; currencies are not combined across units.
+8. Provider connectivity testing uses M1 job lifecycle; cancellation, timeout and failure are observable and do not interrupt unrelated jobs or API health.
+9. No hidden automatic provider failover or duplicate paid retry occurs.
+10. SQLite fresh/upgraded migrations match SQLAlchemy metadata, M0/M1 behavior remains intact, OpenAPI TypeScript is synchronized, and all tests run without paid API credentials.
+11. Settings UX clearly communicates configured/test/default state, billing caveat, unknown cost and safe error category.
+12. No publishing capability is introduced; later publishing remains gated by explicit human approval.
+
+## 19. Risks, unresolved decisions and assumptions
+
+- **Credential backend/dependency:** choose Windows Credential Manager implementation and review its Python dependency/native surface before coding. Credential backends can silently choose insecure fallback unless explicitly constrained.
+- **First provider order:** the architecture names Gemini and OpenRouter, but product should select which adapter ships first and confirm account/API requirements. No live key is needed for automated tests.
+- **Price representation:** decide exact integer scale/rounding and whether prices are user-configured only or captured from a manually reviewed model catalog. Never assume current prices from code.
+- **Usage estimates:** choose whether M2 supports a tokenizer for models without reported usage. Safest initial behavior is no estimated token count unless a maintained, model-specific tokenizer is explicitly registered.
+- **Provider test cost:** define whether the test endpoint uses a free metadata endpoint or a minimal billable text request. The UI must disclose any possible cost, and the test must be ledgered.
+- **Model metadata refresh:** decide curated static metadata for first release vs provider discovery job. Discovery has version drift and should not change defaults automatically.
+- **Windows support:** this project’s current security and process implementation are Windows-specific in critical areas. Other operating systems need explicit secure SecretStore backends or fail-closed behavior; do not imply portable secure storage by default.
+- **Budget controls:** M2 cost ledger is accounting, not a hard budget governor. If hard per-job/project budgets are required before Research/Script work, scope them explicitly as a follow-on design before those consumers ship.
+- **Job/project attribution:** M1 `jobs.project_id` is not yet a foreign key to a project model. Store nullable attribution until M3 introduces the authoritative project entity; avoid speculative project tables in M2.
+- **Provider-side ambiguity:** local timeout/cancel cannot establish whether an upstream request was billed. Record unknown outcome and avoid blind retries.
+
+## 20. Scope boundaries and deferred features
+
+Defer streaming; automatic failover; embeddings; image/audio/video models; tool calling; prompt/template version management; agent runtime; budgets and admission reservations; provider invoice import; exchange-rate conversion; cloud secret sync; multi-user accounts; provider-defined arbitrary HTTP endpoints; project entities (unless M3 is scheduled concurrently); event outbox/SSE/city visualization; and all publishing features. Preserve the existing architecture’s single local application, SQLite and M1 worker. Add no parallel queue, logging framework, settings abstraction or ORM/database layer.
+
+---
+
+**Planning note:** This document is the only intended change for the M2 planning branch. Implementation should begin only after the user approves the unresolved product choices and this specification.
