@@ -65,15 +65,26 @@ system.
   bootstrap requires the per-install `X-Studio-Token`; the Host header must be
   a loopback name and a present `Origin` must be an allowed local origin.
   There is no CORS.
-* The data root holds the database, backups, logs and the session token. A
-  data root the studio creates gets a private access list (current user,
-  SYSTEM, Administrators) that its folders inherit; the default location under
-  `%LOCALAPPDATA%` is already user-only. The studio never changes the access
-  list of an existing folder: Settings → Diagnostics warns if `db`, `backups`,
-  `logs` or `run` are readable by Everyone, Users or Authenticated Users. A
-  custom `STUDIO_DATA_ROOT` should be a private folder, not a shared one.
+* The data root holds the database, backups, logs and the session token. The
+  configured path is checked as written, before it is resolved: no component
+  may be a junction or symbolic link and the root itself may not be any
+  reparse point. The check repeats right before and after the root is
+  created. A data root the studio creates gets a private access list (current
+  user, SYSTEM, Administrators) that its folders inherit; the default location
+  under `%LOCALAPPDATA%` is already user-only. The studio never changes the
+  access list of an existing folder. Settings → Diagnostics reads the binary
+  ACL of `db`, `backups`, `logs` and `run` and warns about every allow rule
+  for a broad group (Everyone, Users, Authenticated Users, Interactive, Guests,
+  Anonymous, Local, Network), including conditional and contents-only rules.
+  It fails closed: deny rules never cancel a warning, and a missing access
+  list, an unrecognised rule or an unreadable descriptor is shown as
+  "requires review", never as private. A custom `STUDIO_DATA_ROOT` should be a
+  private folder, not a shared one.
 * Child processes (FFmpeg, the dev servers) start inside a Windows Job Object
   atomically at creation, so none can outlive the process that started it.
+  Dev-launcher children get an explicit environment allowlist (Windows basics,
+  plus `STUDIO_*` settings for Python or `STUDIO_API_URL` for Vite), never the
+  launcher's whole environment.
 * Long-running jobs run only in the worker. A job interrupted by a restart is
   resumed after its last verified step if it is idempotent and within its
   attempt limit, otherwise it fails with a visible reason. Uploads are never
@@ -100,10 +111,19 @@ running ──lease expired──► interrupted ──► queued              (
   oldest queued job of a type the worker has a free slot for (1 heavy slot for
   media/backups, 2 light slots by default), sets a 60 s lease and counts the
   attempt. Every status change is a compare-and-set on `status`/`version`.
-* **Lease.** The worker renews the lease every 15 s. If the user cancelled the
-  job, or another worker or the restart rule took it, the handler is cancelled
-  and its child processes are killed with their Job Object. Only the lease
-  holder can record an outcome.
+* **Lease.** The worker renews the lease every 15 s until the handler has
+  actually stopped, including while it finishes after a cancel request. If
+  another worker or the restart rule took the job, the handler is stopped and
+  records nothing. Only the lease holder can record an outcome.
+* **Cancellation.** A cancel request is noticed on the next lease renewal (at
+  most 15 s). Child processes are killed through their Job Object at once.
+  Work running in a thread (for example a database backup) cannot be
+  interrupted, so it is never abandoned: the job keeps its slot and lease,
+  the operation runs to completion, its step is recorded truthfully, and only
+  then does the job become `cancelled`. Worker shutdown likewise waits for such
+  work, then hands the lease back so the restart rule picks the job up. No
+  side effect of a job can happen after it is reported cancelled, and a retry
+  cannot overlap it.
 * **Restart rule.** On start and every 30 s, a running job whose lease expired
   is marked interrupted and then follows its retry policy (diagram above).
   This is the simple lease rule; a full recovery sweep is deferred (§6).
@@ -111,10 +131,24 @@ running ──lease expired──► interrupted ──► queued              (
   to a staged file, flushed, hashed and atomically promoted under
   `projects/<project or _jobs>/<job id>/steps/`. A resumed job skips a step
   whose output still matches its recorded SHA-256 and reruns it otherwise.
-  Job files are never deleted automatically.
+  An *artifact step* records an output stored elsewhere under the data root
+  (the backup file): its path, SHA-256 and size are kept with the step, and
+  on resume it is reused only if it exists, matches its hash and passes its
+  own verification; a missing or damaged artifact is never accepted, the step
+  runs again. Job files are never deleted automatically.
+* **Inputs and results.** Every job type declares strict input and result
+  models (unknown fields are rejected). Invalid input is refused when the job
+  is created (422, naming fields, never values). A payload may not contain
+  credentials anywhere: secret-named keys and credential-looking values,
+  however deeply nested, are refused. Results are redacted recursively before
+  they are stored, and payloads, results, errors and log lines are redacted
+  again when the API returns them.
 * **Logs.** Job log lines, errors and progress notes are redacted before they
   are stored, capped at 4 KB per line and 5,000 lines per job. The UI polls
-  new lines with an `after` cursor. Payloads with secret-named keys are refused.
+  new lines with an `after` cursor.
+* **Listing.** `GET /api/v1/jobs` returns newest first and pages with a
+  composite `(created_at, id)` cursor (`next_cursor`), so jobs created in the
+  same instant are never skipped or repeated.
 * **Job types in M1:** `system.backup` (user-startable). With
   `STUDIO_ENABLE_DEMO_JOBS=1`: `demo.steps`, `demo.no_retry`, `demo.verify`.
 * **Retry** by the user creates a new job linked by `retry_of`; history is
