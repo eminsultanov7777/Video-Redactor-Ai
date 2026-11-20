@@ -178,6 +178,18 @@ class ProviderHealth(StrictContract):
     provider_request_id: SafeRequestId | None = None
 
 
+class ModelAvailability(StrictContract):
+    """A definite answer from provider model metadata; inconclusive checks raise ``ProviderError``.
+
+    ``available`` means the provider's metadata, read with this key, lists the model for text
+    generation. It does not mean the model is free, within quota or on a given privacy tier.
+    """
+
+    model_id: ModelId
+    available: bool
+    provider_request_id: SafeRequestId | None = None
+
+
 class UsageAttribution(StrictContract):
     purpose: Annotated[str, StringConstraints(pattern=r"^[a-z][a-z0-9_.-]{0,63}$")]
     gateway_request_id: UUID

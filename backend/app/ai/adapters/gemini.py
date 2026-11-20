@@ -47,6 +47,7 @@ from app.ai.contracts import (
     GenerationRequest,
     GenerationResponse,
     MessageRole,
+    ModelAvailability,
     ModelInfo,
     ProviderHealth,
     UsageSource,
@@ -140,6 +141,33 @@ class GeminiAdapter:
             raise _error(ProviderErrorCategory.RESPONSE_INVALID)
         return ProviderHealth(provider_id=PROVIDER_ID, available=True)
 
+    async def check_model(self, model: ModelInfo, *, credential: SecretStr, timeout_seconds: float) -> ModelAvailability:
+        """Read one model's metadata with ``models.get``; no prompt, no generation.
+
+        Available only if Google returns the model (``name`` is ``models/{code}``, optionally
+        with a version suffix) and lists ``generateContent`` among its supported methods. A 404
+        is a definite "not available to this key"; every other failure is inconclusive and
+        raises :class:`ProviderError`. Curated limits are never rewritten from the response.
+        """
+        timeout_seconds = self._timeout(timeout_seconds)
+        code = self._model_code(model)
+        url = f"{BASE_URL}/{API_VERSION}/models/{code}"
+        status, _headers, payload = await self._exchange(
+            "GET", url, credential, timeout_seconds, None, not_found_is_answer=True,
+        )
+        model_id = model.reference.model_id
+        if status == 404:
+            return ModelAvailability(model_id=model_id, available=False)
+        if not isinstance(payload, dict):
+            raise _error(ProviderErrorCategory.RESPONSE_INVALID)
+        name = payload.get("name")
+        methods = payload.get("supportedGenerationMethods")
+        if not isinstance(name, str) or not (name == f"models/{code}" or name.startswith(f"models/{code}-")):
+            raise _error(ProviderErrorCategory.RESPONSE_INVALID)  # not the model we asked about
+        if not isinstance(methods, list) or any(not isinstance(method, str) for method in methods):
+            raise _error(ProviderErrorCategory.RESPONSE_INVALID)
+        return ModelAvailability(model_id=model_id, available="generateContent" in methods)
+
     # ------------------------------------------------------------------ request building
 
     @staticmethod
@@ -193,6 +221,7 @@ class GeminiAdapter:
 
     async def _exchange(
         self, method: str, url: str, credential: SecretStr, timeout_seconds: float, body: dict[str, Any] | None,
+        *, not_found_is_answer: bool = False,
     ) -> tuple[int, httpx.Headers, Any]:
         try:
             key = credential.get_secret_value()
@@ -209,7 +238,7 @@ class GeminiAdapter:
             async with asyncio.timeout(timeout_seconds):
                 async with self._client(timeout_seconds) as client:
                     async with client.stream(method, url, headers=headers, content=content) as response:
-                        return await self._handle(response)
+                        return await self._handle(response, not_found_is_answer)
         except ProviderError:
             raise
         except TimeoutError:  # overall deadline
@@ -226,8 +255,12 @@ class GeminiAdapter:
         finally:
             del key, headers
 
-    async def _handle(self, response: httpx.Response) -> tuple[int, httpx.Headers, Any]:
+    async def _handle(
+        self, response: httpx.Response, not_found_is_answer: bool = False,
+    ) -> tuple[int, httpx.Headers, Any]:
         status = response.status_code
+        if status == 404 and not_found_is_answer:
+            return status, response.headers, None  # body is not read or used
         if 200 <= status < 300:
             raw = await self._read(response, MAX_RESPONSE_BYTES)
             try:

@@ -30,7 +30,7 @@ from uuid import UUID
 from pydantic import SecretStr
 from sqlalchemy import case, func, select, update
 
-from app.ai.adapters.base import ProviderAdapter
+from app.ai.adapters.base import ModelAvailabilityChecker, ProviderAdapter
 from app.ai.catalog import CuratedModel, curated_models
 from app.ai.contracts import ModelCapability
 from app.ai.secrets import (
@@ -116,6 +116,8 @@ class ModelStatus:
     pricing_tier: str | None
     price_configured: bool
     is_default: bool
+    #: When availability was last decided by a model check; ``None`` if never (or reset by a key change).
+    last_validated_at: datetime | None = None
 
 
 @dataclass(frozen=True)
@@ -179,6 +181,10 @@ class AIAdmin:
     ) -> None:
         self._database = database
         self._provider_ids = tuple(sorted(adapters))
+        #: Providers whose adapter can check a model from metadata (no generation).
+        self._checkable = frozenset(
+            provider_id for provider_id, adapter in adapters.items() if isinstance(adapter, ModelAvailabilityChecker)
+        )
         self._secret_store = secret_store
 
     # -- providers -------------------------------------------------------------------------
@@ -246,6 +252,24 @@ class AIAdmin:
             session.flush()
             return self._status(provider_id, row)
 
+    def ensure_model_checkable(self, model_id: str) -> str:
+        """Raise unless an availability check can be queued for this model; returns its provider."""
+        with self._database.read() as session:
+            model = session.get(AIModel, model_id)
+            if model is None or model.provider_id not in self._provider_ids:
+                raise _not_found("model")
+            provider = session.get(AIProvider, model.provider_id)
+            if model.provider_id not in self._checkable:
+                raise AdminError(AdminErrorKind.CONFLICT,
+                                 "availability checks are not supported for this provider yet")
+            if provider is None or not provider.enabled:
+                raise AdminError(AdminErrorKind.CONFLICT, "the model's provider is disabled")
+            if not provider.secret_ref:
+                raise AdminError(AdminErrorKind.CONFLICT, "provider has no API key configured")
+            if not model.enabled:
+                raise AdminError(AdminErrorKind.CONFLICT, "the model is disabled")
+            return model.provider_id
+
     def ensure_testable(self, provider_id: str) -> None:
         """Raise unless a connection test can be queued: provider enabled with a key configured."""
         status = self.get_provider(provider_id)
@@ -277,7 +301,18 @@ class AIAdmin:
                     last_test_status=None, last_tested_at=None, last_test_error_code=None,
                 )
             )
+            if result.rowcount == 1:
+                self._reset_availability(session, provider_id)
             return result.rowcount == 1
+
+    @staticmethod
+    def _reset_availability(session, provider_id: str) -> None:
+        """Availability was checked with the previous key; it no longer applies to a new or no key."""
+        session.execute(
+            update(AIModel).where(AIModel.provider_id == provider_id).values(
+                availability="unknown", last_validated_at=None,
+            )
+        )
 
     def set_key(self, provider_id: str, value: SecretStr) -> KeyStatus:
         self._require_registered(provider_id)
@@ -352,6 +387,7 @@ class AIAdmin:
                     last_test_status=None, last_tested_at=None, last_test_error_code=None,
                 )
             )
+            self._reset_availability(session, provider_id)
         return self.key_status(provider_id)
 
     def key_status(self, provider_id: str) -> KeyStatus:
@@ -383,6 +419,7 @@ class AIAdmin:
                     context_window_tokens=row.context_limit, max_output_tokens=row.max_output_tokens,
                     pricing_tier=entry.pricing_tier if entry else None,
                     price_configured=row.price_currency is not None, is_default=row.id == default_id,
+                    last_validated_at=row.last_validated_at,
                 ))
             elif entry is not None:
                 result.append(ModelStatus(

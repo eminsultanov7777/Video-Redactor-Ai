@@ -197,6 +197,14 @@ non-billable check; generation then works end-to-end through mocked transports.
 ≠ quota); endpoint/field drift (re-verify docs).
 **Complexity:** M (≈ 2 days).
 
+**Status (implemented, see `M2_BATCH_8_IMPLEMENTATION_REPORT.md`):** as planned, with two deliberate
+differences. (1) Only HTTP 404 from `models.get` is a definite `unavailable`; 403 is treated as an
+inconclusive `permission` error, because Google uses it for key/project problems that say nothing about the
+model. (2) The adapter capability is an optional `ModelAvailabilityChecker` protocol rather than a required
+`ProviderAdapter` method, so OpenRouter (8.3) is refused with `409` before any request instead of needing a stub.
+Verified against Google's API reference (`GET /v1beta/models/{model}`, `name` = `models/{model}`,
+`supportedGenerationMethods` such as `generateContent`); the reference states nothing about billing or 404s.
+
 ### 8.3 OpenRouter model availability (blocker if verifiable)
 
 **Difference from Gemini:** OpenRouter's model list is a public catalog; listing a model does not prove that

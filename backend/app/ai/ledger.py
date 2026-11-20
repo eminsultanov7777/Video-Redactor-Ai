@@ -14,6 +14,8 @@ from app.db.engine import Database
 from app.db.models import AI_MODEL_LESS_PURPOSE, AIUsage, utc_now
 
 PROVIDER_TEST_PURPOSE = AI_MODEL_LESS_PURPOSE
+#: A model-metadata availability check (M2 Batch 8.2); always names its real model.
+MODEL_CHECK_PURPOSE = "model_check"
 
 
 class LedgerError(RuntimeError):
@@ -109,6 +111,31 @@ class UsageLedger:
             gateway_request_id=str(attribution.gateway_request_id),
         ), attribution.idempotency_key)
 
+    def begin_model_check(
+        self, provider_id: str, model_id: str, attribution: UsageAttribution, attempt_id: str,
+    ) -> None:
+        """Insert the started row of a model-metadata check (purpose ``model_check``).
+
+        The real model is recorded. No price snapshot, token count or cost: the check reads
+        metadata only, so no usage exists to price.
+        """
+        if attribution.purpose != MODEL_CHECK_PURPOSE:
+            raise LedgerError()
+        self._insert(AIUsage(
+            id=attempt_id,
+            idempotency_key=attribution.idempotency_key,
+            provider_id=provider_id,
+            model_id=model_id,
+            requested_at=utc_now(),
+            outcome="started",
+            usage_source="unavailable",
+            cost_source="unavailable",
+            job_id=attribution.job_id,
+            project_id=attribution.project_id,
+            purpose=attribution.purpose,
+            gateway_request_id=str(attribution.gateway_request_id),
+        ), attribution.idempotency_key)
+
     def _insert(self, row: AIUsage, idempotency_key: str) -> None:
         try:
             with self._database.write() as session:
@@ -167,4 +194,4 @@ class UsageLedger:
             raise LedgerError() from None
 
 
-__all__ = ["DuplicateAttemptError", "LedgerError", "PROVIDER_TEST_PURPOSE", "UsageLedger"]
+__all__ = ["DuplicateAttemptError", "LedgerError", "PROVIDER_TEST_PURPOSE", "UsageLedger", "MODEL_CHECK_PURPOSE"]

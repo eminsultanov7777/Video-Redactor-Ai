@@ -28,11 +28,11 @@ from uuid import uuid4
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import exists, select, update
 
-from app.ai.contracts import ProviderId, UsageAttribution
+from app.ai.contracts import ModelId, ModelReference, ProviderId, UsageAttribution
 from app.ai.errors import ProviderError, ProviderErrorCategory
-from app.ai.ledger import PROVIDER_TEST_PURPOSE
+from app.ai.ledger import MODEL_CHECK_PURPOSE, PROVIDER_TEST_PURPOSE
 from app.db.engine import Database
-from app.db.models import AIProvider, Job, utc_now
+from app.db.models import AIModel, AIProvider, Job, utc_now
 from app.jobs.runtime import JobCancelled, JobContext, run_owned_thread
 
 DEFAULT_TEST_TIMEOUT_SECONDS = 30.0
@@ -142,4 +142,113 @@ async def provider_test(ctx: JobContext) -> ProviderTestResult:
     return ProviderTestResult(provider_id=options.provider_id, status="succeeded")
 
 
-__all__ = ["ProviderTestFailed", "ProviderTestInput", "ProviderTestResult", "provider_test"]
+# --------------------------------------------------------------------------- ai.model_check
+
+
+class ModelCheckInput(BaseModel):
+    model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
+
+    model_id: ModelId
+    timeout_seconds: float = Field(default=DEFAULT_TEST_TIMEOUT_SECONDS, gt=0, le=MAX_TEST_TIMEOUT_SECONDS)
+
+
+class ModelCheckResult(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    model_id: ModelId
+    availability: Literal["available", "unavailable"]
+    #: False when the key changed during the check, so the answer was not stored.
+    recorded: bool
+
+
+class ModelCheckFailed(Exception):
+    """The check was inconclusive; the message is the fixed public text for the error category."""
+
+    def __init__(self, category: ProviderErrorCategory, message: str) -> None:
+        super().__init__(f"model check failed ({category.value}): {message}")
+        self.category = category
+
+
+def _model_target(database: Database, model_id: str) -> tuple[str, str | None] | None:
+    """The model's provider and that provider's current key reference, read before the check."""
+    with database.read() as session:
+        model = session.get(AIModel, model_id)
+        if model is None:
+            return None
+        provider = session.get(AIProvider, model.provider_id)
+        return model.provider_id, provider.secret_ref if provider is not None else None
+
+
+def _record_availability(
+    database: Database, model_id: str, provider_id: str, secret_ref: str | None, available: bool, job_id: str,
+) -> RecordOutcome:
+    """Store a definite answer unless the job was asked to cancel or the checked key was replaced.
+
+    Same transaction rule as :func:`_record_status`: cancellation and key are re-checked inside
+    the write, which serializes with ``JobQueue.request_cancel`` and with key changes.
+    """
+    with database.write() as session:
+        if session.scalar(select(exists().where(Job.id == job_id, Job.cancel_requested == 1))):
+            return "cancelled"
+        if secret_ref is None or session.scalar(
+            select(AIProvider.secret_ref).where(AIProvider.id == provider_id)
+        ) != secret_ref:
+            return "key_changed"
+        result = session.execute(
+            update(AIModel).where(AIModel.id == model_id, AIModel.provider_id == provider_id).values(
+                availability="available" if available else "unavailable", last_validated_at=utc_now(),
+            )
+        )
+        return "stored" if result.rowcount == 1 else "key_changed"
+
+
+async def model_check(ctx: JobContext) -> ModelCheckResult:
+    """Check one model's availability from provider metadata. Inconclusive results change nothing."""
+    options = ModelCheckInput.model_validate(ctx.payload)
+    gateway = ctx.ai_gateway
+    if gateway is None:
+        raise ModelCheckFailed(ProviderErrorCategory.CONFIGURATION, "the AI gateway is not available")
+    database = ctx.queue.database
+    target = await run_owned_thread(_model_target, database, options.model_id)
+    if target is None:
+        raise ModelCheckFailed(ProviderErrorCategory.CONFIGURATION, "the model is not registered")
+    provider_id, checked_ref = target
+    attribution = UsageAttribution(
+        purpose=MODEL_CHECK_PURPOSE,
+        gateway_request_id=uuid4(),
+        idempotency_key=f"model_check:{ctx.job.id}:{ctx.job.attempts}",
+        job_id=ctx.job.id,
+        project_id=ctx.job.project_id,
+    )
+    await ctx.log(f"checking whether {options.model_id} is available")
+    try:
+        answer = await gateway.check_model(
+            ModelReference(provider_id=provider_id, model_id=options.model_id),
+            attribution=attribution, timeout_seconds=options.timeout_seconds,
+        )
+    except ProviderError as exc:
+        # Inconclusive: the stored availability is left exactly as it was.
+        raise ModelCheckFailed(exc.category, str(exc)) from None
+    ctx.check_cancelled()  # a cancellation the worker has already seen
+    outcome = await run_owned_thread(
+        _record_availability, database, options.model_id, provider_id, checked_ref, answer.available, ctx.job.id,
+    )
+    if outcome == "cancelled":  # requested but not yet seen by the lease keeper
+        raise JobCancelled from None
+    availability = "available" if answer.available else "unavailable"
+    if outcome == "stored":
+        await ctx.log(f"{options.model_id} is {availability} according to the provider's model metadata")
+    else:
+        await ctx.log("the API key changed during the check; the model's availability was not updated")
+    try:
+        ctx.check_cancelled()
+    except JobCancelled:
+        await ctx.log("the check result was recorded before the cancellation request")
+        raise
+    return ModelCheckResult(model_id=options.model_id, availability=availability, recorded=outcome == "stored")
+
+
+__all__ = [
+    "ModelCheckFailed", "ModelCheckInput", "ModelCheckResult", "ProviderTestFailed", "ProviderTestInput",
+    "ProviderTestResult", "model_check", "provider_test",
+]

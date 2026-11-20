@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
-from typing import Protocol
+from typing import Protocol, runtime_checkable
 
 from pydantic import SecretStr
 
 from app.ai.contracts import (
     GenerationRequest,
     GenerationResponse,
+    ModelAvailability,
     ModelInfo,
     ModelReference,
     ProviderId,
@@ -47,6 +48,20 @@ class ProviderAdapter(Protocol):
         ...
 
 
+@runtime_checkable
+class ModelAvailabilityChecker(Protocol):
+    """Optional adapter capability: check one model from provider metadata, without generation.
+
+    Adapters that cannot decide availability without generating text do not implement it.
+    """
+
+    async def check_model(
+        self, model: ModelInfo, *, credential: SecretStr, timeout_seconds: float,
+    ) -> ModelAvailability:
+        """Exactly one metadata request; a definite answer, or ``ProviderError`` if inconclusive."""
+        ...
+
+
 class ModelGateway(Protocol):
     """Provider-independent interface used by future application modules."""
 
@@ -74,5 +89,15 @@ class ModelGateway(Protocol):
         """One ledgered, model-less connectivity probe (purpose ``provider_test``); no generation."""
         ...
 
+    async def check_model(
+        self,
+        reference: ModelReference,
+        *,
+        attribution: UsageAttribution,
+        timeout_seconds: float,
+    ) -> ModelAvailability:
+        """One ledgered model-metadata check (purpose ``model_check``); no generation."""
+        ...
 
-__all__ = ["ModelGateway", "ProviderAdapter", "validate_timeout"]
+
+__all__ = ["ModelAvailabilityChecker", "ModelGateway", "ProviderAdapter", "validate_timeout"]

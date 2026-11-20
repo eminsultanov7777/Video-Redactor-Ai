@@ -9,10 +9,11 @@ from uuid import uuid4
 
 from pydantic import SecretStr, ValidationError
 
-from app.ai.adapters.base import ProviderAdapter
+from app.ai.adapters.base import ModelAvailabilityChecker, ProviderAdapter
 from app.ai.contracts import (
     GenerationRequest,
     GenerationResponse,
+    ModelAvailability,
     ModelInfo,
     ModelReference,
     ProviderHealth,
@@ -21,7 +22,7 @@ from app.ai.contracts import (
     validate_timeout,
 )
 from app.ai.errors import ProviderError, ProviderErrorCategory
-from app.ai.ledger import PROVIDER_TEST_PURPOSE, DuplicateAttemptError, LedgerError, UsageLedger
+from app.ai.ledger import MODEL_CHECK_PURPOSE, PROVIDER_TEST_PURPOSE, DuplicateAttemptError, LedgerError, UsageLedger
 from app.ai.manager import ProviderManager, ResolvedModel
 from app.ai.pricing import SQLITE_INT64_MAX, CostOverflowError, calculate_cost_nano_units
 from app.ai.secrets import (
@@ -239,9 +240,66 @@ class SQLAlchemyModelGateway:
             raise ProviderError(ProviderErrorCategory.INVALID_REQUEST, provider_id=provider_id)
 
         reference, adapter = await asyncio.to_thread(self._manager.resolve_provider_for_test, provider_id)
+
+        async def call(credential: SecretStr) -> ProviderHealth:
+            health = await adapter.test_connection(credential=credential, timeout_seconds=timeout_seconds)
+            if not isinstance(health, ProviderHealth) or health.provider_id != provider_id:
+                raise ProviderError(ProviderErrorCategory.RESPONSE_INVALID, provider_id=provider_id)
+            return health
+
+        return await self._ledgered_probe(
+            provider_id, reference,
+            lambda attempt_id: self._ledger.begin_provider_test(provider_id, attribution, attempt_id), call,
+        )
+
+    async def check_model(
+        self,
+        reference: ModelReference,
+        *,
+        attribution: UsageAttribution,
+        timeout_seconds: float,
+    ) -> ModelAvailability:
+        """One ledgered model-metadata check through the provider's adapter; never generates text.
+
+        Resolves the registered, enabled model of an enabled provider with a key (its current
+        availability is irrelevant), then follows the probe sequence of :meth:`test_provider`
+        with purpose ``model_check`` and the real model ID in the ledger. Adapters that cannot
+        check from metadata are refused before any credential is read or request is sent.
+        """
+        try:
+            validate_timeout(timeout_seconds)
+        except (TypeError, ValueError):
+            raise ProviderError(ProviderErrorCategory.INVALID_REQUEST) from None
+        provider_id = reference.provider_id
+        if attribution.purpose != MODEL_CHECK_PURPOSE:
+            raise ProviderError(ProviderErrorCategory.INVALID_REQUEST, provider_id=provider_id)
+
+        resolved, adapter = await asyncio.to_thread(self._manager.resolve_for_model_check, reference)
+        if not isinstance(adapter, ModelAvailabilityChecker) or resolved.secret_reference is None:
+            raise ProviderError(ProviderErrorCategory.CONFIGURATION, provider_id=provider_id)
+        model = resolved.model
+
+        async def call(credential: SecretStr) -> ModelAvailability:
+            result = await adapter.check_model(model, credential=credential, timeout_seconds=timeout_seconds)
+            if not isinstance(result, ModelAvailability) or result.model_id != model.reference.model_id:
+                raise ProviderError(ProviderErrorCategory.RESPONSE_INVALID, provider_id=provider_id)
+            return result
+
+        return await self._ledgered_probe(
+            provider_id, resolved.secret_reference,
+            lambda attempt_id: self._ledger.begin_model_check(
+                provider_id, model.reference.model_id, attribution, attempt_id),
+            call,
+        )
+
+    async def _ledgered_probe(self, provider_id, secret_reference, begin, call):
+        """Credential, then the ``started`` row, then exactly one adapter call and one terminal outcome.
+
+        Shared by the metadata probes. Usage and cost are always unavailable (NULL).
+        """
         try:
             secret_store = await asyncio.to_thread(self._get_secret_store)
-            credential = await asyncio.to_thread(secret_store.get, reference)
+            credential = await asyncio.to_thread(secret_store.get, secret_reference)
             if not isinstance(credential, SecretStr):
                 raise TypeError("SecretStore returned an invalid credential value")
         except Exception:
@@ -249,7 +307,7 @@ class SQLAlchemyModelGateway:
 
         attempt_id = str(uuid4())
         try:
-            await _run_owned_thread(self._ledger.begin_provider_test, provider_id, attribution, attempt_id)
+            await _run_owned_thread(begin, attempt_id)
         except DuplicateAttemptError:
             raise ProviderError(ProviderErrorCategory.INVALID_REQUEST, provider_id=provider_id) from None
         except asyncio.CancelledError:
@@ -265,9 +323,7 @@ class SQLAlchemyModelGateway:
 
         try:
             try:
-                health = await adapter.test_connection(credential=credential, timeout_seconds=timeout_seconds)
-                if not isinstance(health, ProviderHealth) or health.provider_id != provider_id:
-                    raise ProviderError(ProviderErrorCategory.RESPONSE_INVALID, provider_id=provider_id)
+                result = await call(credential)
             except ProviderError as exc:
                 await self._finish_probe(attempt_id, outcome=self._outcome_for_error(exc.category),
                                          error_category=exc.category.value,
@@ -278,10 +334,11 @@ class SQLAlchemyModelGateway:
                                          error_category=ProviderErrorCategory.CANCELLED.value)
                 raise
             except Exception:
-                await self._finish_probe(attempt_id, outcome="unknown", error_category=ProviderErrorCategory.UNKNOWN.value)
+                await self._finish_probe(attempt_id, outcome="unknown",
+                                         error_category=ProviderErrorCategory.UNKNOWN.value)
                 raise ProviderError(ProviderErrorCategory.UNKNOWN, provider_id=provider_id) from None
-            await self._finish_probe(attempt_id, outcome="succeeded", provider_request_id=health.provider_request_id)
-            return health
+            await self._finish_probe(attempt_id, outcome="succeeded", provider_request_id=result.provider_request_id)
+            return result
         finally:
             del credential
 

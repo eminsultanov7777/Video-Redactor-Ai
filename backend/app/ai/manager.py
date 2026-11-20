@@ -52,7 +52,7 @@ class ProviderManager:
             if provider_id != adapter.provider_id:
                 raise ValueError("adapter registry key does not match its provider identifier")
 
-    def _load(self, reference: ModelReference) -> ResolvedModel:
+    def _load(self, reference: ModelReference, *, require_available: bool = True) -> ResolvedModel:
         try:
             with self._database.read() as session:
                 row = session.execute(
@@ -65,7 +65,7 @@ class ProviderManager:
                 model_row, provider_row = row
                 if not provider_row.enabled or not model_row.enabled:
                     raise _configuration_error(reference.provider_id)
-                if model_row.availability != "available":
+                if require_available and model_row.availability != "available":
                     raise ProviderError(
                         ProviderErrorCategory.PROVIDER_UNAVAILABLE, provider_id=reference.provider_id,
                     )
@@ -133,6 +133,15 @@ class ProviderManager:
         except Exception:
             raise _configuration_error(provider_id) from None
         return reference, adapter
+
+    def resolve_for_model_check(self, reference: ModelReference) -> tuple[ResolvedModel, ProviderAdapter]:
+        """An enabled, registered model of an enabled provider with a key, whatever its current
+        availability (finding that out is the point of the check). Nothing is substituted."""
+        resolved = self._load(reference, require_available=False)
+        adapter = self._adapters.get(resolved.provider_id)
+        if adapter is None or resolved.secret_reference is None:
+            raise _configuration_error(resolved.provider_id)
+        return resolved, adapter
 
     def resolve_model(self, reference: ModelReference) -> ModelInfo:
         """Resolve a usable, explicitly selected model; never apply a fallback."""

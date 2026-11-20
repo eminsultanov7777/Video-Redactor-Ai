@@ -291,6 +291,26 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/ai/models/check": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Check Model
+         * @description Queue an ``ai.model_check`` job (one metadata request, no generation); poll ``status_url``.
+         */
+        post: operations["check_model_api_v1_ai_models_check_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/ai/default-model": {
         parameters: {
             query?: never;
@@ -591,6 +611,11 @@ export interface components {
             /** Next After */
             next_after: number;
         };
+        /** ModelCheckIn */
+        ModelCheckIn: {
+            /** Model Id */
+            model_id: string;
+        };
         /** ModelOut */
         ModelOut: {
             /** Id */
@@ -622,6 +647,8 @@ export interface components {
             price_configured: boolean;
             /** Is Default */
             is_default: boolean;
+            /** Last Validated At */
+            last_validated_at: string | null;
         };
         /** ProviderOut */
         ProviderOut: {
@@ -1324,6 +1351,39 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["ModelOut"][];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    check_model_api_v1_ai_models_check_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ModelCheckIn"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ProviderTestOut"];
                 };
             };
             /** @description Validation Error */

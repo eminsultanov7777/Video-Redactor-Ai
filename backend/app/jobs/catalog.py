@@ -3,7 +3,14 @@
 from __future__ import annotations
 
 from app.config import Settings
-from app.jobs.ai_jobs import ProviderTestInput, ProviderTestResult, provider_test
+from app.jobs.ai_jobs import (
+    ModelCheckInput,
+    ModelCheckResult,
+    ProviderTestInput,
+    ProviderTestResult,
+    model_check,
+    provider_test,
+)
 from app.jobs.handlers import BackupResult, DemoInput, DemoResult, backup_database, demo_steps
 from app.jobs.runtime import HandlerRegistry, JobType, NoInput
 from app.jobs.states import RetryPolicy
@@ -21,6 +28,13 @@ AI_PROVIDER_TEST = JobType(
     description="Check that an AI provider accepts the configured API key (no text generation).",
 )
 
+#: Started through ``POST /api/v1/ai/models/check``; one metadata request, no retry, no generation.
+AI_MODEL_CHECK = JobType(
+    "ai.model_check", model_check, RetryPolicy.FAIL, payload_model=ModelCheckInput,
+    result_model=ModelCheckResult, heavy=False, user_startable=False, max_attempts=1,
+    description="Check one AI model's availability from provider metadata (no text generation).",
+)
+
 DEMO_TYPES = tuple(
     JobType(name, demo_steps, policy, payload_model=DemoInput, result_model=DemoResult, heavy=True,
             user_startable=True, description=description)
@@ -34,7 +48,7 @@ DEMO_TYPES = tuple(
 
 def default_registry(settings: Settings) -> HandlerRegistry:
     """Job types available to the worker and, where marked user-startable, to the API."""
-    registry = HandlerRegistry([SYSTEM_BACKUP, AI_PROVIDER_TEST])
+    registry = HandlerRegistry([SYSTEM_BACKUP, AI_PROVIDER_TEST, AI_MODEL_CHECK])
     if settings.enable_demo_jobs:
         for job_type in DEMO_TYPES:
             registry.register(job_type)

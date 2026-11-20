@@ -89,6 +89,12 @@ class ModelOut(_Strict):
     pricing_tier: Literal["free", "paid"] | None
     price_configured: bool
     is_default: bool
+    #: When a model check last decided availability; ``null`` if never or since the key changed.
+    last_validated_at: datetime | None
+
+
+class ModelCheckIn(_Strict):
+    model_id: ModelId
 
 
 class DefaultModelIn(_Strict):
@@ -237,6 +243,19 @@ def test_provider(request: Request, provider_id: ProviderPath, body: ProviderTes
 @router.get("/models", response_model=list[ModelOut])
 def list_models(request: Request, provider: ProviderId | None = Query(default=None)) -> list[ModelOut]:
     return [ModelOut(**vars(item)) for item in _call(_admin(request).list_models, provider)]
+
+
+@router.post("/models/check", response_model=ProviderTestOut, status_code=status.HTTP_202_ACCEPTED)
+def check_model(request: Request, body: ModelCheckIn) -> ProviderTestOut:
+    """Queue an ``ai.model_check`` job (one metadata request, no generation); poll ``status_url``."""
+    _call(_admin(request).ensure_model_checkable, body.model_id)
+    registry: HandlerRegistry = request.app.state.registry
+    queue: JobQueue = request.app.state.queue
+    try:
+        job = registry.enqueue(queue, "ai.model_check", {"model_id": body.model_id})
+    except (UnsafePayloadError, InvalidJobInputError):
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, "invalid model check request") from None
+    return ProviderTestOut(job_id=job.id, status=job.status, status_url=f"/api/v1/jobs/{job.id}")
 
 
 @router.get("/default-model", response_model=DefaultModelOut)
