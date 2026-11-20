@@ -77,14 +77,17 @@ system.
   data is used only if it is private (its access list is never changed);
   otherwise, or if the access list cannot be read or interpreted, the studio
   refuses to start with an explanation. The sensitive folders must be private
-  too. The default location under `%LOCALAPPDATA%` is user-only. Settings → Diagnostics reads the binary
-  ACL of `db`, `backups`, `logs` and `run` and warns about every allow rule
-  for a broad group (Everyone, Users, Authenticated Users, Interactive, Guests,
-  Anonymous, Local, Network), including conditional and contents-only rules.
-  It fails closed: deny rules never cancel a warning, and a missing access
-  list, an unrecognised rule or an unreadable descriptor is shown as
-  "requires review", never as private. A custom `STUDIO_DATA_ROOT` should be a
-  private folder, not a shared one.
+  too. "Private" is an allowlist of SIDs, not a list of known broad groups:
+  every allow rule (ordinary, object, conditional/callback, inherited,
+  inherit-only) must grant access only to the current user's SID (read from
+  the process token), SYSTEM or BUILTIN\Administrators; OWNER RIGHTS counts
+  only when the folder's owner is one of those. Any other user, group or
+  capability SID makes the folder not private. Deny rules never cancel an
+  allow; a missing access list, an unrecognised rule, an unreadable
+  descriptor or an unresolvable user SID is never private. Settings →
+  Diagnostics shows the same assessment for `db`, `backups`, `logs` and `run`,
+  naming each unapproved principal. A custom `STUDIO_DATA_ROOT` should be a
+  new folder (the studio creates it privately) or one only you can access.
 * Child processes (FFmpeg, the dev servers) start inside a Windows Job Object
   atomically at creation, so none can outlive the process that started it.
   Dev-launcher children get an explicit environment allowlist (Windows basics,

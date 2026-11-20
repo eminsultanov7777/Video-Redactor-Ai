@@ -4,23 +4,33 @@ The data root holds the database, backups, logs and the session token. When the
 studio *creates* a data root, it gives it a protected (non-inherited) DACL that
 grants full control only to the current user, SYSTEM and the Administrators
 group; new files and folders inside inherit it. An existing folder's ACL is
-never changed: :func:`broad_access` reports whether broad groups can access it,
-so Diagnostics can warn.
+never changed.
 
-ACLs are inspected from the binary security descriptor returned by the Win32
-API and parsed into typed ACEs (not by pattern-matching SDDL text). The
-assessment fails closed:
+Privacy policy (an allowlist of principals, not a blocklist of "broad" groups).
+A folder is private only if **every** allow ACE in its DACL grants access to a
+permitted SID:
 
-* every allow ACE for a broad group (Everyone, Users, Authenticated Users, ...)
-  is reported, including conditional/callback and object allow ACEs and
-  inherit-only ACEs (which grant access to the folder's contents);
-* deny ACEs never cancel a reported allow (effective-access evaluation is not
-  attempted, so the result can only err towards a warning);
-* a missing (NULL) DACL, an ACE type that is not a known allow/deny type, or a
-  malformed descriptor is reported as requiring review - never as private.
+* the current user's SID, read from this process's access token;
+* SYSTEM (``S-1-5-18``);
+* BUILTIN Administrators (``S-1-5-32-544``);
+* OWNER RIGHTS (``S-1-3-4``) only when the folder's owner SID, read from the same
+  security descriptor, is itself one of the above (OWNER RIGHTS grants access to
+  whoever owns the object).
 
-Implemented with the Win32 security API through ctypes (no shell commands).
-On other platforms these functions are no-ops.
+SIDs are compared as SIDs; account names are used only to make messages
+readable. Every allow form is examined - ordinary, object, callback/conditional
+(``XA``/``ZA``), inherited and inherit-only (which grants access to the folder's
+contents). The assessment fails closed:
+
+* deny ACEs never cancel an allow (effective access is not computed, so the
+  result can only err towards refusing);
+* a NULL DACL, an ACE type that is not a known allow/deny type, a malformed
+  descriptor, or a failure to read the ACL or resolve the current user's SID
+  is never reported as private.
+
+ACLs are read as binary security descriptors from the Win32 API (ctypes, no
+shell commands) and parsed into typed ACEs. On other platforms these
+functions are no-ops.
 """
 
 from __future__ import annotations
@@ -32,6 +42,7 @@ from ctypes import wintypes
 from dataclasses import dataclass
 from pathlib import Path
 
+OWNER_SECURITY_INFORMATION = 0x00000001
 DACL_SECURITY_INFORMATION = 0x00000004
 PROTECTED_DACL_SECURITY_INFORMATION = 0x80000000
 SDDL_REVISION_1 = 1
@@ -57,7 +68,12 @@ OBJECT_TYPES = {ACCESS_ALLOWED_OBJECT, ACCESS_DENIED_OBJECT, ACCESS_ALLOWED_CALL
 CALLBACK_TYPES = {ACCESS_ALLOWED_CALLBACK, ACCESS_DENIED_CALLBACK, ACCESS_ALLOWED_CALLBACK_OBJECT,
                   ACCESS_DENIED_CALLBACK_OBJECT}
 
-#: Well-known principals that make a folder accessible to other accounts on the machine.
+SYSTEM_SID = "S-1-5-18"
+ADMINISTRATORS_SID = "S-1-5-32-544"
+OWNER_RIGHTS_SID = "S-1-3-4"
+
+#: Friendly names for well-known groups that make a folder accessible to other accounts on the
+#: machine. Used for readable messages only; the privacy decision is the permitted-SID allowlist.
 BROAD_PRINCIPALS = {
     "S-1-1-0": "Everyone",
     "S-1-5-32-545": "Users",
@@ -84,17 +100,18 @@ class Ace:
 
 @dataclass(frozen=True)
 class AclAssessment:
-    #: Broad groups with an allow ACE, e.g. "Everyone", "Users (conditional)".
-    broad: tuple[str, ...]
+    #: Principals outside the permitted set that an allow ACE grants access to,
+    #: e.g. "Everyone", "Users (conditional)", "CodexSandboxUsers (S-1-5-21-...-1002)".
+    unapproved: tuple[str, ...]
     #: Rules that could not be interpreted; each requires review.
     unknown: tuple[str, ...]
 
     @property
     def private(self) -> bool:
-        return not self.broad and not self.unknown
+        return not self.unapproved and not self.unknown
 
     def messages(self) -> list[str]:
-        return [*self.broad, *(f"{item} - requires review" for item in self.unknown)]
+        return [*self.unapproved, *(f"{item} - requires review" for item in self.unknown)]
 
 
 # --------------------------------------------------------------------------- binary parsing
@@ -113,6 +130,16 @@ def _sid_string(data: bytes, offset: int) -> tuple[str, int]:
         raise _Malformed("invalid SID")
     subs = struct.unpack_from(f"<{count}I", data, offset + 8)
     return "S-1-" + "-".join(str(part) for part in (authority, *subs)), end
+
+
+def parse_owner(descriptor: bytes) -> str | None:
+    """Owner SID of a self-relative security descriptor, or ``None`` if it carries no owner."""
+    if len(descriptor) < 20:
+        raise _Malformed("security descriptor too short")
+    owner_offset = struct.unpack_from("<I", descriptor, 4)[0]
+    if owner_offset == 0:
+        return None
+    return _sid_string(descriptor, owner_offset)[0]
 
 
 def parse_dacl(descriptor: bytes) -> list[Ace] | None:
@@ -156,33 +183,60 @@ def parse_dacl(descriptor: bytes) -> list[Ace] | None:
     return aces
 
 
-def assess_descriptor(descriptor: bytes) -> AclAssessment:
+def assess_descriptor(descriptor: bytes, permitted: frozenset[str],
+                      describe=None) -> AclAssessment:
+    """Apply the permitted-principal policy to a self-relative security descriptor.
+
+    ``permitted`` is the set of SIDs allowed to hold access; ``describe`` optionally turns a SID
+    into a readable name for messages (it never influences the decision).
+    """
     try:
         aces = parse_dacl(descriptor)
+        owner = parse_owner(descriptor)
     except _Malformed as exc:
         return AclAssessment((), (f"unreadable access list ({exc})",))
     if aces is None:
         return AclAssessment(("Everyone (no access list: full access for all)",), ())
-    broad: list[str] = []
+    unapproved: list[str] = []
     unknown: list[str] = []
     for ace in aces:
         if ace.type in DENY_TYPES:
-            continue  # deny ACEs never cancel a reported allow (fail closed)
-        if ace.type not in ALLOW_TYPES:
+            continue  # deny ACEs never cancel an allow (fail closed)
+        if ace.type not in ALLOW_TYPES or ace.sid is None:
             unknown.append(f"unrecognised access rule type 0x{ace.type:02x}")
             continue
-        if ace.mask == 0 or ace.sid not in BROAD_PRINCIPALS:
+        if ace.mask == 0:
+            continue  # an allow ACE that grants nothing
+        if ace.sid in permitted:
             continue
-        name = BROAD_PRINCIPALS[ace.sid]
-        qualifiers = []
-        if ace.type in CALLBACK_TYPES:
-            qualifiers.append("conditional")
-        if ace.flags & INHERIT_ONLY_ACE:
-            qualifiers.append("contents only")
-        label = f"{name} ({', '.join(qualifiers)})" if qualifiers else name
-        if label not in broad:
-            broad.append(label)
-    return AclAssessment(tuple(broad), tuple(unknown))
+        if ace.sid == OWNER_RIGHTS_SID and owner is not None and owner in permitted:
+            continue  # OWNER RIGHTS resolves to the owner, which is itself permitted
+        label = _label(ace, owner, describe)
+        if label not in unapproved:
+            unapproved.append(label)
+    return AclAssessment(tuple(unapproved), tuple(unknown))
+
+
+def _label(ace: Ace, owner: str | None, describe) -> str:
+    sid = str(ace.sid)
+    if sid in BROAD_PRINCIPALS:
+        name = BROAD_PRINCIPALS[sid]
+    elif sid == OWNER_RIGHTS_SID:
+        name = f"OWNER RIGHTS (owner {owner or 'unknown'} is not permitted)"
+    else:
+        display = None
+        if describe is not None:
+            try:
+                display = describe(sid)
+            except Exception:  # a name is only for the message; never affects the decision
+                display = None
+        name = f"{display} ({sid})" if display else sid
+    qualifiers = []
+    if ace.type in CALLBACK_TYPES:
+        qualifiers.append("conditional")
+    if ace.flags & INHERIT_ONLY_ACE:
+        qualifiers.append("contents only")
+    return f"{name} ({', '.join(qualifiers)})" if qualifiers else name
 
 
 # --------------------------------------------------------------------------- Win32 access
@@ -225,6 +279,33 @@ def current_user_sid() -> str:
         kernel.CloseHandle(token)
 
 
+def permitted_sids() -> frozenset[str]:
+    """The SIDs allowed to hold access to the data root; raises AclError if the user SID is unknown."""
+    return frozenset({current_user_sid(), SYSTEM_SID, ADMINISTRATORS_SID})
+
+
+def account_name(sid: str) -> str | None:
+    """``DOMAIN\\name`` for a SID, for messages only."""
+    advapi, kernel = _advapi(), _kernel()
+    advapi.ConvertStringSidToSidW.argtypes = [wintypes.LPCWSTR, ctypes.POINTER(ctypes.c_void_p)]
+    advapi.LookupAccountSidW.argtypes = [wintypes.LPCWSTR, ctypes.c_void_p, wintypes.LPWSTR,
+                                         ctypes.POINTER(wintypes.DWORD), wintypes.LPWSTR,
+                                         ctypes.POINTER(wintypes.DWORD), ctypes.POINTER(ctypes.c_int)]
+    kernel.LocalFree.argtypes = [ctypes.c_void_p]
+    pointer = ctypes.c_void_p()
+    if not advapi.ConvertStringSidToSidW(sid, ctypes.byref(pointer)):
+        return None
+    try:
+        name, domain = ctypes.create_unicode_buffer(256), ctypes.create_unicode_buffer(256)
+        name_size, domain_size, use = wintypes.DWORD(256), wintypes.DWORD(256), ctypes.c_int()
+        if not advapi.LookupAccountSidW(None, pointer, name, ctypes.byref(name_size), domain,
+                                        ctypes.byref(domain_size), ctypes.byref(use)):
+            return None
+        return f"{domain.value}\\{name.value}" if domain.value else name.value
+    finally:
+        kernel.LocalFree(pointer)
+
+
 def private_sddl(user_sid: str) -> str:
     """Protected DACL: full control for the user, SYSTEM and Administrators, inherited by children."""
     return f"D:P(A;OICI;FA;;;{user_sid})(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)"
@@ -260,14 +341,15 @@ def make_private(path: Path) -> None:
 
 
 def file_descriptor(path: Path) -> bytes:
-    """The DACL part of ``path``'s security descriptor, self-relative, as returned by Windows."""
+    """Owner and DACL of ``path``'s security descriptor, self-relative, as returned by Windows."""
     advapi = _advapi()
     advapi.GetFileSecurityW.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, ctypes.c_void_p, wintypes.DWORD,
                                         ctypes.POINTER(wintypes.DWORD)]
     size = wintypes.DWORD()
-    advapi.GetFileSecurityW(str(path), DACL_SECURITY_INFORMATION, None, 0, ctypes.byref(size))
+    requested = OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION
+    advapi.GetFileSecurityW(str(path), requested, None, 0, ctypes.byref(size))
     buffer = ctypes.create_string_buffer(max(size.value, 1))
-    if not advapi.GetFileSecurityW(str(path), DACL_SECURITY_INFORMATION, buffer, size, ctypes.byref(size)):
+    if not advapi.GetFileSecurityW(str(path), requested, buffer, size, ctypes.byref(size)):
         raise AclError(ctypes.get_last_error(), f"could not read the access list of {path}")
     return buffer.raw[: size.value]
 
@@ -292,11 +374,13 @@ def dacl_sddl(path: Path) -> str:
 
 
 def assess_path(path: Path) -> AclAssessment:
+    """The permitted-principal assessment of ``path``. Raises AclError if the ACL cannot be read
+    or the current user's SID cannot be determined (callers must treat that as not private)."""
     if os.name != "nt" or not path.exists():
         return AclAssessment((), ())
-    return assess_descriptor(file_descriptor(path))
+    return assess_descriptor(file_descriptor(path), permitted_sids(), describe=account_name)
 
 
 def broad_access(path: Path) -> list[str]:
-    """Why ``path`` is not private: broad groups allowed access and rules needing review; [] if private."""
+    """Why ``path`` is not private: principals outside the permitted set and rules needing review."""
     return assess_path(path).messages()

@@ -10,7 +10,14 @@ from pathlib import Path
 import pytest
 
 from app.storage import acl
-from app.storage.acl import assess_descriptor, current_user_sid, dacl_sddl, descriptor_from_sddl, private_sddl
+from app.storage.acl import (
+    assess_descriptor,
+    current_user_sid,
+    dacl_sddl,
+    descriptor_from_sddl,
+    permitted_sids,
+    private_sddl,
+)
 from app.storage.paths import SENSITIVE_FOLDERS, DataLayout, DataRootNotPrivateError, UnsafeDataRootError
 
 pytestmark = pytest.mark.skipif(os.name != "nt", reason="Windows junctions, symbolic links and ACLs")
@@ -104,7 +111,7 @@ def test_a_new_root_is_always_initialised_private(tmp_path):
 # --------------------------------------------------------------------------- typed ACL assessment
 
 def sddl(text: str) -> list[str]:
-    return assess_descriptor(descriptor_from_sddl(text)).messages()
+    return assess_descriptor(descriptor_from_sddl(text), permitted_sids()).messages()
 
 
 def test_ordinary_broad_allow_aces_are_reported():
@@ -159,18 +166,18 @@ def descriptor(*aces: bytes) -> bytes:
 def test_callback_object_allow_ace_za_is_reported():
     guid = bytes(range(16))
     body = struct.pack("<II", 0x120089, 1) + guid + sid_bytes("S-1-1-0") + b"artx"  # condition data
-    assert assess_descriptor(descriptor(ace(acl.ACCESS_ALLOWED_CALLBACK_OBJECT, body))).messages() == [
+    assert assess_descriptor(descriptor(ace(acl.ACCESS_ALLOWED_CALLBACK_OBJECT, body)), permitted_sids()).messages() == [
         "Everyone (conditional)"]
 
 
 def test_object_allow_ace_with_both_guids_is_reported():
     body = struct.pack("<II", 0x1F01FF, 3) + bytes(16) + bytes(16) + sid_bytes("S-1-5-32-545")
-    assert assess_descriptor(descriptor(ace(acl.ACCESS_ALLOWED_OBJECT, body))).messages() == ["Users"]
+    assert assess_descriptor(descriptor(ace(acl.ACCESS_ALLOWED_OBJECT, body)), permitted_sids()).messages() == ["Users"]
 
 
 def test_unsupported_ace_forms_fail_closed():
     label = ace(0x11, struct.pack("<I", 0x1) + sid_bytes("S-1-16-8192"))  # mandatory label in a DACL
-    result = assess_descriptor(descriptor(label))
+    result = assess_descriptor(descriptor(label), permitted_sids())
     assert not result.private
     assert result.messages() == ["unrecognised access rule type 0x11 - requires review"]
 
@@ -182,7 +189,7 @@ def test_unsupported_ace_forms_fail_closed():
     struct.pack("<BBHIIII", 1, 0, 0x0004, 0, 0, 0, 20) + bytes(8),          # not self-relative
 ])
 def test_malformed_descriptors_fail_closed(data):
-    result = assess_descriptor(data)
+    result = assess_descriptor(data, permitted_sids())
     assert not result.private and result.messages()[0].startswith("unreadable access list")
 
 
@@ -328,3 +335,171 @@ def test_an_existing_inherited_private_root_is_accepted_without_changes(tmp_path
     before = dacl_sddl(root)
     DataLayout(root).ensure()
     assert dacl_sddl(root) == before
+
+
+# --------------------------------------------------------------------------- permitted-principal policy
+#
+# The privacy decision is an allowlist of SIDs (current user, SYSTEM, Administrators), not a list of
+# known "broad" groups. These tests use real SIDs of principals that exist on every Windows machine:
+# the built-in local group "Event Log Readers" (S-1-5-32-573) and the local Guest user
+# (<machine domain>-501), plus the exact group from the Codex reproduction when it exists.
+
+EVENT_LOG_READERS = "S-1-5-32-573"
+
+
+def local_guest_sid() -> str:
+    machine_domain = current_user_sid().rsplit("-", 1)[0]
+    return f"{machine_domain}-501"
+
+
+def local_group_sid(name: str) -> str | None:
+    completed = subprocess.run(
+        ["powershell", "-NoProfile", "-Command", f"(Get-LocalGroup -Name '{name}' -ErrorAction SilentlyContinue).SID.Value"],
+        capture_output=True, text=True, check=False)
+    value = completed.stdout.strip()
+    return value or None
+
+
+def grant(path: Path, sid: str, rights: str = "(OI)(CI)F") -> None:
+    subprocess.run(["icacls", str(path), "/grant", f"*{sid}:{rights}"], check=True, capture_output=True)
+
+
+def test_the_permitted_principals_are_accepted():
+    uid = current_user_sid()
+    assert sddl(f"D:P(A;OICI;FA;;;{uid})") == []
+    assert sddl("D:P(A;OICI;FA;;;SY)") == []
+    assert sddl("D:P(A;OICI;FA;;;BA)") == []
+    assert permitted_sids() == frozenset({uid, "S-1-5-18", "S-1-5-32-544"})
+
+
+def test_a_specific_unlisted_local_group_is_rejected():
+    messages = sddl(f"D:(A;OICI;FA;;;{EVENT_LOG_READERS})(A;OICI;FA;;;SY)")
+    assert len(messages) == 1 and EVENT_LOG_READERS in messages[0]  # SYSTEM is permitted, the group is not
+
+
+def test_a_specific_unlisted_local_user_is_rejected():
+    guest = local_guest_sid()
+    assert [m for m in sddl(f"D:(A;;FR;;;{guest})") if guest in m]
+
+
+def test_inherited_and_inherit_only_grants_to_unlisted_sids_are_rejected():
+    assert sddl(f"D:(A;OICIID;FA;;;{EVENT_LOG_READERS})")
+    assert sddl(f"D:(A;OICIIO;FA;;;{EVENT_LOG_READERS})")[0].endswith("(contents only)")
+
+
+def test_object_and_callback_allows_for_unlisted_sids_are_rejected():
+    body = struct.pack("<II", 0x1F01FF, 1) + bytes(16) + sid_bytes(EVENT_LOG_READERS)
+    result = assess_descriptor(descriptor(ace(acl.ACCESS_ALLOWED_OBJECT, body)), permitted_sids())
+    assert not result.private and EVENT_LOG_READERS in result.messages()[0]
+    conditional = sddl(f"D:(XA;OICI;GR;;;{EVENT_LOG_READERS};(Member_of {{SID(BA)}}))")
+    assert conditional and conditional[0].endswith("(conditional)")
+    callback_object = struct.pack("<II", 0x120089, 0) + sid_bytes(local_guest_sid()) + b"artx"
+    result = assess_descriptor(descriptor(ace(acl.ACCESS_ALLOWED_CALLBACK_OBJECT, callback_object)), permitted_sids())
+    assert not result.private
+
+
+def test_deny_aces_do_not_hide_an_unapproved_allow():
+    assert sddl(f"D:(D;OICI;FA;;;{EVENT_LOG_READERS})(A;OICI;FA;;;{EVENT_LOG_READERS})")
+    assert sddl(f"D:(A;OICI;FA;;;{EVENT_LOG_READERS})(D;OICI;FA;;;{EVENT_LOG_READERS})")
+
+
+def test_owner_rights_is_accepted_only_for_a_permitted_owner():
+    uid = current_user_sid()
+    assert sddl(f"O:{uid}D:P(A;OICI;FA;;;OW)(A;OICI;FA;;;SY)") == []
+    assert sddl("O:BAD:P(A;OICI;FA;;;OW)") == []
+    rejected = sddl(f"O:{EVENT_LOG_READERS}D:P(A;OICI;FA;;;OW)")
+    assert rejected and "OWNER RIGHTS" in rejected[0]
+    assert sddl("D:P(A;OICI;FA;;;OW)"), "OWNER RIGHTS without a known owner must not count as private"
+
+
+def test_creator_owner_and_capability_sids_are_not_permitted():
+    assert sddl("D:(A;OICIIO;FA;;;CO)")
+    assert sddl("D:(A;OICI;FA;;;S-1-15-3-1024-1)")
+
+
+def test_an_unresolvable_current_user_fails_closed(tmp_path, monkeypatch):
+    root = tmp_path / "studio"
+    root.mkdir()
+    (root / "data.txt").write_text("x", encoding="utf-8")
+
+    def unknown_user() -> str:
+        raise acl.AclError(1332, "simulated: the current user's SID could not be resolved")
+
+    monkeypatch.setattr(acl, "current_user_sid", unknown_user)
+    with pytest.raises(DataRootNotPrivateError, match="could not be read"):
+        DataLayout(root).ensure()
+    assert not (root / "db").exists()
+
+
+def _refused_unchanged(root: Path, expected: str) -> None:
+    before = dacl_sddl(root)
+    with pytest.raises(DataRootNotPrivateError) as error:
+        DataLayout(root).ensure()
+    assert expected in str(error.value)
+    assert dacl_sddl(root) == before, "a refused data root must not be re-permissioned"
+    for name in SENSITIVE_FOLDERS:
+        assert not (root / name).exists(), f"{name} was created under a refused root"
+
+
+def content_root(tmp_path: Path) -> Path:
+    root = tmp_path / "existing-studio"
+    root.mkdir()
+    (root / "existing.txt").write_text("user data", encoding="utf-8")
+    assert acl.broad_access(root) == [], "test precondition: the root starts private"
+    return root
+
+
+def test_real_grant_to_a_builtin_local_group_is_refused(tmp_path):
+    root = content_root(tmp_path)
+    grant(root, EVENT_LOG_READERS)
+    assert any(EVENT_LOG_READERS in message for message in acl.broad_access(root))
+    _refused_unchanged(root, EVENT_LOG_READERS)
+
+
+def test_real_grant_to_a_local_user_is_refused(tmp_path):
+    root = content_root(tmp_path)
+    guest = local_guest_sid()
+    grant(root, guest, "R")
+    _refused_unchanged(root, guest)
+
+
+def test_codex_reproduction_with_the_codexsandboxusers_group(tmp_path):
+    """The exact Codex finding: full inheritable access for the local group CodexSandboxUsers."""
+    sid = local_group_sid("CodexSandboxUsers")
+    if sid is None:
+        pytest.skip("the local group CodexSandboxUsers does not exist on this machine")
+    root = content_root(tmp_path)
+    grant(root, sid)
+    assessment = acl.assess_path(root)
+    assert not assessment.private and any(sid in item for item in assessment.unapproved)
+    _refused_unchanged(root, sid)
+
+
+def test_real_inherited_grant_from_the_parent_is_refused(tmp_path):
+    parent = tmp_path / "shared-parent"
+    parent.mkdir()
+    grant(parent, EVENT_LOG_READERS)
+    root = parent / "studio"
+    root.mkdir()
+    (root / "existing.txt").write_text("user data", encoding="utf-8")
+    inherited = [a for a in acl.parse_dacl(acl.file_descriptor(root)) if a.sid == EVENT_LOG_READERS]
+    assert inherited and all(a.flags & 0x10 for a in inherited), "precondition: the grant is inherited (ID)"
+    _refused_unchanged(root, EVENT_LOG_READERS)
+
+
+def test_real_grant_on_a_sensitive_folder_is_refused(tmp_path):
+    layout = DataLayout(tmp_path / "studio")
+    layout.ensure()
+    grant(layout.root / "run", EVENT_LOG_READERS)
+    with pytest.raises(DataRootNotPrivateError, match="run: "):
+        layout.ensure()
+
+
+def test_a_new_root_under_a_shared_parent_is_still_created_private(tmp_path):
+    parent = tmp_path / "shared-parent"
+    parent.mkdir()
+    grant(parent, EVENT_LOG_READERS)
+    layout = DataLayout(parent / "studio")
+    layout.ensure()
+    assert dacl_sddl(layout.root).startswith("D:P") and acl.broad_access(layout.root) == []
+    assert layout.access_warnings() == {}
