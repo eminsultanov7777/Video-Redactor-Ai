@@ -20,10 +20,12 @@ from typing import Any  # noqa: E402
 from fastapi import FastAPI, HTTPException  # noqa: E402
 from fastapi.responses import FileResponse  # noqa: E402
 
-from app.api import system  # noqa: E402
+from app.api import jobs, system  # noqa: E402
 from app.config import APP_NAME, APP_VERSION, Settings  # noqa: E402
 from app.db.engine import Database  # noqa: E402
 from app.db.schema import ensure_database  # noqa: E402
+from app.jobs.catalog import default_registry  # noqa: E402
+from app.jobs.queue import JobQueue  # noqa: E402
 from app.runtime.instance import SingleInstance  # noqa: E402
 from app.runtime.logging_setup import configure_logging  # noqa: E402
 from app.security.local_auth import LocalAccessMiddleware, load_or_create_token  # noqa: E402
@@ -50,6 +52,8 @@ def create_app(settings: Settings | None = None, *, frontend_dist: Path | None =
             app.state.settings = settings
             app.state.layout = layout
             app.state.database = database
+            app.state.queue = JobQueue(database, lease_seconds=settings.job_lease_seconds)
+            app.state.registry = default_registry(settings)
             app.state.token = load_or_create_token(layout.folder("run"))
             yield
         finally:
@@ -59,6 +63,7 @@ def create_app(settings: Settings | None = None, *, frontend_dist: Path | None =
 
     app = FastAPI(title=APP_NAME, version=APP_VERSION, lifespan=lifespan, docs_url=None, redoc_url=None)
     app.include_router(system.router)
+    app.include_router(jobs.router)
 
     @app.get("/{path:path}", include_in_schema=False)
     def spa(path: str) -> FileResponse:
