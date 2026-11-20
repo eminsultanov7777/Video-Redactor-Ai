@@ -20,6 +20,14 @@ class AIRuntime:
     gateway: SQLAlchemyModelGateway
 
 
+def default_adapters() -> dict[str, ProviderAdapter]:
+    """Built-in provider adapters. Gemini only; OpenRouter is a later batch."""
+    from app.ai.adapters.gemini import GeminiAdapter
+
+    adapter = GeminiAdapter()
+    return {adapter.provider_id: adapter}
+
+
 def create_ai_runtime(
     database: Database,
     *,
@@ -30,7 +38,10 @@ def create_ai_runtime(
 
     No OS secret backend is created during composition. This keeps startup
     available when no provider is configured and fails closed only if a call
-    actually needs a configured credential.
+    actually needs a configured credential. ``adapters=None`` registers no
+    adapter; the API and worker pass :func:`default_adapters` explicitly.
+    Constructing adapters performs no network I/O; they are used only for an
+    enabled provider/model with a configured key.
     """
     manager = ProviderManager(database, dict(adapters or {}))
     ledger = UsageLedger(database)
@@ -41,4 +52,4 @@ def create_ai_runtime(
     return AIRuntime(manager=manager, ledger=ledger, gateway=gateway)
 
 
-__all__ = ["AIRuntime", "create_ai_runtime"]
+__all__ = ["AIRuntime", "create_ai_runtime", "default_adapters"]

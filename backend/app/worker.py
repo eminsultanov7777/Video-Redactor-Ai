@@ -22,7 +22,7 @@ import sys  # noqa: E402
 import threading  # noqa: E402
 
 from app.config import APP_VERSION, Settings  # noqa: E402
-from app.ai.service import create_ai_runtime  # noqa: E402
+from app.ai.service import create_ai_runtime, default_adapters  # noqa: E402
 from app.db.engine import Database  # noqa: E402
 from app.db.models import WorkerHeartbeat, utc_now  # noqa: E402
 from app.db.schema import ensure_database  # noqa: E402
@@ -73,7 +73,7 @@ def run(
         configure_logging(layout.folder("logs"), filename="worker.log")
         ensure_database(layout.database_path)
         database = Database(layout.database_path)
-        ai_runtime = create_ai_runtime(database)
+        ai_runtime = create_ai_runtime(database, adapters=default_adapters())
         heartbeat = Heartbeat(database, new_worker_id())
         log.info("worker %s started (pid %s)", heartbeat.worker_id, os.getpid())
         queue = JobQueue(database, lease_seconds=settings.job_lease_seconds)

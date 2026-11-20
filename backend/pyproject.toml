@@ -15,11 +15,11 @@ dependencies = [
     "pydantic-settings==2.11.0",
     "filelock==3.20.0",
     "pywin32==312 ; sys_platform == 'win32'",
+    "httpx==0.28.1",
 ]
 
 [project.optional-dependencies]
 dev = [
-    "httpx==0.28.1",
     "pytest==8.4.2",
     "pytest-asyncio==1.2.0",
 ]
