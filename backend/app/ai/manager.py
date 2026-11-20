@@ -111,6 +111,29 @@ class ProviderManager:
             # DB and JSON parsing errors are not allowed to leak details through the gateway.
             raise _configuration_error(reference.provider_id) from None
 
+    @property
+    def adapters(self) -> dict[str, ProviderAdapter]:
+        """Registered adapters by provider ID (a copy)."""
+        return dict(self._adapters)
+
+    def resolve_provider_for_test(self, provider_id: str) -> tuple[SecretReference, ProviderAdapter]:
+        """An enabled provider with a configured key and a registered adapter, for a connectivity
+        probe. No model is involved; nothing is substituted."""
+        adapter = self._adapters.get(provider_id)
+        if adapter is None:
+            raise _configuration_error()
+        try:
+            with self._database.read() as session:
+                row = session.get(AIProvider, provider_id)
+                if row is None or not row.enabled or row.secret_ref is None:
+                    raise _configuration_error(provider_id)
+                reference = SecretReference(provider_id=row.id, opaque_id=UUID(hex=row.secret_ref))
+        except ProviderError:
+            raise
+        except Exception:
+            raise _configuration_error(provider_id) from None
+        return reference, adapter
+
     def resolve_model(self, reference: ModelReference) -> ModelInfo:
         """Resolve a usable, explicitly selected model; never apply a fallback."""
         return self._load(reference).model

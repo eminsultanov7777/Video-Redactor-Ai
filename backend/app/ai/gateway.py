@@ -15,12 +15,13 @@ from app.ai.contracts import (
     GenerationResponse,
     ModelInfo,
     ModelReference,
+    ProviderHealth,
     UsageAttribution,
     UsageSource,
     validate_timeout,
 )
 from app.ai.errors import ProviderError, ProviderErrorCategory
-from app.ai.ledger import DuplicateAttemptError, LedgerError, UsageLedger
+from app.ai.ledger import PROVIDER_TEST_PURPOSE, DuplicateAttemptError, LedgerError, UsageLedger
 from app.ai.manager import ProviderManager, ResolvedModel
 from app.ai.pricing import SQLITE_INT64_MAX, CostOverflowError, calculate_cost_nano_units
 from app.ai.secrets import (
@@ -75,6 +76,10 @@ class SQLAlchemyModelGateway:
 
     def resolve_model(self, reference: ModelReference) -> ModelInfo:
         return self._manager.resolve_model(reference)
+
+    def secret_store(self) -> SecretStore:
+        """The process's lazily created SecretStore, shared with key administration."""
+        return self._get_secret_store()
 
     def _get_secret_store(self) -> SecretStore:
         if self._secret_store is None:
@@ -211,6 +216,86 @@ class SQLAlchemyModelGateway:
         finally:
             # SecretStr masks normal diagnostics; drop this local reference promptly.
             del credential
+
+    async def test_provider(
+        self,
+        provider_id: str,
+        *,
+        attribution: UsageAttribution,
+        timeout_seconds: float,
+    ) -> ProviderHealth:
+        """One ledgered connectivity probe through the provider's adapter; never generates text.
+
+        Same safety sequence as :meth:`generate`: resolve (enabled provider, key configured,
+        adapter registered), read the credential from the SecretStore, insert the ``started``
+        ledger row (purpose ``provider_test``, no model), call the adapter exactly once, then
+        record one terminal outcome. Usage and cost are always unavailable for a probe.
+        """
+        try:
+            validate_timeout(timeout_seconds)
+        except (TypeError, ValueError):
+            raise ProviderError(ProviderErrorCategory.INVALID_REQUEST) from None
+        if attribution.purpose != PROVIDER_TEST_PURPOSE:
+            raise ProviderError(ProviderErrorCategory.INVALID_REQUEST, provider_id=provider_id)
+
+        reference, adapter = await asyncio.to_thread(self._manager.resolve_provider_for_test, provider_id)
+        try:
+            secret_store = await asyncio.to_thread(self._get_secret_store)
+            credential = await asyncio.to_thread(secret_store.get, reference)
+            if not isinstance(credential, SecretStr):
+                raise TypeError("SecretStore returned an invalid credential value")
+        except Exception:
+            raise ProviderError(ProviderErrorCategory.CONFIGURATION, provider_id=provider_id) from None
+
+        attempt_id = str(uuid4())
+        try:
+            await _run_owned_thread(self._ledger.begin_provider_test, provider_id, attribution, attempt_id)
+        except DuplicateAttemptError:
+            raise ProviderError(ProviderErrorCategory.INVALID_REQUEST, provider_id=provider_id) from None
+        except asyncio.CancelledError:
+            try:
+                await _run_owned_thread(
+                    self._ledger.finish_attempt, attempt_id, outcome="cancelled", error_category="cancelled",
+                )
+            except LedgerError:
+                pass
+            raise
+        except LedgerError:
+            raise GatewayAccountingError() from None
+
+        try:
+            try:
+                health = await adapter.test_connection(credential=credential, timeout_seconds=timeout_seconds)
+                if not isinstance(health, ProviderHealth) or health.provider_id != provider_id:
+                    raise ProviderError(ProviderErrorCategory.RESPONSE_INVALID, provider_id=provider_id)
+            except ProviderError as exc:
+                await self._finish_probe(attempt_id, outcome=self._outcome_for_error(exc.category),
+                                         error_category=exc.category.value,
+                                         provider_request_id=exc.provider_request_id)
+                raise
+            except asyncio.CancelledError:
+                await self._finish_probe(attempt_id, outcome="cancelled",
+                                         error_category=ProviderErrorCategory.CANCELLED.value)
+                raise
+            except Exception:
+                await self._finish_probe(attempt_id, outcome="unknown", error_category=ProviderErrorCategory.UNKNOWN.value)
+                raise ProviderError(ProviderErrorCategory.UNKNOWN, provider_id=provider_id) from None
+            await self._finish_probe(attempt_id, outcome="succeeded", provider_request_id=health.provider_request_id)
+            return health
+        finally:
+            del credential
+
+    async def _finish_probe(
+        self, attempt_id: str, *, outcome: str, error_category: str | None = None,
+        provider_request_id: str | None = None,
+    ) -> None:
+        try:
+            await _run_owned_thread(
+                self._ledger.finish_attempt, attempt_id, outcome=outcome, error_category=error_category,
+                provider_request_id=provider_request_id, usage_source="unavailable", cost_source="unavailable",
+            )
+        except LedgerError:
+            raise GatewayAccountingError() from None
 
     @staticmethod
     def _outcome_for_error(category: ProviderErrorCategory) -> str:

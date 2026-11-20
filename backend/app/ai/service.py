@@ -6,6 +6,7 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 
 from app.ai.adapters.base import ProviderAdapter
+from app.ai.admin import AIAdmin
 from app.ai.gateway import SQLAlchemyModelGateway
 from app.ai.ledger import UsageLedger
 from app.ai.manager import ProviderManager
@@ -18,6 +19,8 @@ class AIRuntime:
     manager: ProviderManager
     ledger: UsageLedger
     gateway: SQLAlchemyModelGateway
+    #: Provider configuration, keys, default model and usage reads (shares the gateway's SecretStore).
+    admin: AIAdmin
 
 
 def default_adapters() -> dict[str, ProviderAdapter]:
@@ -50,7 +53,8 @@ def create_ai_runtime(
         gateway = SQLAlchemyModelGateway(manager, ledger)
     else:
         gateway = SQLAlchemyModelGateway(manager, ledger, secret_store_factory=secret_store_factory)
-    return AIRuntime(manager=manager, ledger=ledger, gateway=gateway)
+    admin = AIAdmin(database, manager.adapters, gateway.secret_store)
+    return AIRuntime(manager=manager, ledger=ledger, gateway=gateway, admin=admin)
 
 
 __all__ = ["AIRuntime", "create_ai_runtime", "default_adapters"]

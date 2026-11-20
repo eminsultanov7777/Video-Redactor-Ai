@@ -8,7 +8,7 @@ from alembic import command
 from app import cli
 from app.db.backup import verify_backup
 from app.db.engine import connect_raw
-from app.db.schema import alembic_config, current_revision, ensure_database
+from app.db.schema import alembic_config, current_revision, ensure_database, head_revision
 
 NOW = "2026-11-20T00:00:00.000000Z"
 
@@ -92,7 +92,7 @@ def test_0002_upgrade_preserves_m1_data_and_verified_backup(layout, settings):
     connection.close()
 
     assert cli.main(["db", "upgrade"]) == 0
-    assert current_revision(path) == "0003"
+    assert current_revision(path) == head_revision()
     backups = list(layout.folder("backups").glob("*.sqlite"))
     assert len(backups) == 1
     report = verify_backup(backups[0])
@@ -294,4 +294,4 @@ def test_0003_downgrade_and_reupgrade_preserve_m1_tables(migrated_db):
     assert not {"ai_providers", "ai_models", "ai_defaults", "ai_usage"} & names
     assert {"settings", "jobs", "job_steps", "job_logs"} <= names
     command.upgrade(alembic_config(migrated_db), "head")
-    assert current_revision(migrated_db) == "0003"
+    assert current_revision(migrated_db) == head_revision()

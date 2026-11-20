@@ -64,5 +64,15 @@ class ModelGateway(Protocol):
         """Resolve configured metadata or fail; implementations never silently reroute."""
         ...
 
+    async def test_provider(
+        self,
+        provider_id: ProviderId,
+        *,
+        attribution: UsageAttribution,
+        timeout_seconds: float,
+    ) -> ProviderHealth:
+        """One ledgered, model-less connectivity probe (purpose ``provider_test``); no generation."""
+        ...
+
 
 __all__ = ["ModelGateway", "ProviderAdapter", "validate_timeout"]

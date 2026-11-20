@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from app.config import Settings
+from app.jobs.ai_jobs import ProviderTestInput, ProviderTestResult, provider_test
 from app.jobs.handlers import BackupResult, DemoInput, DemoResult, backup_database, demo_steps
 from app.jobs.runtime import HandlerRegistry, JobType, NoInput
 from app.jobs.states import RetryPolicy
@@ -10,6 +11,14 @@ from app.jobs.states import RetryPolicy
 SYSTEM_BACKUP = JobType(
     "system.backup", backup_database, RetryPolicy.RESUME, payload_model=NoInput, result_model=BackupResult,
     heavy=True, user_startable=True, description="Write a verified backup of the studio database.",
+)
+
+#: Started through ``POST /api/v1/ai/providers/{id}/test`` (which checks the provider first), not the
+#: generic jobs endpoint. One attempt, no automatic retry: a probe is never repeated silently.
+AI_PROVIDER_TEST = JobType(
+    "ai.provider_test", provider_test, RetryPolicy.FAIL, payload_model=ProviderTestInput,
+    result_model=ProviderTestResult, heavy=False, user_startable=False, max_attempts=1,
+    description="Check that an AI provider accepts the configured API key (no text generation).",
 )
 
 DEMO_TYPES = tuple(
@@ -25,7 +34,7 @@ DEMO_TYPES = tuple(
 
 def default_registry(settings: Settings) -> HandlerRegistry:
     """Job types available to the worker and, where marked user-startable, to the API."""
-    registry = HandlerRegistry([SYSTEM_BACKUP])
+    registry = HandlerRegistry([SYSTEM_BACKUP, AI_PROVIDER_TEST])
     if settings.enable_demo_jobs:
         for job_type in DEMO_TYPES:
             registry.register(job_type)

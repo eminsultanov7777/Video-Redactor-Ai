@@ -171,6 +171,9 @@ AI_MODEL_METADATA_SOURCES = ("curated", "provider_metadata")
 AI_USAGE_OUTCOMES = ("started", "succeeded", "failed", "cancelled", "timeout", "unknown")
 AI_USAGE_SOURCES = ("provider_reported", "unavailable")
 AI_COST_SOURCES = ("configured_price", "provider_reported", "unavailable")
+#: The only purpose whose ledger rows may omit a model: a provider connectivity probe that
+#: authenticates without generation (M2 Batch 6).
+AI_MODEL_LESS_PURPOSE = "provider_test"
 
 
 def _sql_values(values: tuple[str, ...]) -> str:
@@ -289,7 +292,8 @@ class AIUsage(Base):
     id: Mapped[str] = mapped_column(String(36), primary_key=True)
     idempotency_key: Mapped[str] = mapped_column(String(128), unique=True)
     provider_id: Mapped[str] = mapped_column(ForeignKey("ai_providers.id"))
-    model_id: Mapped[str] = mapped_column(ForeignKey("ai_models.id"))
+    #: Required for every purpose except ``provider_test`` (model-less connectivity probe).
+    model_id: Mapped[str | None] = mapped_column(ForeignKey("ai_models.id"))
     provider_request_id: Mapped[str | None] = mapped_column(String(256))
     requested_at: Mapped[datetime] = mapped_column(UTCDateTime)
     completed_at: Mapped[datetime | None] = mapped_column(UTCDateTime)
@@ -324,6 +328,10 @@ class AIUsage(Base):
 
     __table_args__ = (
         CheckConstraint(f"outcome IN ({_sql_values(AI_USAGE_OUTCOMES)})", name="outcome"),
+        CheckConstraint(
+            f"model_id IS NOT NULL OR purpose = '{AI_MODEL_LESS_PURPOSE}'",
+            name="model_required_except_provider_test",
+        ),
         CheckConstraint(
             "(outcome = 'started' AND completed_at IS NULL) OR "
             "(outcome <> 'started' AND completed_at IS NOT NULL)",

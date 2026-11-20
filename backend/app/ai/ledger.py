@@ -11,7 +11,9 @@ from sqlalchemy.exc import IntegrityError
 from app.ai.contracts import UsageAttribution
 from app.ai.manager import PriceSnapshot, ResolvedModel
 from app.db.engine import Database
-from app.db.models import AIUsage, utc_now
+from app.db.models import AI_MODEL_LESS_PURPOSE, AIUsage, utc_now
+
+PROVIDER_TEST_PURPOSE = AI_MODEL_LESS_PURPOSE
 
 
 class LedgerError(RuntimeError):
@@ -78,6 +80,48 @@ class UsageLedger:
         except Exception:
             raise LedgerError() from None
 
+    def begin_provider_test(
+        self,
+        provider_id: str,
+        attribution: UsageAttribution,
+        attempt_id: str,
+    ) -> None:
+        """Insert the started row of a model-less connectivity probe (purpose ``provider_test``).
+
+        No model, price snapshot, token count or cost is recorded: the probe authenticates
+        without generation, so none of those facts exist. The schema allows a NULL model only
+        for this purpose.
+        """
+        if attribution.purpose != PROVIDER_TEST_PURPOSE:
+            raise LedgerError()
+        self._insert(AIUsage(
+            id=attempt_id,
+            idempotency_key=attribution.idempotency_key,
+            provider_id=provider_id,
+            model_id=None,
+            requested_at=utc_now(),
+            outcome="started",
+            usage_source="unavailable",
+            cost_source="unavailable",
+            job_id=attribution.job_id,
+            project_id=attribution.project_id,
+            purpose=attribution.purpose,
+            gateway_request_id=str(attribution.gateway_request_id),
+        ), attribution.idempotency_key)
+
+    def _insert(self, row: AIUsage, idempotency_key: str) -> None:
+        try:
+            with self._database.write() as session:
+                existing = session.scalar(select(AIUsage.id).where(AIUsage.idempotency_key == idempotency_key))
+                if existing is not None:
+                    raise DuplicateAttemptError()
+                session.add(row)
+                session.flush()
+        except DuplicateAttemptError:
+            raise
+        except Exception:
+            raise LedgerError() from None
+
     def finish_attempt(
         self,
         attempt_id: str,
@@ -123,4 +167,4 @@ class UsageLedger:
             raise LedgerError() from None
 
 
-__all__ = ["DuplicateAttemptError", "LedgerError", "UsageLedger"]
+__all__ = ["DuplicateAttemptError", "LedgerError", "PROVIDER_TEST_PURPOSE", "UsageLedger"]

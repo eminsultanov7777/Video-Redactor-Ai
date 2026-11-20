@@ -20,7 +20,7 @@ from typing import Any  # noqa: E402
 from fastapi import FastAPI, HTTPException  # noqa: E402
 from fastapi.responses import FileResponse  # noqa: E402
 
-from app.api import jobs, system  # noqa: E402
+from app.api import ai, jobs, system  # noqa: E402
 from app.ai.service import create_ai_runtime, default_adapters  # noqa: E402
 from app.config import APP_NAME, APP_VERSION, Settings  # noqa: E402
 from app.db.engine import Database  # noqa: E402
@@ -67,6 +67,8 @@ def create_app(settings: Settings | None = None, *, frontend_dist: Path | None =
     app = FastAPI(title=APP_NAME, version=APP_VERSION, lifespan=lifespan, docs_url=None, redoc_url=None)
     app.include_router(system.router)
     app.include_router(jobs.router)
+    app.include_router(ai.router)
+    ai.install_validation_handler(app)
 
     @app.get("/{path:path}", include_in_schema=False)
     def spa(path: str) -> FileResponse:
