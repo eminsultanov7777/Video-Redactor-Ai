@@ -27,8 +27,14 @@ describe("studio shell", () => {
       vi.fn((url: string) => {
         if (url === "/api/v1/session") return Promise.resolve(json({ token: "t" }));
         if (url === "/api/v1/health") return Promise.resolve(json({ status: "ok", version: "0.1.0" }));
-        if (url === "/api/v1/worker")
-          return Promise.resolve(json({ online: true, worker_id: "w", pid: 1, last_seen_at: "2026-11-20T12:00:00Z" }));
+        if (url === "/api/v1/dashboard")
+          return Promise.resolve(
+            json({
+              counts: { running: 0, queued: 0, needs_verification: 0, failed_recent: 0 },
+              recent_jobs: [],
+              worker: { online: true, last_seen_at: "2026-11-20T12:00:00Z" },
+            }),
+          );
         return Promise.reject(new Error(`unexpected ${url}`));
       }),
     );

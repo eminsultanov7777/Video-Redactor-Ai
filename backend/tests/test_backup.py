@@ -32,7 +32,9 @@ def db_path(layout):
 def test_backup_passes_every_check_and_writes_a_manifest(db_path, layout):
     report = create_backup(db_path, layout.folder("backups"))
     assert report.revision == head_revision()
-    assert report.row_counts == {"alembic_version": 1, "settings": 25, "worker_heartbeats": 0}
+    assert report.row_counts == {
+        "alembic_version": 1, "job_logs": 0, "job_steps": 0, "jobs": 0, "settings": 25, "worker_heartbeats": 0,
+    }
     manifest = json.loads(open(report.path[:-len(".sqlite")] + ".json", encoding="utf-8").read())
     assert manifest["sha256"] == report.sha256
     assert verify_backup(Path(report.path)).sha256 == report.sha256

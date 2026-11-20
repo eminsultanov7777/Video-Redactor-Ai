@@ -2,6 +2,7 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { useState } from "react";
 import { BrowserRouter, Route, Routes } from "react-router";
 import { DashboardPage } from "../pages/DashboardPage";
+import { JobDetailPage } from "../pages/JobDetailPage";
 import { PlannedPage } from "../pages/PlannedPage";
 import { SettingsPage } from "../pages/SettingsPage";
 import { Layout } from "./Layout";
@@ -15,6 +16,7 @@ export function AppRoutes() {
       <Route element={<Layout />}>
         <Route index element={<DashboardPage />} />
         <Route path="settings" element={<SettingsPage />} />
+        <Route path="jobs/:jobId" element={<JobDetailPage />} />
         {PLANNED.map((module) => (
           <Route
             key={module.path}

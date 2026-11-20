@@ -1,21 +1,28 @@
-import { useHealth, useWorker } from "../api/queries";
+import { useDashboard, useHealth } from "../api/queries";
+import { JobsTable } from "./JobsTable";
 import { StatusBadge } from "./StatusBadge";
 
 export function DashboardPage() {
   const health = useHealth();
-  const worker = useWorker();
+  const dashboard = useDashboard();
+  const data = dashboard.data;
 
   const apiLabel = health.isError ? "API unreachable" : health.data ? `API ok · v${health.data.version}` : "Checking…";
   const apiOk = health.isError ? false : health.data ? health.data.status === "ok" : undefined;
-
-  const workerLabel = worker.isError
+  const workerLabel = dashboard.isError
     ? "Status unavailable"
-    : worker.data === undefined
+    : data === undefined
       ? "Checking…"
-      : worker.data.online
+      : data.worker.online
         ? "Worker online"
         : "Worker offline";
-  const workerOk = worker.isError ? false : worker.data?.online;
+
+  const counters: { label: string; value: number | undefined; tone?: string }[] = [
+    { label: "Running", value: data?.counts.running },
+    { label: "Queued", value: data?.counts.queued },
+    { label: "Failed (24 h)", value: data?.counts.failed_recent, tone: "bad" },
+    { label: "Needs verification", value: data?.counts.needs_verification, tone: "warn" },
+  ];
 
   return (
     <section>
@@ -27,13 +34,23 @@ export function DashboardPage() {
         </article>
         <article className="card">
           <h2>Worker</h2>
-          <StatusBadge ok={workerOk} label={workerLabel} />
-          {worker.data?.last_seen_at && (
-            <p className="muted">Last heartbeat {new Date(worker.data.last_seen_at).toLocaleTimeString()}</p>
+          <StatusBadge ok={dashboard.isError ? false : data?.worker.online} label={workerLabel} />
+          {data?.worker.last_seen_at && (
+            <p className="muted">Last heartbeat {new Date(data.worker.last_seen_at).toLocaleTimeString()}</p>
           )}
         </article>
       </div>
-      <p className="muted">Jobs, reviews and spending appear here from milestone M1.</p>
+      <div className="cards counters" aria-label="Job counters">
+        {counters.map((counter) => (
+          <article key={counter.label} className={`card counter ${counter.value ? (counter.tone ?? "") : ""}`}>
+            <div className="counter-value">{counter.value ?? "–"}</div>
+            <div className="muted">{counter.label}</div>
+          </article>
+        ))}
+      </div>
+      <h2>Recent jobs</h2>
+      {dashboard.isError && <p className="error">Jobs are unavailable.</p>}
+      {data && <JobsTable jobs={data.recent_jobs} />}
     </section>
   );
 }

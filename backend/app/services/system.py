@@ -49,4 +49,13 @@ def database_facts(layout: DataLayout) -> dict[str, object]:
 
 
 def disk_facts(layout: DataLayout) -> dict[str, object]:
-    return {"data_root": str(layout.root), "free_bytes": free_disk_bytes(layout.root)}
+    try:
+        warnings = layout.access_warnings()
+    except OSError:
+        warnings = {"data root": ["access list could not be read"]}
+    return {
+        "data_root": str(layout.root),
+        "free_bytes": free_disk_bytes(layout.root),
+        "root_access_warnings": layout.root_access_warnings(),
+        "access_warnings": warnings,
+    }

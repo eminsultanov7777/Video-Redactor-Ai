@@ -36,7 +36,7 @@ def db_path(layout):
 def test_ensure_database_creates_a_new_database_at_head(layout):
     assert not layout.database_path.exists()
     assert ensure_database(layout.database_path) == head_revision()
-    assert current_revision(layout.database_path) == head_revision() == "0001"
+    assert current_revision(layout.database_path) == head_revision() == "0002"
 
 
 def test_every_connection_reads_back_the_required_pragmas(db_path):
@@ -49,19 +49,52 @@ def test_every_connection_reads_back_the_required_pragmas(db_path):
     assert {**values, "journal_mode": str(values["journal_mode"]).lower()} == expected
 
 
-def test_migration_matches_the_model_metadata(db_path):
-    engine = create_engine(f"sqlite:///{db_path.as_posix()}")
+def schema_differences(path) -> list:
+    """Every difference Alembic can detect between the models and a migrated database:
+    tables, columns, types, nullability, server defaults, indexes, unique and foreign keys."""
+    from alembic.autogenerate import compare_metadata
+    from alembic.migration import MigrationContext
+
+    engine = create_engine(f"sqlite:///{path.as_posix()}")
     try:
-        inspector = inspect(engine)
-        migrated = set(inspector.get_table_names()) - {"alembic_version"}
-        assert migrated == set(metadata.tables)
-        for table in metadata.tables.values():
-            columns = {column["name"] for column in inspector.get_columns(table.name)}
-            assert columns == {column.name for column in table.columns}
-            checks = {check["name"] for check in inspector.get_check_constraints(table.name)}
-            assert checks == {c.name for c in table.constraints if c.__class__.__name__ == "CheckConstraint"}
+        with engine.connect() as connection:
+            context = MigrationContext.configure(
+                connection, opts={"compare_type": True, "compare_server_default": True})
+            return compare_metadata(context, metadata)
     finally:
         engine.dispose()
+
+
+def check_constraint_names(path) -> dict[str, set[str]]:
+    """Alembic does not compare CHECK constraints; compare their names explicitly."""
+    engine = create_engine(f"sqlite:///{path.as_posix()}")
+    try:
+        inspector = inspect(engine)
+        return {name: {c["name"] for c in inspector.get_check_constraints(name)} for name in metadata.tables}
+    finally:
+        engine.dispose()
+
+
+def model_check_constraint_names() -> dict[str, set[str]]:
+    return {
+        table.name: {c.name for c in table.constraints if c.__class__.__name__ == "CheckConstraint"}
+        for table in metadata.tables.values()
+    }
+
+
+def test_fresh_database_from_migrations_matches_the_models_exactly(db_path):
+    assert schema_differences(db_path) == []
+    assert check_constraint_names(db_path) == model_check_constraint_names()
+
+
+def test_comparison_detects_a_model_without_a_migration(db_path, monkeypatch):
+    from sqlalchemy import Column, Integer, Table
+
+    extra = Table("not_migrated", metadata, Column("id", Integer, primary_key=True))
+    try:
+        assert any(diff[0] == "add_table" for diff in schema_differences(db_path))
+    finally:
+        metadata.remove(extra)
 
 
 def test_startup_refuses_a_database_not_at_head(db_path):
@@ -117,3 +150,45 @@ def test_naive_timestamps_are_refused(db_path):
             session.flush()
     finally:
         database.dispose()
+
+
+def test_upgrade_from_0001_backs_up_first_and_keeps_data(layout, monkeypatch, settings):
+    from alembic import command
+
+    from app import cli
+    from app.db.schema import alembic_config
+
+    layout.database_path.parent.mkdir(parents=True, exist_ok=True)
+    command.upgrade(alembic_config(layout.database_path), "0001")
+    connection = sqlite3.connect(layout.database_path)
+    connection.execute("INSERT INTO settings VALUES ('kept', '1', '2026-11-20T00:00:00.000000Z')")
+    connection.commit()
+    connection.close()
+    with pytest.raises(SchemaMismatchError):
+        ensure_database(layout.database_path)
+
+    assert cli.main(["db", "upgrade"]) == 0
+    assert current_revision(layout.database_path) == head_revision()
+    assert schema_differences(layout.database_path) == []
+    assert check_constraint_names(layout.database_path) == model_check_constraint_names()
+    backups = sorted(layout.folder("backups").glob("*.sqlite"))
+    assert len(backups) == 1
+    old = sqlite3.connect(backups[0])
+    assert old.execute("SELECT version_num FROM alembic_version").fetchone() == ("0001",)
+    old.close()
+    connection = sqlite3.connect(layout.database_path)
+    assert connection.execute("SELECT value_json FROM settings WHERE key = 'kept'").fetchone() == ("1",)
+    connection.close()
+    assert cli.main(["db", "upgrade"]) == 0  # already at head: no second backup
+    assert len(list(layout.folder("backups").glob("*.sqlite"))) == 1
+
+
+def test_every_migration_downgrades_cleanly(db_path):
+    from alembic import command
+
+    from app.db.schema import alembic_config
+
+    command.downgrade(alembic_config(db_path), "base")
+    assert current_revision(db_path) is None
+    command.upgrade(alembic_config(db_path), "head")
+    assert current_revision(db_path) == head_revision()

@@ -10,14 +10,29 @@ from typing import Iterable
 
 
 _PATTERNS = (
-    re.compile(r"bot\d+:[A-Za-z0-9_-]{20,}"),
-    re.compile(r"(?i)Bearer\s+\S+"),
-    re.compile(r"(?i)(api[_-]?key|token|secret|password)=\S+"),
-    re.compile(r"(?i)upload_id=\S+"),
+    re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----.*?(?:-----END [A-Z ]*PRIVATE KEY-----|$)", re.S),
+    re.compile(r"bot\d+:[A-Za-z0-9_-]{20,}"),  # Telegram bot token
+    re.compile(r"\b\d{6,12}:[A-Za-z0-9_-]{30,}\b"),  # Telegram bot token without the prefix
+    re.compile(r"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b"),  # JWT
+    re.compile(r"\bAIza[0-9A-Za-z_-]{35}\b"),  # Google API key
+    re.compile(r"\bya29\.[0-9A-Za-z_-]{20,}"),  # Google OAuth access token
+    re.compile(r"\b1//0[0-9A-Za-z_-]{20,}"),  # Google OAuth refresh token
+    re.compile(r"\b(?:sk|pk|rk|gsk|sk-or-v1|sk-ant)[-_][A-Za-z0-9_-]{16,}"),  # provider API keys
+    re.compile(r"\b(?:ghp|gho|ghu|ghs|ghr|github_pat)_[A-Za-z0-9_]{20,}"),  # GitHub tokens
+    re.compile(r"\bxox[abprs]-[A-Za-z0-9-]{10,}"),  # Slack tokens
+    re.compile(r"\bAKIA[0-9A-Z]{16}\b"),  # AWS access key id
+    re.compile(r"(?i)\b(?:Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{8,}"),
+    re.compile(r"(?i)\b(api[_-]?key|access[_-]?token|refresh[_-]?token|client[_-]?secret|token|secret|password|"
+               r"passwd|authorization)\s*[=:]\s*[\"']?[^\s\"',;&]+"),
+    re.compile(r"(?i)[?&;](?:access_token|refresh_token|id_token|token|key|api_key|apikey|secret|signature|sig|"
+               r"password|client_secret|code|upload_id)=[^&\s#]+"),
+    re.compile(r"(?i)\b[a-z][a-z0-9+.-]*://[^/\s:@]+:[^/\s@]+@"),  # credentials embedded in a URL
 )
 
 
 class SecretRedactor:
+    """Replaces configured secret values and known credential shapes with ``[REDACTED]``."""
+
     def __init__(self, secrets: Iterable[str] = ()) -> None:
         self._secrets = tuple(sorted({value for value in secrets if len(value) >= 4}, key=len, reverse=True))
 
@@ -28,6 +43,19 @@ class SecretRedactor:
         for pattern in _PATTERNS:
             redacted = pattern.sub("[REDACTED]", redacted)
         return redacted
+
+    def contains_secret(self, text: str) -> bool:
+        return self.redact(text) != text
+
+    def redact_value(self, value: object) -> object:
+        """Recursively redact every string inside dicts, lists and tuples (keys included)."""
+        if isinstance(value, str):
+            return self.redact(value)
+        if isinstance(value, dict):
+            return {self.redact(str(key)): self.redact_value(item) for key, item in value.items()}
+        if isinstance(value, (list, tuple)):
+            return [self.redact_value(item) for item in value]
+        return value
 
 
 class RedactionFilter(logging.Filter):

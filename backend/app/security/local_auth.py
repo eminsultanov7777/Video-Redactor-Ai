@@ -6,6 +6,8 @@ stop that from reaching the API:
 * **Host** must be a loopback name with the API port (blocks DNS rebinding).
 * **Origin**, when present, must be the API's own origin or an allowed dev
   origin (blocks cross-site form posts and fetches).
+* **Content-Type** of every write request (POST, PUT, PATCH, DELETE) under
+  ``/api`` must be ``application/json``, which a plain HTML form cannot send.
 * **X-Studio-Token** must match the per-install token. It is a custom header,
   so a foreign origin cannot send it without a CORS preflight, which fails
   because the API sends no CORS headers.
@@ -29,6 +31,7 @@ from app.runtime.atomic import atomic_write_text
 TOKEN_HEADER = "x-studio-token"
 SESSION_PATH = "/api/v1/session"
 TOKEN_FILE_NAME = "session.token"
+WRITE_METHODS = frozenset({"POST", "PUT", "PATCH", "DELETE"})
 
 Scope = dict[str, Any]
 Receive = Callable[[], Awaitable[dict[str, Any]]]
@@ -68,7 +71,7 @@ class LocalAccessMiddleware:
         for raw_name, raw_value in scope.get("headers", []):
             name = raw_name.decode("latin-1").lower()
             if name in headers:  # duplicated security headers are refused outright
-                if name in ("host", "origin", TOKEN_HEADER, "sec-fetch-site"):
+                if name in ("host", "origin", TOKEN_HEADER, "sec-fetch-site", "content-type"):
                     await _reject(send, 400, "duplicate header")
                     return
                 continue
@@ -92,6 +95,11 @@ class LocalAccessMiddleware:
             if not supplied or not hmac.compare_digest(supplied.encode(), self._token().encode()):
                 await _reject(send, 401, "missing or invalid studio token")
                 return
+            if scope.get("method") in WRITE_METHODS:
+                media_type = headers.get("content-type", "").split(";")[0].strip().lower()
+                if media_type != "application/json":
+                    await _reject(send, 415, "write requests must be application/json")
+                    return
         await self.app(scope, receive, send)
 
 

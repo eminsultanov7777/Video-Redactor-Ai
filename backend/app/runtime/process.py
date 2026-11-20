@@ -413,6 +413,22 @@ def _terminate_posix_group(process: subprocess.Popen[bytes], timeout_seconds: fl
             raise RuntimeError(f"managed process group {process.pid} did not terminate") from exc
 
 
+#: Whether to request atomic Job Object membership at process creation
+#: (PROC_THREAD_ATTRIBUTE_JOB_LIST, Windows 10 1607+). Tests set it to False to exercise the fallback.
+_JOB_LIST_SUPPORTED = True
+_ERROR_NOT_SUPPORTED = 50
+_ERROR_INVALID_PARAMETER = 87
+
+
+def _assign_process_to_job(job_handle: int, process_handle: int) -> None:
+    """Fallback membership for a suspended child when the atomic job list is unavailable."""
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel.AssignProcessToJobObject.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+    kernel.AssignProcessToJobObject.restype = ctypes.c_int
+    if not kernel.AssignProcessToJobObject(ctypes.c_void_p(job_handle), ctypes.c_void_p(process_handle)):
+        raise ctypes.WinError(ctypes.get_last_error())
+
+
 def _windows_create_suspended(
     executable: Path,
     args: list[str],
@@ -421,7 +437,14 @@ def _windows_create_suspended(
     output_fd: int,
     job: WindowsJobObject,
 ) -> _WindowsProcess:
-    """Create suspended with atomic job-list membership, then resume."""
+    """Create the child suspended and inside ``job``, then resume it.
+
+    Membership is atomic where supported: the job is passed in the creation attributes, so the
+    process never runs outside the job (if the job cannot be applied, creation itself fails and no
+    process exists). Otherwise the suspended child is assigned explicitly; if that assignment fails,
+    the exact child is terminated and waited for before the error propagates, so no child runs
+    outside the job and none is orphaned.
+    """
     class StartupInfo(ctypes.Structure):
         _fields_ = [
             ("cb", ctypes.c_uint32), ("lpReserved", ctypes.c_wchar_p),
@@ -498,10 +521,14 @@ def _windows_create_suspended(
         if job.handle is None:
             raise RuntimeError("child Job Object handle is unavailable")
         job_handles = (ctypes.c_void_p * 1)(ctypes.c_void_p(job.handle))
-        if not kernel.UpdateProcThreadAttribute(
+        use_job_list = _JOB_LIST_SUPPORTED
+        if use_job_list and not kernel.UpdateProcThreadAttribute(
             attribute_list, 0, 0x0002000D, job_handles, ctypes.sizeof(job_handles), None, None
         ):  # PROC_THREAD_ATTRIBUTE_JOB_LIST, atomic at process creation
-            raise ctypes.WinError(ctypes.get_last_error())
+            error = ctypes.get_last_error()
+            if error not in (_ERROR_NOT_SUPPORTED, _ERROR_INVALID_PARAMETER):
+                raise ctypes.WinError(error)
+            use_job_list = False
         environment_block = "\0".join(f"{key}={value}" for key, value in sorted(environment.items(), key=lambda pair: pair[0].upper())) + "\0\0"
         env_buffer = ctypes.create_unicode_buffer(environment_block)
         command_buffer = ctypes.create_unicode_buffer(subprocess.list2cmdline([str(executable), *args]))
@@ -512,6 +539,15 @@ def _windows_create_suspended(
         ):
             raise ctypes.WinError(ctypes.get_last_error())
         process = _WindowsProcess(int(process_info.hProcess), int(process_info.hThread), int(process_info.dwProcessId))
+        if not use_job_list:
+            try:
+                _assign_process_to_job(job.handle, process.handle)
+            except BaseException:
+                # The child never ran (still suspended): terminate and reap this exact process.
+                kernel.TerminateProcess(ctypes.c_void_p(process.handle), 1)
+                kernel.WaitForSingleObject(ctypes.c_void_p(process.handle), 10000)
+                process.thread_handle = process.handle = 0
+                raise
         try:
             process.resume()
         except BaseException:
@@ -534,6 +570,20 @@ def _windows_create_suspended(
         os.set_handle_inheritable(output_handle, False)
         if null_fd is not None:
             os.close(null_fd)
+
+
+def spawn_in_job(
+    executable: Path,
+    args: list[str],
+    cwd: Path,
+    environment: Mapping[str, str],
+    output_fd: int,
+    job: WindowsJobObject,
+) -> _WindowsProcess:
+    """Start a child inside an existing Job Object (Windows only); see :func:`_windows_create_suspended`."""
+    if os.name != "nt":
+        raise OSError("Job Object process creation is only available on Windows")
+    return _windows_create_suspended(executable, args, cwd, environment, output_fd, job)
 
 
 def _spawn_child(

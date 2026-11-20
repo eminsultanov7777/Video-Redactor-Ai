@@ -8,6 +8,8 @@
   --ok: #1f7a45;
   --bad: #b42323;
   --pending: #6b7280;
+  --warn: #9a5b00;
+  --neutral: #4b5563;
   color-scheme: light dark;
   font-family: system-ui, "Segoe UI", sans-serif;
 }
@@ -111,6 +113,84 @@ body {
 
 .badge-pending {
   background: var(--pending);
+}
+
+.badge-warn {
+  background: var(--warn);
+}
+
+.badge-neutral {
+  background: var(--neutral);
+}
+
+.counters {
+  margin-top: 16px;
+}
+
+.counter-value {
+  font-size: 1.8rem;
+  font-weight: 700;
+}
+
+.counter.bad .counter-value {
+  color: var(--bad);
+}
+
+.counter.warn .counter-value {
+  color: var(--warn);
+}
+
+.progress {
+  height: 8px;
+  border-radius: 4px;
+  background: var(--border);
+  overflow: hidden;
+  max-width: 480px;
+}
+
+.progress-bar {
+  height: 100%;
+  background: var(--accent);
+}
+
+.actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 12px;
+  align-items: center;
+  margin: 12px 0;
+}
+
+.warning {
+  color: var(--warn);
+}
+
+.log {
+  background: var(--panel);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 8px 12px;
+  max-height: 360px;
+  overflow: auto;
+  font-family: ui-monospace, Consolas, monospace;
+  font-size: 0.85rem;
+}
+
+.log-line {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.log-warning {
+  color: var(--warn);
+}
+
+.log-error {
+  color: var(--bad);
+}
+
+.jobs {
+  width: 100%;
 }
 
 .muted {
