@@ -34,7 +34,7 @@ def test_backup_passes_every_check_and_writes_a_manifest(db_path, layout):
     assert report.revision == head_revision()
     assert report.row_counts == {
         "ai_defaults": 0, "ai_models": 0, "ai_providers": 0, "ai_usage": 0,
-        "alembic_version": 1, "job_logs": 0, "job_steps": 0, "jobs": 0, "projects": 0, "settings": 25,
+        "alembic_version": 1, "job_logs": 0, "job_steps": 0, "jobs": 0, "projects": 0, "settings": 25, "source_snapshots": 0, "sources": 0,
         "worker_heartbeats": 0,
     }
     manifest = json.loads(open(report.path[:-len(".sqlite")] + ".json", encoding="utf-8").read())

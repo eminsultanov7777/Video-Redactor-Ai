@@ -104,7 +104,7 @@ def upgraded(layout, settings):
     _seed_legacy_m2_database(layout)
     before = _attribution(layout.database_path)
     assert cli.main(["db", "upgrade"]) == 0
-    assert current_revision(layout.database_path) == head_revision() == "0006"
+    assert current_revision(layout.database_path) == head_revision()
     return before
 
 
@@ -197,7 +197,7 @@ def test_downgrade_and_reupgrade_keep_public_ids_and_guard_against_loss(upgraded
     connection.close()
     with pytest.raises(RuntimeError, match="cannot downgrade below 0006"):
         command.downgrade(alembic_config(layout.database_path), "0005")
-    assert current_revision(layout.database_path) == "0006"
+    assert current_revision(layout.database_path) == head_revision()  # the whole downgrade rolled back
 
 
 def test_a_custom_trigger_on_projects_stops_0006_before_any_change(layout, settings):

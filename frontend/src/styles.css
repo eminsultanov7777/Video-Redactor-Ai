@@ -357,3 +357,18 @@ ul.plain {
     padding: 16px;
   }
 }
+
+/* Research Hub (M3.0-B) */
+.stack {
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+  max-width: 48rem;
+}
+
+.snapshot-content {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  max-height: 32rem;
+  overflow: auto;
+}

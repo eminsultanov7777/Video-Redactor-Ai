@@ -301,7 +301,7 @@ def test_0006_upgrades_the_ordinary_primary_key(layout):
     path = layout.database_path
     _at_0005_with_primary_key(path)
     assert _pk_key(path) == [("id", 0, "BINARY")]
-    command.upgrade(alembic_config(path), "head")
+    command.upgrade(alembic_config(path), "0006")
     assert current_revision(path) == "0006"
     assert _pk_key(path) == [("id", 0, "BINARY")]
 

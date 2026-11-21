@@ -227,7 +227,8 @@ Code: `backend/app/projects/`, `backend/app/api/projects.py`, migrations `0005` 
   ID is that exact value. Migration 0006 adds a deterministic path-safe public UUID. Legacy job/usage attribution
   and job folders stay unchanged. Project routes, cursors, and job/AI usage `project_id` response fields expose
   only public UUIDs; stored foreign keys and folder attribution continue to use internal IDs.
-* **Custom SQLite triggers on application tables are unsupported.** Both migrations refuse, before any change,
+* **Custom SQLite triggers on application tables are unsupported** (the application's own triggers on
+  `sources`/`source_snapshots`, migration 0007, are part of the schema). Both migrations refuse, before any change,
   when a trigger is attached to a table they rebuild.
 * **Custom indexes on application tables are not guaranteed.**
   * Migration 0005 supports only plain, full indexes on `jobs` and `ai_usage`.
@@ -245,6 +246,36 @@ Code: `backend/app/projects/`, `backend/app/api/projects.py`, migrations `0005` 
   other project index or a dependent view, since those objects cannot be guaranteed through the SQLite rebuild.
 * Not yet: archive does not block new jobs (no project-scoped job types exist yet), and there is no project UI.
 
+## 5c. Research sources and snapshots (M3.0-B)
+
+Code: `backend/app/research/sources.py`, `backend/app/api/research.py`, migration `0007`, UI
+`frontend/src/pages/research/`. Branch `feature/m3-0-b-source-admission`. Spec:
+`docs/roadmap/M3_0_B_SOURCE_ADMISSION_SPEC.md`.
+
+* **Manual admission only.** The caller pastes the captured text with its provenance. Nothing is fetched, and
+  a URL is stored as provenance only. `POST /projects/{id}/sources` creates the source and snapshot version 1
+  in one transaction, and only for an active project.
+* **`sources`** (internal INTEGER key, public UUID) hold the project, title, optional URL, category, and
+  publisher, author and publication date when known (otherwise NULL). Provenance is immutable. Archive and
+  unarchive are the only changes, and archiving blocks new captures.
+* **`source_snapshots`** hold the exact UTF-8 bytes in a BLOB of at most 1,000,000 bytes, with SHA-256 and size
+  computed by the backend. The version is unique per source. A capture appends version n+1, and identical
+  content still creates a new version.
+* **Immutability is enforced in three layers:**
+  * there is no update or delete route;
+  * the service has no code path that updates or deletes;
+  * application-defined SQLite triggers from `0007` abort snapshot UPDATE and DELETE, source DELETE, and
+    updates to source provenance.
+* **Verification:** `GET /snapshots/{id}/integrity` recomputes the digest and size and reports `mismatch`
+  without repairing. `GET /snapshots/{id}/content` returns the text as a JSON string only after verification,
+  and `409` otherwise. Content is untrusted; the UI shows it in a `<pre>` as plain text.
+* **Idempotency:** an optional `idempotency_key` stores a request digest. A replay returns `200` with the
+  original resource, and reusing the key for a different request returns `409`. The same URL never merges
+  sources.
+* **Credentials:** values that look like credentials (the existing `SecretRedactor` patterns) are refused in
+  metadata and content. Validation errors on research routes never echo submitted values.
+* **Not yet:** URL fetching, file uploads and binary content, extraction, and review states.
+
 ## 6. Milestones
 
 | # | Milestone | Status |
@@ -252,7 +283,7 @@ Code: `backend/app/projects/`, `backend/app/api/projects.py`, migrations `0005` 
 | M0 | Skeleton: layout, API + worker + SPA, SQLite baseline, local security, backup | done |
 | M1 | Job queue, worker lifecycle, job logs, Dashboard v0 | done |
 | M2 | AI Provider Manager, secrets, cost ledger | implemented on `feature/m2-ai-provider-gateway`; release blocked by open gates (see the M2 release checklist) |
-| M3 | Research Hub, Script Studio | in progress on `feature/m3-foundation` (M3.0-A projects) |
+| M3 | Research Hub, Script Studio | in progress: M3.0-A projects on `feature/m3-foundation`; M3.0-B source admission on `feature/m3-0-b-source-admission` |
 | M4 | Asset library, Production Studio (FFmpeg, subtitles, handoff) | planned |
 | M5 | Review & Publishing (YouTube) | planned |
 | M6 | Analytics | planned |

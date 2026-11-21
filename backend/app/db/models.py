@@ -6,7 +6,8 @@ from datetime import datetime, timezone
 from typing import Any
 
 from sqlalchemy import (
-    CHAR, CheckConstraint, Float, ForeignKey, Index, Integer, MetaData, String, Text, UniqueConstraint, text,
+    CHAR, CheckConstraint, Float, ForeignKey, Index, Integer, LargeBinary, MetaData, String, Text,
+    UniqueConstraint, text,
 )
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 from sqlalchemy.types import TypeDecorator
@@ -116,6 +117,103 @@ class Project(Base):
         CheckConstraint("(status = 'archived') = (archived_at IS NOT NULL)", name="archived_at_consistency"),
         CheckConstraint(f"length(public_id) = 36 AND public_id GLOB '{PUBLIC_ID_GLOB}'", name="public_id_format"),
         Index(None, "status", "created_at"),
+    )
+
+
+#: Research source provenance categories (M3.0-B; Codex M3 blueprint §5).
+SOURCE_CATEGORIES = ("official", "licensed", "user_provided", "secondary", "unknown")
+SOURCE_STATUSES = ("active", "archived")
+#: Captured content is UTF-8 text in this batch; ``text/html`` is stored as data and never rendered.
+SNAPSHOT_CONTENT_TYPES = ("text/plain", "text/markdown", "text/html", "application/json")
+SNAPSHOT_CAPTURE_METHODS = ("manual",)
+SNAPSHOT_MAX_BYTES = 1_000_000
+_SHA256_GLOB = "[0-9a-f]" * 64
+_IDEMPOTENCY_PAIR = "({key} IS NULL) = ({digest} IS NULL)"
+_DIGEST_FORMAT = "{column} IS NULL OR (length({column}) = 64 AND {column} GLOB '" + _SHA256_GLOB + "')"
+
+
+class Source(Base):
+    """A research source admitted to a project (M3.0-B). Never deleted; provenance columns are immutable.
+
+    ``id`` is internal. The API uses ``public_id``. Triggers created by migration 0007 refuse DELETE and any
+    UPDATE of the provenance/identity columns; only the lifecycle columns change.
+    """
+
+    __tablename__ = "sources"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    public_id: Mapped[str] = mapped_column(String(36), unique=True)
+    project_id: Mapped[str] = mapped_column(ForeignKey("projects.id", ondelete="RESTRICT"))
+    title: Mapped[str] = mapped_column(String(300))
+    url: Mapped[str | None] = mapped_column(String(2048))
+    source_category: Mapped[str] = mapped_column(String(24))
+    publisher: Mapped[str | None] = mapped_column(String(300))
+    author: Mapped[str | None] = mapped_column(String(300))
+    #: ``YYYY-MM-DD`` when known; NULL otherwise (never invented).
+    published_on: Mapped[str | None] = mapped_column(String(10))
+    status: Mapped[str] = mapped_column(String(16))
+    version: Mapped[int] = mapped_column(Integer, server_default=text("1"))
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime)
+    updated_at: Mapped[datetime] = mapped_column(UTCDateTime)
+    archived_at: Mapped[datetime | None] = mapped_column(UTCDateTime)
+    admission_idempotency_key: Mapped[str | None] = mapped_column(String(128), unique=True)
+    admission_request_sha256: Mapped[str | None] = mapped_column(String(64))
+    __table_args__ = (
+        CheckConstraint(f"length(public_id) = 36 AND public_id GLOB '{PUBLIC_ID_GLOB}'", name="public_id_format"),
+        CheckConstraint("length(title) BETWEEN 1 AND 300", name="title_length"),
+        CheckConstraint("url IS NULL OR (length(url) BETWEEN 1 AND 2048 AND "
+                        "(url GLOB 'http://?*' OR url GLOB 'https://?*'))", name="url_scheme"),
+        CheckConstraint(f"source_category IN ({_sql_values(SOURCE_CATEGORIES)})", name="source_category"),
+        CheckConstraint("publisher IS NULL OR length(publisher) BETWEEN 1 AND 300", name="publisher_length"),
+        CheckConstraint("author IS NULL OR length(author) BETWEEN 1 AND 300", name="author_length"),
+        CheckConstraint("published_on IS NULL OR published_on GLOB "
+                        "'[0-9][0-9][0-9][0-9]-[0-1][0-9]-[0-3][0-9]'", name="published_on_format"),
+        CheckConstraint(f"status IN ({_sql_values(SOURCE_STATUSES)})", name="status"),
+        CheckConstraint("version >= 1", name="version_positive"),
+        CheckConstraint("(status = 'archived') = (archived_at IS NOT NULL)", name="archived_at_consistency"),
+        CheckConstraint(_IDEMPOTENCY_PAIR.format(key="admission_idempotency_key", digest="admission_request_sha256"),
+                        name="admission_idempotency_pair"),
+        CheckConstraint(_DIGEST_FORMAT.format(column="admission_request_sha256"),
+                        name="admission_request_sha256_format"),
+        Index(None, "project_id", "created_at"),
+    )
+
+
+class SourceSnapshot(Base):
+    """An immutable captured version of a source's content (M3.0-B).
+
+    ``content`` holds the exact UTF-8 bytes submitted; ``sha256`` and ``size_bytes`` are computed by the backend.
+    Triggers created by migration 0007 refuse every UPDATE and DELETE.
+    """
+
+    __tablename__ = "source_snapshots"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    public_id: Mapped[str] = mapped_column(String(36), unique=True)
+    source_id: Mapped[int] = mapped_column(ForeignKey("sources.id", ondelete="RESTRICT"))
+    version: Mapped[int] = mapped_column(Integer)
+    captured_at: Mapped[datetime] = mapped_column(UTCDateTime)
+    capture_method: Mapped[str] = mapped_column(String(16))
+    content_type: Mapped[str] = mapped_column(String(32))
+    content: Mapped[bytes] = mapped_column(LargeBinary)
+    size_bytes: Mapped[int] = mapped_column(Integer)
+    sha256: Mapped[str] = mapped_column(String(64))
+    #: When the user obtained the content (user-supplied provenance); NULL when not given.
+    retrieved_at: Mapped[datetime | None] = mapped_column(UTCDateTime)
+    capture_note: Mapped[str | None] = mapped_column(String(1000))
+    idempotency_key: Mapped[str | None] = mapped_column(String(128), unique=True)
+    request_sha256: Mapped[str | None] = mapped_column(String(64))
+    __table_args__ = (
+        CheckConstraint(f"length(public_id) = 36 AND public_id GLOB '{PUBLIC_ID_GLOB}'", name="public_id_format"),
+        CheckConstraint("version >= 1", name="version_positive"),
+        CheckConstraint(f"capture_method IN ({_sql_values(SNAPSHOT_CAPTURE_METHODS)})", name="capture_method"),
+        CheckConstraint(f"content_type IN ({_sql_values(SNAPSHOT_CONTENT_TYPES)})", name="content_type"),
+        CheckConstraint(f"typeof(content) = 'blob' AND size_bytes = length(content) AND "
+                        f"size_bytes BETWEEN 1 AND {SNAPSHOT_MAX_BYTES}", name="content_size"),
+        CheckConstraint(f"length(sha256) = 64 AND sha256 GLOB '{_SHA256_GLOB}'", name="sha256_format"),
+        CheckConstraint("capture_note IS NULL OR length(capture_note) BETWEEN 1 AND 1000", name="capture_note_length"),
+        CheckConstraint(_IDEMPOTENCY_PAIR.format(key="idempotency_key", digest="request_sha256"),
+                        name="idempotency_pair"),
+        CheckConstraint(_DIGEST_FORMAT.format(column="request_sha256"), name="request_sha256_format"),
+        UniqueConstraint("source_id", "version"),
     )
 
 

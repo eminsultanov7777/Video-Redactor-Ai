@@ -564,10 +564,168 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/projects/{project_id}/sources": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** List Sources */
+        get: operations["list_sources_api_v1_projects__project_id__sources_get"];
+        put?: never;
+        /**
+         * Admit Source
+         * @description Admit a source with its first snapshot, atomically. Nothing is fetched: the content is what you submit.
+         */
+        post: operations["admit_source_api_v1_projects__project_id__sources_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/sources/{source_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Get Source */
+        get: operations["get_source_api_v1_sources__source_id__get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/sources/{source_id}/archive": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Archive Source
+         * @description Block new captures. Nothing is deleted; snapshots stay readable and verifiable.
+         */
+        post: operations["archive_source_api_v1_sources__source_id__archive_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/sources/{source_id}/unarchive": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Unarchive Source */
+        post: operations["unarchive_source_api_v1_sources__source_id__unarchive_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/sources/{source_id}/snapshots": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** List Snapshots */
+        get: operations["list_snapshots_api_v1_sources__source_id__snapshots_get"];
+        put?: never;
+        /**
+         * Capture Snapshot
+         * @description Append a new immutable snapshot version. Earlier snapshots are never changed.
+         */
+        post: operations["capture_snapshot_api_v1_sources__source_id__snapshots_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/snapshots/{snapshot_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Get Snapshot */
+        get: operations["get_snapshot_api_v1_snapshots__snapshot_id__get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/snapshots/{snapshot_id}/integrity": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Snapshot Integrity
+         * @description Recompute SHA-256 and size from the stored bytes. A mismatch is reported, never repaired.
+         */
+        get: operations["snapshot_integrity_api_v1_snapshots__snapshot_id__integrity_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/snapshots/{snapshot_id}/content": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Snapshot Content
+         * @description The verified captured text as a JSON string; ``409`` if the integrity check fails.
+         */
+        get: operations["snapshot_content_api_v1_snapshots__snapshot_id__content_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
 }
 export type webhooks = Record<string, never>;
 export interface components {
     schemas: {
+        /** AdmissionOut */
+        AdmissionOut: {
+            source: components["schemas"]["SourceDetailOut"];
+            snapshot: components["schemas"]["SnapshotOut"];
+        };
         /** ApiKeyIn */
         ApiKeyIn: {
             /**
@@ -745,6 +903,24 @@ export interface components {
             status: string;
             /** Version */
             version: string;
+        };
+        /** IntegrityOut */
+        IntegrityOut: {
+            /** Snapshot Id */
+            snapshot_id: string;
+            /**
+             * Status
+             * @enum {string}
+             */
+            status: "verified" | "mismatch";
+            /** Recorded Sha256 */
+            recorded_sha256: string;
+            /** Computed Sha256 */
+            computed_sha256: string;
+            /** Recorded Size Bytes */
+            recorded_size_bytes: number;
+            /** Computed Size Bytes */
+            computed_size_bytes: number;
         };
         /** JobCountsOut */
         JobCountsOut: {
@@ -1149,6 +1325,232 @@ export interface components {
         SessionOut: {
             /** Token */
             token: string;
+        };
+        /** SnapshotCaptureIn */
+        SnapshotCaptureIn: {
+            /** Content */
+            content: string;
+            /**
+             * Content Type
+             * @enum {string}
+             */
+            content_type: "text/plain" | "text/markdown" | "text/html" | "application/json";
+            /**
+             * Retrieved At
+             * @description When you obtained the content (with timezone)
+             */
+            retrieved_at?: string | null;
+            /** Capture Note */
+            capture_note?: string | null;
+            /** Idempotency Key */
+            idempotency_key?: string | null;
+        };
+        /** SnapshotContentOut */
+        SnapshotContentOut: {
+            snapshot: components["schemas"]["SnapshotOut"];
+            /** Content */
+            content: string;
+        };
+        /** SnapshotIn */
+        SnapshotIn: {
+            /** Content */
+            content: string;
+            /**
+             * Content Type
+             * @enum {string}
+             */
+            content_type: "text/plain" | "text/markdown" | "text/html" | "application/json";
+            /**
+             * Retrieved At
+             * @description When you obtained the content (with timezone)
+             */
+            retrieved_at?: string | null;
+            /** Capture Note */
+            capture_note?: string | null;
+        };
+        /** SnapshotListOut */
+        SnapshotListOut: {
+            /** Snapshots */
+            snapshots: components["schemas"]["SnapshotOut"][];
+            /** Next After Version */
+            next_after_version: number | null;
+        };
+        /** SnapshotOut */
+        SnapshotOut: {
+            /**
+             * Id
+             * @description Public snapshot UUID
+             */
+            id: string;
+            /**
+             * Source Id
+             * @description Public source UUID
+             */
+            source_id: string;
+            /** Version */
+            version: number;
+            /**
+             * Captured At
+             * Format: date-time
+             */
+            captured_at: string;
+            /**
+             * Capture Method
+             * @constant
+             */
+            capture_method: "manual";
+            /**
+             * Content Type
+             * @enum {string}
+             */
+            content_type: "text/plain" | "text/markdown" | "text/html" | "application/json";
+            /** Size Bytes */
+            size_bytes: number;
+            /**
+             * Sha256
+             * @description SHA-256 of the stored UTF-8 bytes, computed by the backend
+             */
+            sha256: string;
+            /** Retrieved At */
+            retrieved_at: string | null;
+            /** Capture Note */
+            capture_note: string | null;
+        };
+        /** SourceAdmitIn */
+        SourceAdmitIn: {
+            /** Title */
+            title: string;
+            /**
+             * Source Category
+             * @enum {string}
+             */
+            source_category: "official" | "licensed" | "user_provided" | "secondary" | "unknown";
+            /**
+             * Url
+             * @description Provenance only; never fetched
+             */
+            url?: string | null;
+            /** Publisher */
+            publisher?: string | null;
+            /** Author */
+            author?: string | null;
+            /**
+             * Published On
+             * @description YYYY-MM-DD when known
+             */
+            published_on?: string | null;
+            snapshot: components["schemas"]["SnapshotIn"];
+            /** Idempotency Key */
+            idempotency_key?: string | null;
+        };
+        /** SourceDetailOut */
+        SourceDetailOut: {
+            /**
+             * Id
+             * @description Public source UUID
+             */
+            id: string;
+            /**
+             * Project Id
+             * @description Public project UUID
+             */
+            project_id: string;
+            /** Title */
+            title: string;
+            /** Url */
+            url: string | null;
+            /**
+             * Source Category
+             * @enum {string}
+             */
+            source_category: "official" | "licensed" | "user_provided" | "secondary" | "unknown";
+            /** Publisher */
+            publisher: string | null;
+            /** Author */
+            author: string | null;
+            /** Published On */
+            published_on: string | null;
+            /**
+             * Status
+             * @enum {string}
+             */
+            status: "active" | "archived";
+            /** Version */
+            version: number;
+            /**
+             * Created At
+             * Format: date-time
+             */
+            created_at: string;
+            /**
+             * Updated At
+             * Format: date-time
+             */
+            updated_at: string;
+            /** Archived At */
+            archived_at: string | null;
+            /** Snapshot Count */
+            snapshot_count: number;
+            latest_snapshot: components["schemas"]["SnapshotOut"] | null;
+        };
+        /** SourceListOut */
+        SourceListOut: {
+            /** Sources */
+            sources: components["schemas"]["SourceOut"][];
+            /** Next Cursor */
+            next_cursor: string | null;
+        };
+        /** SourceOut */
+        SourceOut: {
+            /**
+             * Id
+             * @description Public source UUID
+             */
+            id: string;
+            /**
+             * Project Id
+             * @description Public project UUID
+             */
+            project_id: string;
+            /** Title */
+            title: string;
+            /** Url */
+            url: string | null;
+            /**
+             * Source Category
+             * @enum {string}
+             */
+            source_category: "official" | "licensed" | "user_provided" | "secondary" | "unknown";
+            /** Publisher */
+            publisher: string | null;
+            /** Author */
+            author: string | null;
+            /** Published On */
+            published_on: string | null;
+            /**
+             * Status
+             * @enum {string}
+             */
+            status: "active" | "archived";
+            /** Version */
+            version: number;
+            /**
+             * Created At
+             * Format: date-time
+             */
+            created_at: string;
+            /**
+             * Updated At
+             * Format: date-time
+             */
+            updated_at: string;
+            /** Archived At */
+            archived_at: string | null;
+        };
+        /** SourceVersionIn */
+        SourceVersionIn: {
+            /** Expected Version */
+            expected_version: number;
         };
         /** StepOut */
         StepOut: {
@@ -2346,6 +2748,367 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["ProjectOut"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    list_sources_api_v1_projects__project_id__sources_get: {
+        parameters: {
+            query?: {
+                status?: ("active" | "archived") | null;
+                limit?: number;
+                cursor?: string | null;
+            };
+            header?: never;
+            path: {
+                /** @description Public project ID (UUID) */
+                project_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SourceListOut"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    admit_source_api_v1_projects__project_id__sources_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Public project ID (UUID) */
+                project_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SourceAdmitIn"];
+            };
+        };
+        responses: {
+            /** @description Idempotent replay of an earlier admission */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AdmissionOut"];
+                };
+            };
+            /** @description Successful Response */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AdmissionOut"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_source_api_v1_sources__source_id__get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Public source ID (UUID) */
+                source_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SourceDetailOut"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    archive_source_api_v1_sources__source_id__archive_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Public source ID (UUID) */
+                source_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SourceVersionIn"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SourceDetailOut"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    unarchive_source_api_v1_sources__source_id__unarchive_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Public source ID (UUID) */
+                source_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SourceVersionIn"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SourceDetailOut"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    list_snapshots_api_v1_sources__source_id__snapshots_get: {
+        parameters: {
+            query?: {
+                limit?: number;
+                after_version?: number | null;
+            };
+            header?: never;
+            path: {
+                /** @description Public source ID (UUID) */
+                source_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SnapshotListOut"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    capture_snapshot_api_v1_sources__source_id__snapshots_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Public source ID (UUID) */
+                source_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SnapshotCaptureIn"];
+            };
+        };
+        responses: {
+            /** @description Idempotent replay of an earlier capture */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SnapshotOut"];
+                };
+            };
+            /** @description Successful Response */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SnapshotOut"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_snapshot_api_v1_snapshots__snapshot_id__get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Public snapshot ID (UUID) */
+                snapshot_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SnapshotOut"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    snapshot_integrity_api_v1_snapshots__snapshot_id__integrity_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Public snapshot ID (UUID) */
+                snapshot_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["IntegrityOut"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    snapshot_content_api_v1_snapshots__snapshot_id__content_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Public snapshot ID (UUID) */
+                snapshot_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SnapshotContentOut"];
                 };
             };
             /** @description Validation Error */
