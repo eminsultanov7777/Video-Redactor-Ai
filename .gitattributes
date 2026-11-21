@@ -1,0 +1,8 @@
+# M3.1 AgentSpec files are hashed byte for byte (docs/roadmap/M3_1_IMPLEMENTATION_SPEC.md §6.1).
+# Keep LF on every platform, including Windows checkouts with core.autocrlf=true.
+backend/app/workflows/agents/** text eol=lf
+backend/tests/fixtures/agentspecs/** text eol=lf
+
+# Golden fixtures are compared byte for byte: never convert their line endings.
+backend/tests/fixtures/html_text/** -text -whitespace
+backend/tests/fixtures/prompts/** -text

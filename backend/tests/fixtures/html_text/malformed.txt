@@ -1,0 +1,15 @@
+Unclosed paragraph bold italic
+
+Second paragraph
+
+Orphan item
+
+Another
+
+Attributes without quotes
+
+Broken end tag
+
+Text after broken tag
+
+Before unclosed script

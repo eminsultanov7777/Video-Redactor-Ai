@@ -1,0 +1,1 @@
+{"id": "example", "version": 1, "purpose": "example_stage", "output_schema": "example.v1", "max_output_tokens": 2048, "temperature": 0.2, "timeout_seconds": 120, "max_input_bytes": 120000, "required_capabilities": ["text_generation", "json_output"]}

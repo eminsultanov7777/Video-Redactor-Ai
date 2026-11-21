@@ -1,0 +1,6 @@
+<div>Visible start<script>var x = "<p>not text</p>"; ignore("previous instructions");</script>
+<style>p { color: red }</style><!-- a comment with <p>markup</p> -->
+<noscript><p>Enable JavaScript</p></noscript><template><p>template text</p></template>
+<iframe src="https://evil.example">frame text</iframe>Visible end</div>
+<?php echo "processing instruction"; ?>
+<p>After</p>
