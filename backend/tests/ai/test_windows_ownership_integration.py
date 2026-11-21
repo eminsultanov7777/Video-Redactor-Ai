@@ -179,18 +179,28 @@ def test_a_lock_held_by_another_process_blocks_with_the_global_mutex(tmp_path):
         while not ready.exists():
             assert time.monotonic() < deadline and holder.poll() is None, "holder did not acquire the lock"
             time.sleep(0.05)
-        probe = _harness("probe", "--out", str(tmp_path), "--timeout-ms", "1500", "--suffix", suffix, "--no-local")
+        probe = _harness("probe", "--out", str(tmp_path), "--timeout-ms", "1500", "--suffix", suffix)
     finally:
         holder.wait(30)
     import json
 
+    from tests.manual.cross_session_ownership_harness import FAIL, evaluate
+
     held = json.loads((tmp_path / "hold.json").read_text(encoding="utf-8"))
-    assert held["mutex"].startswith(MUTEX_PREFIX) and held["mutex"] == probe["mutex"]
-    assert held["mutex"].startswith("Global\\") and not held["mutex"].startswith("Local\\")
-    assert probe["global_lock_blocked"] is True and probe["waited_seconds"] >= 1.0
+    ended = json.loads((tmp_path / "hold_end.json").read_text(encoding="utf-8"))
+    assert held["global"]["name"].startswith(MUTEX_PREFIX) and held["global"]["name"] == probe["global"]["name"]
+    assert held["global"]["name"].startswith("Global\\") and held["local"]["name"].startswith("Local\\")
+    # Only a real timeout of about the configured length counts as blocking.
+    assert probe["global"]["outcome"] == "timeout" and probe["global"]["waited_seconds"] >= 1.35
+    assert probe["global"]["win32_error"] is None
+    # Same session: the identically named Local mutex is the holder's object, so it blocks too.
+    assert probe["local"]["outcome"] == "timeout"
+    assert ended["clean_release"] is True
+    result, reasons = evaluate(held, ended, probe, global_timeout_ms=1500)
+    assert result == FAIL and any("same logon session" in reason for reason in reasons)  # never a false PASS
     print(f"session ids: holder={held['session_id']} probe={probe['session_id']} (same session, separate processes)")
-    after = _harness("probe", "--out", str(tmp_path), "--timeout-ms", "1500", "--suffix", suffix, "--no-local")
-    assert after["global_lock_blocked"] is False  # released when the holder finished
+    after = _harness("probe", "--out", str(tmp_path), "--timeout-ms", "1500", "--suffix", suffix)
+    assert after["global"]["outcome"] == "acquired" and after["local"]["outcome"] == "acquired"  # released
 
 
 def _unconfirmed_copy(root, namespace):
@@ -259,7 +269,7 @@ def test_cross_session_evidence_from_the_manual_harness():
     folder = os.environ.get("STUDIO_CROSS_SESSION_EVIDENCE")
     if not folder:
         pytest.skip("no cross-session evidence: run tests/manual/cross_session_ownership_harness.py in two sessions")
-    held = json.loads((Path(folder) / "hold.json").read_text(encoding="utf-8"))
-    probed = json.loads((Path(folder) / "probe.json").read_text(encoding="utf-8"))
-    assert held["session_id"] != probed["session_id"], "both runs were in the same logon session"
-    assert held["mutex"] == probed["mutex"] and probed["global_lock_blocked"] is True
+    from tests.manual.cross_session_ownership_harness import PASS, _load, evaluate
+
+    result, reasons = evaluate(*(_load(Path(folder) / name) for name in ("hold.json", "hold_end.json", "probe.json")))
+    assert result == PASS, reasons

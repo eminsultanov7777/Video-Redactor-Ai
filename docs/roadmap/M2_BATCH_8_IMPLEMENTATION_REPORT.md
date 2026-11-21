@@ -1005,3 +1005,50 @@ one symlink test that needs privileges). API contract current. Frontend type che
   as a different account is a different user and uses a different lock. HKCU is per user anyway.
 * **Lock timeout.** The 15 s timeout means a very slow holder makes the other side fail closed; it never
   makes it proceed.
+
+### Harness correction (Codex audit of `aacf7f5`)
+
+**Finding:** the manual probe treated any `OwnershipRegistryError` as successful blocking. An access-denied,
+creation or ownership failure could therefore produce a false PASS.
+
+**Change** (`backend/tests/manual/cross_session_ownership_harness.py`, test tooling only; the production
+ownership code is unchanged):
+
+* **Classified attempts.** Each attempt is classified as `acquired`, `abandoned`, `timeout`, `wait_failed`,
+  `access_denied`, `create_error`, `owner_mismatch` or `wait_error`.
+  * The measured wait and any Win32 error are recorded.
+  * Every acquired mutex is released and every handle closed.
+  * Only the dedicated `.cross-session-check` suffix is accepted, never the production name.
+* **Local control.** `hold` acquires the Global test mutex and a Local mutex with the same tail. `probe` must
+  get the Global `timeout` and then acquire the identically named Local mutex immediately. In another
+  session that Local name is a different object.
+* **Strict evaluation.** `evaluate` (used by `summarize` and by the evidence test) returns PASS only if all of
+  these hold:
+  * The two session IDs differ.
+  * The user-identity hashes are equal; the raw SID is never written.
+  * The Global test mutex name is identical in both runs.
+  * The Global probe timed out after 90–100 % of the configured timeout, plus at most 3 s.
+  * The probe used the same timeout as the evaluation.
+  * The Local control was acquired within 1 s.
+  * The probe window lies inside the hold window, with a clean release reported by the same PID.
+  * No Win32 error occurred.
+
+  Missing files or measurements give INCONCLUSIVE; contradicting evidence gives FAIL. Exit codes: 0 PASS,
+  1 FAIL, 2 INCONCLUSIVE.
+
+**Tests:**
+
+* `tests/ai/test_cross_session_harness.py` (41 tests):
+  * Access denied, `WAIT_FAILED`, creation errors, owner mismatch, immediate acquisition, an abandoned mutex,
+    a too-short or too-long wait, Win32 errors, a Local control that is not acquired or is slow, same-session
+    evidence, a different user, different names, the production name, a probe outside the hold window, an
+    unclean or missing hold release, and missing files or measurements: none of them passes.
+  * Complete evidence passes.
+  * Acquired mutexes are released even when the holder is interrupted.
+* The opt-in same-session process test now asserts a real Global `timeout`, and that `evaluate` returns FAIL
+  ("same logon session").
+* A real end-to-end dry run in one session (session 4) produced FAIL with exit code 1, for "same logon
+  session" and "Local control was not acquired".
+
+Cross-session verification is still pending the manual run in two real logon sessions (instructions in the
+harness docstring).
