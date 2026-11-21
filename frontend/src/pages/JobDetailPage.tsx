@@ -20,10 +20,14 @@ export function JobDetailPage() {
 
   if (job.isError) {
     return (
-      <section>
-        <h1>Job</h1>
-        <p className="error">This job could not be loaded.</p>
-        <Link to="/">Back to the dashboard</Link>
+      <section className="job-detail-page">
+        <div className="page-heading"><div><p className="eyebrow">Execution history</p><h1>Job details</h1></div></div>
+        <div className="panel state-panel" role="alert">
+          <span className="state-symbol state-symbol-error">!</span>
+          <h2>Job could not be loaded</h2>
+          <p className="error">The job may no longer be available or the local API may be offline.</p>
+          <Link className="button" to="/">Back to the dashboard</Link>
+        </div>
       </section>
     );
   }
@@ -36,13 +40,13 @@ export function JobDetailPage() {
   const canRetry = (data.status === "failed" || data.status === "cancelled") && !isProviderTest;
 
   return (
-    <section>
-      <p>
-        <Link to="/">← Dashboard</Link>
-      </p>
-      <h1>
-        {data.type} <JobStatusBadge status={data.status} />
-      </h1>
+    <section className="job-detail-page">
+      <p className="breadcrumb-back"><Link to="/">← Dashboard</Link><span>/</span> Job execution</p>
+      <div className="page-heading job-heading">
+        <div><p className="eyebrow">Execution history</p><h1>{data.type}</h1><p className="page-subtitle">Inspect the recorded status, attempt history and redacted worker output.</p></div>
+        <JobStatusBadge status={data.status} />
+      </div>
+      <section className="panel job-progress-panel">
       <div className="progress" role="progressbar" aria-valuenow={Math.round(data.progress * 100)} aria-valuemin={0} aria-valuemax={100}>
         <div className="progress-bar" style={{ width: `${Math.round(data.progress * 100)}%` }} />
       </div>
@@ -79,6 +83,8 @@ export function JobDetailPage() {
         )}
         {(cancel.error || retry.error) && <span className="error">{(cancel.error ?? retry.error)?.message}</span>}
       </div>
+      </section>
+      <section className="panel job-facts-panel">
       <table className="facts">
         <tbody>
           <tr>
@@ -117,7 +123,9 @@ export function JobDetailPage() {
           )}
         </tbody>
       </table>
-      <h2>Steps</h2>
+      </section>
+      <section className="panel job-section-panel">
+      <div className="panel-header"><div><span className="panel-kicker">Checkpoint status</span><h2>Steps</h2></div></div>
       {data.steps.length === 0 ? (
         <p className="muted">No steps yet.</p>
       ) : (
@@ -135,7 +143,9 @@ export function JobDetailPage() {
           </tbody>
         </table>
       )}
-      <h2>Log</h2>
+      </section>
+      <section className="panel job-section-panel">
+      <div className="panel-header"><div><span className="panel-kicker">Redacted worker output</span><h2>Log</h2></div></div>
       {logs.error && <p className="error">{logs.error}</p>}
       <div className="log" aria-label="Job log">
         {logs.lines.map((line) => (
@@ -145,6 +155,7 @@ export function JobDetailPage() {
         ))}
         <div ref={logEnd} />
       </div>
+      </section>
     </section>
   );
 }

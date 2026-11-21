@@ -58,15 +58,18 @@ function AiProvidersSummary() {
 export function SettingsPage() {
   const { data, isError, refetch, isFetching } = useDiagnostics();
   return (
-    <section>
-      <h1>Settings &amp; Integrations</h1>
-      <h2>Database backup</h2>
-      <p className="muted">
+    <section className="settings-page">
+      <div className="page-heading"><div><p className="eyebrow">Local instance</p><h1>Settings &amp; Integrations</h1><p className="page-subtitle">Review local storage health, provider readiness and verified database backups.</p></div></div>
+      <section className="panel settings-panel">
+      <div className="section-heading settings-section-heading"><h2>Database backup</h2><span className="section-caption">Verified SQLite copy</span></div>
+      <p className="muted settings-explanation">
         Writes a verified copy of the studio database to the backups folder. Media files are not included.
       </p>
       <BackupNow />
       <AiProvidersSummary />
-      <h2>Diagnostics</h2>
+      </section>
+      <section className="panel settings-panel">
+      <div className="section-heading settings-section-heading"><h2>Diagnostics</h2><span className="section-caption">Live local checks</span></div>
       <button type="button" onClick={() => void refetch()} disabled={isFetching}>
         {isFetching ? "Checking…" : "Run checks again"}
       </button>
@@ -146,6 +149,7 @@ export function SettingsPage() {
           </tbody>
         </table>
       )}
+      </section>
     </section>
   );
 }

@@ -40,9 +40,9 @@ describe("dashboard", () => {
     }));
     renderAt("/");
     const counters = await screen.findByLabelText("Job counters");
-    await waitFor(() => expect(counters.textContent).toContain("3Failed (24 h)"));
-    expect(counters.textContent).toContain("2Queued");
-    expect(counters.textContent).toContain("1Needs verification");
+    await waitFor(() => expect(counters.textContent).toContain("Failed · 24 hours3jobs"));
+    expect(counters.textContent).toContain("In queue2jobs");
+    expect(counters.textContent).toContain("Needs verification1job");
     expect(await screen.findByText("Worker online")).toBeTruthy();
     const link = await screen.findByRole("link", { name: "system.backup" });
     expect(link.getAttribute("href")).toBe("/jobs/job_9");

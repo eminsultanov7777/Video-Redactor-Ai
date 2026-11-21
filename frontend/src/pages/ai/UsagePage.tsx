@@ -58,8 +58,8 @@ function Summary() {
   const unknownCost = (summary.data?.groups ?? []).reduce((sum, group) => sum + group.attempts_with_unknown_cost, 0);
 
   return (
-    <div>
-      <h2>Summary</h2>
+    <section className="panel ai-panel">
+      <div className="panel-header"><div><span className="panel-kicker">Recorded provider attempts</span><h2>Summary</h2></div></div>
       <div className="actions filters">
         <label>
           From <input type="date" value={from} onChange={(event) => setFrom(event.target.value)} />
@@ -111,7 +111,7 @@ function Summary() {
           </div>
         </>
       )}
-    </div>
+    </section>
   );
 }
 
@@ -135,8 +135,8 @@ function Records() {
   const resetPaging = () => setCursors([]);
 
   return (
-    <div>
-      <h2>Records</h2>
+    <section className="panel ai-panel">
+      <div className="panel-header"><div><span className="panel-kicker">Append-only ledger</span><h2>Records</h2></div></div>
       <div className="actions filters">
         <label>
           Provider{" "}
@@ -237,14 +237,14 @@ function Records() {
         </button>
         <span className="muted">Page {cursors.length + 1}</span>
       </div>
-    </div>
+    </section>
   );
 }
 
 export function UsagePage() {
   return (
-    <div>
-      <p className="muted">
+    <div className="ai-page">
+      <p className="muted ai-explanation">
         One record per outbound provider request, including connection tests. Costs come only from configured
         prices or provider-reported values; nothing is estimated.
       </p>
