@@ -1188,3 +1188,24 @@ process could pre-create it with a broader DACL and it would still be accepted.
   * After a bad object is gone, the application creates a correct mutex.
 
 **Limitation:** G1 (two-session evidence) is still open. This change does not verify cross-session behaviour.
+
+## Release strategy change — conditional internal use (documentation only)
+
+Decided by the architect against audited HEAD `2cd339285d2a6c44c04c15102619a4f91ae37f61`. No production
+code, security implementation, tests, harness or configuration defaults changed.
+
+* **G2 closed.** The independent Codex final M2 audit and the focused review of the DACL read-back
+  remediation passed with findings; the original DACL P2 is resolved. The follow-up audit report is not
+  checked into this repository.
+* **G1 open / not verified.** A Task Scheduler S4U experiment is invalid for G1: the probe ran in
+  Session 0 and the Local mutex control also timed out. Cross-session serialization is not empirically
+  proven, and no G1 result is claimed.
+* **Conditional internal use permitted:** one interactive Windows session, one installation, one data
+  root, default configuration. Multiple simultaneous application copies and ownership operations across
+  Windows sessions are prohibited until G1 is verified.
+* **Cleanup stays disabled** (`STUDIO_ENABLE_CREDENTIAL_CLEANUP=false` by default).
+* **Full M2 release remains blocked by G1**; M2 is not merged to `main`.
+* **M3** may proceed on a separate branch and must not silently depend on unverified cross-session
+  ownership behaviour.
+
+Details: `docs/roadmap/M2_RELEASE_CHECKLIST.md`.
