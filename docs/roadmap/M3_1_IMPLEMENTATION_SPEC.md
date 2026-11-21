@@ -20,6 +20,15 @@ M3.0-B frontend).
 * §6: exact AgentSpec byte framing.
 * §13: tests for each of these.
 
+**Revision 3** (after a review of `6215836`):
+* **Race-safe provider dispatch** (§1.2, §4, §5.2, §5.3.1, new §5.4, §8, §11, §12, §13). An atomic
+  `consumed → dispatched` boundary, re-checking confidentiality, is committed in one short `BEGIN IMMEDIATE`
+  transaction immediately before the gateway call. It is serialised against the cloud-processing disable
+  transaction, which now revokes `granted` and `consumed` authorizations alike.
+* **One result contract for multi-record stages** (§1.1, §1.2, §3.1, §3.5, §4, §12.1, §12.3, §13). There is no
+  singular `output_ref`. Each produced record gets its own immutable `workflow_stage_outputs` row, so the Fact
+  Checker exposes both reports with their hashes.
+
 ---
 
 ## 0. Ground rules carried over from the existing code
@@ -109,7 +118,8 @@ reaches the same conclusion). Revisit only on a measured need, through an ADR.
 | `cancelled` | `cancelled` |
 | `needs_verification`, or `interrupted` with the VERIFY policy | `needs_verification` |
 
-* **The only stored per-stage outcome facts** are `error_category` and `output_ref`.
+* **The only stored per-stage outcome facts** are `error_category` on the stage run and the immutable
+  `workflow_stage_outputs` rows, one per produced record (§3.1).
 
 ### 1.2 Where writes happen (the single-writer rules)
 Every mutation runs in one `BEGIN IMMEDIATE` transaction (`Database.write()`), and gates are checked inside that
@@ -120,8 +130,10 @@ same transaction against the derived state.
 | Create a run | API (`POST …/workflow-runs`) | Insert the run and its research package |
 | Create an authorization | API | Check the gates, project confidentiality (§5.3) and the model; insert the authorization |
 | Start a stage | API | Derive the run state and require `next_allowed_stage == stage`; check freshness; require the authorization to be `granted`, matching and unexpired. Then insert the stage run, insert the job row, and link them. This uses a new `JobQueue.enqueue_in(session, …)` that runs inside the caller's transaction, with the same validation as `enqueue`. A stage run without its job, or a job without its stage run, can never be committed. |
-| Consume the authorization | Worker step `1-authorize` | Compare-and-set `granted → consumed` with `consumed_by_job_id` |
-| Persist the output | Worker step `persist` | Insert the domain record with UNIQUE `created_by_stage_run_id`, set `workflow_stage_runs.output_ref`, and re-check the gate |
+| Consume the authorization | Worker step `1-authorize` | Re-check confidentiality; compare-and-set `granted → consumed` with `consumed_by_job_id` |
+| **Cross the dispatch boundary** | Worker, phase A of the generate step (§5.4) | Re-read `projects.confidential` and the opt-in; require the authorization to be `consumed` by this job; compare-and-set `consumed → dispatched` with `dispatched_at`. Commit, **then** call the gateway outside any transaction. |
+| Disable cloud processing | API (`POST …/cloud-processing/disable`) | Set `confidential = 1` and clear the opt-in. Revoke every `granted` **and** `consumed` authorization of the project (`revoked_reason = cloud_processing_disabled`). Return the authorizations that were already `dispatched` (§5.4). |
+| Persist an output | Worker step `persist` (and Fact Checker `3-precheck`) | Insert the domain record with UNIQUE `created_by_stage_run_id` **and** its `workflow_stage_outputs` row in the same transaction, and re-check the gate |
 | Record a failure category | Worker, in the handler's failure path before it raises `StageFailed(category)`, through `ctx.run_blocking` | Set `error_category` on the stage run. If the worker dies first, the category is derived from the job status: `interrupted_needs_verification`. |
 | Abandon | API (`POST …/abandon`, with `expected_version`) | Set `abandoned_at` and bump `version` |
 
@@ -174,14 +186,32 @@ class StagePayload(BaseModel, extra="forbid"):
     agent_spec: AgentSpecRef        # {"id": "research", "version": 1, "sha256": "<64 hex>"}
     model: ModelReference           # {"provider_id", "model_id"}, re-validated in the worker
 
+OutputKind = Literal["research_package_version", "content_plan_version", "script_version",
+                     "fact_check_report.deterministic", "fact_check_report.agent"]
+
+class StageOutputRef(BaseModel, extra="forbid"):
+    kind: OutputKind
+    id: UUID                        # public ID of the produced record
+    content_sha256: str             # that record's own content hash (64 lowercase hex)
+
 class StageResult(BaseModel, extra="forbid"):
     stage_run_id: UUID
-    output_kind: Literal["research_package_version", "content_plan_version", "script_version", "fact_check_report"]
-    output_id: UUID                 # public ID of the created record
+    outputs: list[StageOutputRef]   # research/strategy/script: exactly 1; factcheck: exactly 2, deterministic first
     input_sha256: str               # hash of the input bundle artifact
-    output_sha256: str              # hash of the validated output artifact
+    validated_output_sha256: str    # hash of output.json (validated model output and issues)
     ledger_attempt_ids: list[UUID]  # exactly one in M3.1
 ```
+
+**Output registry: `workflow_stage_outputs`.** This is the single source of truth for what a stage produced. It is
+**not** the job result, which exists only for succeeded jobs.
+* **Rows:** one immutable row per produced record: `(stage_run_id, kind, output_public_id, content_sha256,
+  created_at)`, with UNIQUE `(stage_run_id, kind)`.
+* **Written with its record:** each row is inserted **in the same transaction** as the record it registers. For
+  example, the Fact Checker's `3-precheck` inserts the deterministic report and its output row together.
+* **Visible on failure:** a failed stage therefore still shows exactly the records that were committed.
+* **Independently immutable:** the records themselves stay immutable on their own, and the registry only points to
+  them, so there is no mutable "manifest" and no singular `output_ref`.
+* **`StageResult.outputs`** is the registry rows of that stage run, ordered by kind (deterministic before agent).
 
 ### 3.2 Research Agent: `ai.workflow.research`, ledger purpose `research_package`
 
@@ -308,12 +338,12 @@ class StageResult(BaseModel, extra="forbid"):
 
 | Record | Kept? |
 |---|---|
-| The `deterministic` report and its findings (committed in step 3) | **Yes** |
+| The `deterministic` report, its findings and its `workflow_stage_outputs` row (all committed in step 3) | **Yes** |
 | `input.json` and `precheck.json` artifacts | **Yes** |
 | `response.json` | Yes, if the response arrived before the failure |
 | The ledger row (outcome from the gateway) | **Yes** |
 | The stage run and its `error_category` | **Yes** |
-| An `agent` report or agent findings | **No, never created** |
+| An `agent` report, agent findings, or an agent output row | **No, never created** |
 
   A failure *before* step 3 commits (authorization, assembly) leaves no report at all.
 * **Gate after (G-S):** the human approves or rejects the **script version**. The approve route requires, for the
@@ -321,9 +351,12 @@ class StageResult(BaseModel, extra="forbid"):
   1. a `deterministic` report with `blocking_count = 0`;
   2. an `agent` report from the **same stage run**.
 
-  The approval stores `target_sha256` (the script hash) and `report_sha256` values for both reports. Agent findings
-  marked `contradicted` or `unsupported` must be acknowledged per finding (`acknowledged_finding_ids`), otherwise
-  `409`.
+  The approve request names the fact-check stage run (`fact_check_stage_run_id`) and both report hashes. The server
+  resolves both reports **only** through that stage run's `workflow_stage_outputs` rows
+  (`fact_check_report.deterministic` and `fact_check_report.agent`). The request is refused if either row is missing,
+  either hash differs, or either report's `script_sha256` is not the script's current `content_sha256`. The approval
+  stores `target_sha256` (the script hash), the stage run, and both report hashes. Agent findings marked
+  `contradicted` or `unsupported` must be acknowledged per finding (`acknowledged_finding_ids`), otherwise `409`.
   * A deterministic report without its agent report, which is what a provider failure leaves, is shown to the user
     but cannot satisfy G-S.
   * A new fact-check attempt produces a new pair. Older reports stay readable as history and never count for a
@@ -340,9 +373,9 @@ is on. Its steps are fixed and named, so checkpoints are meaningful:
 |---|---|---|---|
 | `1-authorize` | Re-validate in the worker: the authorization is unused and matches the payload (model, purpose, project); the flag is on; the model is still `available` and enabled; the privacy acknowledgement covers the project (§5). Mark the authorization **consumed** by compare-and-set. | — | If already consumed by this job, continue; if consumed by another job, fail `authorization_consumed` |
 | `2-assemble` | Load the inputs, verify every snapshot, extract text (§10.2), render the prompt deterministically from the AgentSpec templates, and check it against the gateway limits | `input.json` (the prompt bundle and every input hash) as an artifact step | Reused if its hash matches |
-| `3-generate` | **One** `ModelGateway.generate` call (§5) | `response.json` (raw text plus normalised metadata) as an artifact step | **Never re-run** (see the VERIFY policy below) |
+| `3-generate` | **Phase A, the dispatch boundary (§5.4):** one short write transaction re-checks confidentiality and moves the authorization `consumed → dispatched`, or ends the stage with no call. **Phase B:** **one** `ModelGateway.generate` call, outside any transaction. | The authorization `dispatched`; `response.json` (raw text plus normalised metadata) as an artifact step | **Never re-run** (see the VERIFY policy below). Phase A refuses an authorization that is already `dispatched`. |
 | `4-validate` | Strict schema parse plus the stage's deterministic checks | `output.json` (validated output plus issues) as an artifact step | Reused if its hash matches |
-| `5-persist` | Write the domain record through the M3.0-B or M3.1 services in one transaction, keyed on `created_by_stage_run_id` (UNIQUE) | The DB row | Idempotent: an existing row with this stage run ID is returned, not duplicated |
+| `5-persist` | Write the domain record **and** its `workflow_stage_outputs` row through the M3.0-B or M3.1 services in one transaction, keyed on `created_by_stage_run_id` and on `(stage_run_id, kind)` (both UNIQUE) | The DB rows | Idempotent: existing rows for this stage run are returned, not duplicated |
 
 **Fact Checker: six steps.** It is the only stage with a pre-generation persist:
 
@@ -350,10 +383,10 @@ is on. Its steps are fixed and named, so checkpoints are meaningful:
 |---|---|---|
 | `1-authorize` | As above | Authorization consumed |
 | `2-assemble` | As above | `input.json` |
-| `3-precheck` | The deterministic pass (§3.5), run through `ctx.run_blocking` in one write transaction | `deterministic` report and its findings, plus a `precheck.json` artifact (idempotent: UNIQUE on stage run and kind) |
-| `4-generate` | One gateway call | `response.json` |
+| `3-precheck` | The deterministic pass (§3.5), run through `ctx.run_blocking` in one write transaction | The `deterministic` report, its findings and its `workflow_stage_outputs` row (`fact_check_report.deterministic`), plus a `precheck.json` artifact (idempotent: UNIQUE on stage run and kind) |
+| `4-generate` | Phase A, the dispatch boundary (§5.4); phase B, one gateway call | The authorization `dispatched`; `response.json` |
 | `5-validate` | Schema and deterministic checks on the agent output | `output.json` |
-| `6-persist` | Insert the `agent` report and its findings | DB rows (UNIQUE on stage run and kind) |
+| `6-persist` | Insert the `agent` report, its findings and its `workflow_stage_outputs` row (`fact_check_report.agent`) | DB rows (UNIQUE on stage run and kind) |
 
 * **Ordering rationale:** step 3 commits **before** step 4 starts. A deterministic blocker is therefore durable no
   matter what the provider does, and it never depends on model output.
@@ -367,8 +400,9 @@ is on. Its steps are fixed and named, so checkpoints are meaningful:
   accepted the request but before the artifact was promoted) would call the provider again on restart: a hidden,
   possibly charged, retry. Under `VERIFY`, an interrupted job becomes `needs_verification`. M1 never re-runs it, and
   the run moves to `stage_failed` with `error_category = "interrupted_needs_verification"`. The ledger row for the
-  attempt shows outcome `started` or `unknown`. The user decides whether to start a **new attempt**: a new stage
-  run, a new authorization and a new job.
+  attempt shows outcome `started` or `unknown`, or there is no row if the worker died between the dispatch boundary
+  and the gateway's ledger insert (§5.4). The user decides whether to start a **new attempt**: a new stage run, a
+  new authorization and a new job. A `dispatched` authorization can never be dispatched again.
 * **Slots and cancellation:**
   * Light slots are used. Provider waits are async I/O on the event loop, so the existing two light slots are
     enough.
@@ -419,9 +453,11 @@ timeout_seconds = spec.timeout_seconds                      # ≤ 600
   * the statement that cancellation does not prevent billing for a request already sent.
 * **Stored fields:** project, run, stage, model reference, purpose, privacy class and acknowledgement text version,
   `max_attempts` (always 1), `expires_at` (15 minutes; expiry is evaluated at use time and never written by a
-  read), `status` (`granted`, `consumed` or `revoked`), and the
+  read), `status` (`granted`, `consumed`, `dispatched` or `revoked`; see §5.4), `dispatched_at`, `revoked_at`,
+  `revoked_reason`, and the
   consumer job.
-* **Rules:** an authorization is **single-use** and is consumed by compare-and-set in step `1-authorize`. A stage
+* **Rules:** an authorization is **single-use**. It is consumed by compare-and-set in step `1-authorize`, and
+  dispatched by compare-and-set at the dispatch boundary (§5.4). A stage
   start without a valid authorization returns `409`. The worker never creates one.
 
 ### 5.3 Privacy
@@ -470,16 +506,91 @@ timeout_seconds = spec.timeout_seconds                      # ≤ 600
      `409 project is confidential; cloud processing is not allowed`, and nothing is inserted.
   2. Worker step `1-authorize` re-reads it **in the same transaction as the compare-and-set consume**. If the project
      became confidential after authorization, the authorization is marked `revoked`, the stage fails with
-     `project_confidential`, and **no gateway call** happens.
-  3. Disabling cloud processing also revokes every `granted` (unconsumed) authorization for the project, in the same
-     transaction.
-  4. A generate step already in flight when the flag flips is **not** recalled. The request was authorized and sent,
-     and the UI says so. Its output is still persisted.
+     `project_confidential`, and **no gateway call** happens. This is an early exit only. **The decisive check is
+     the dispatch boundary (§5.4).**
+  3. Disabling cloud processing revokes every `granted` **and `consumed`** authorization for the project in its own
+     `BEGIN IMMEDIATE` transaction. A consumed but not yet dispatched job therefore can no longer cross the
+     boundary.
+  4. **Only an authorization that already crossed the dispatch boundary (`dispatched`) is beyond recall.** Disabling
+     cannot stop it, and the disable response and UI say so explicitly (§5.4). Its output is still persisted,
+     because the data has already left the machine.
 * **OpenRouter** is excluded until G3 changes. If it is ever enabled, its pinned privacy preferences
   (`data_collection: deny`, `zdr: true`, `allow_fallbacks: false`, `require_parameters: true`) remain in force, and
   M3.1 never overrides adapter policy.
 * **Prompts and outputs** live only in private artifacts (§7), never in job payloads, results, logs or API errors.
   Job logs carry stage names, hashes and error categories only.
+
+
+### 5.4 Provider dispatch boundary (race-safe)
+
+**Problem being solved.** Consuming the authorization in step 1 happens well before the provider request (step 2
+reads files and renders the prompt). A disable that commits in that window must still prevent the request, and the
+transition from "not yet sent" to "authorized for sending" must be one well-defined, serialised point.
+
+**Authorization state machine** (`ai_run_authorizations.status`; transitions enforced by compare-and-set and a
+trigger):
+
+```
+granted ──(step 1 consume, worker)──► consumed ──(dispatch boundary, worker)──► dispatched   (terminal)
+   │                                     │
+   └──(disable / step-1 recheck)──► revoked ◄──(disable)──┘                                    (terminal)
+```
+
+| From | To | Writer and transaction | Guard (inside the same transaction) |
+|---|---|---|---|
+| `granted` | `consumed` | Worker step `1-authorize`, `BEGIN IMMEDIATE` | Not expired; matches the payload; project not confidential; flag on |
+| `granted` | `revoked` | Disable route, or step 1 when the project is confidential | — |
+| `consumed` | `dispatched` | **Worker dispatch boundary**, `BEGIN IMMEDIATE` | Project not confidential **and** the opt-in fields are consistent; `consumed_by_job_id` is this job; the flag is on |
+| `consumed` | `revoked` | Disable route, `BEGIN IMMEDIATE` | — |
+| `dispatched` | anything | **Never** (trigger) | — |
+
+**The dispatch boundary (phase A of the generate step).** It runs through `ctx.run_blocking`, so it cannot be torn
+by cancellation, and it is one short transaction with no I/O other than SQLite:
+
+```
+BEGIN IMMEDIATE
+  SELECT confidential, cloud_opt_in_version, cloud_opt_in_at FROM projects WHERE id = :project
+  SELECT status, consumed_by_job_id FROM ai_run_authorizations WHERE id = :authorization
+  IF confidential <> 0 OR opt-in fields inconsistent  → UPDATE authorization SET status='revoked',
+        revoked_reason='project_confidential_at_dispatch' (only if still 'consumed'); COMMIT; raise StageFailed
+  IF status <> 'consumed' OR consumed_by_job_id <> :job → COMMIT; raise StageFailed('authorization_revoked'
+        or 'authorization_consumed')
+  UPDATE ai_run_authorizations SET status='dispatched', dispatched_at=:now
+      WHERE id=:authorization AND status='consumed' AND consumed_by_job_id=:job   -- rowcount must be 1
+COMMIT
+-- only after COMMIT returns:
+response = await gateway.generate(...)            # no transaction is open here
+```
+
+* **Serialisation.** Both the boundary and the disable route take SQLite's single write lock (`BEGIN IMMEDIATE`, WAL,
+  `busy_timeout`). They cannot interleave, so exactly one of the two orders happens. No write transaction is held
+  during the network request: the gateway's own ledger insert is a separate short transaction, as it is today.
+* **Ordering inside phase B.** The gateway writes its ledger row (`begin_attempt`) **before** the adapter sends
+  anything (existing behaviour in `gateway.py`). After the boundary, then:
+  * no ledger row means the provider was **certainly not contacted**;
+  * a ledger row with `started` or `unknown` means it **may** have been.
+
+**Race outcomes:**
+
+| Order | Disable commits first (before the boundary) | Boundary commits first |
+|---|---|---|
+| Authorization | `consumed → revoked` (by the disable), `revoked_reason = cloud_processing_disabled` | `consumed → dispatched`; the disable cannot change it |
+| Provider call | **None.** The boundary sees `confidential = 1` (or `revoked`), so no gateway call and no provider request. | Proceeds: exactly one gateway call |
+| Ledger | No row | One row (the gateway outcome) |
+| Stage run | Job `failed`, so the stage is `failed`; `error_category = project_confidential` | Continues normally to succeeded or failed by the usual rules; its output is persisted |
+| Disable response | `revoked_authorization_ids` contains it | `already_dispatched` contains `{authorization_id, stage_run_id, dispatched_at}` |
+| UI | "Cloud processing disabled. N pending AI requests were cancelled before anything was sent." | "Cloud processing disabled. M request(s) had already been authorized for sending and **cannot be recalled**. Their results will still be saved." The stage shows a "sent before cloud processing was disabled" badge. |
+
+**Worker interruption after the boundary.** The VERIFY policy is unchanged:
+
+| Where the worker died | Authorization | Ledger | Job and stage | Retry? |
+|---|---|---|---|---|
+| After the boundary commit, before the gateway's ledger insert | `dispatched` | No row, so the provider was certainly not contacted | `needs_verification`; `error_category = interrupted_needs_verification` | **Never automatic.** Phase A refuses `dispatched`, and the ledger idempotency key (`wf:<stage_run>:generate`) would refuse a second call anyway. The user may start a new attempt with a new authorization. |
+| After the ledger insert, during the request | `dispatched` | `started` or `unknown`, so the provider may have processed and billed it | `needs_verification` | Same: never automatic; the UI shows "may have been billed" |
+
+**Cancellation.** A user cancel before the boundary commits means no call, and the authorization stays `consumed`.
+It is still single-use and cannot be reused, because only its own job could dispatch it. A cancel after the boundary
+follows the existing generate-cancellation behaviour (§8).
 
 ---
 
@@ -555,11 +666,13 @@ projects/<project public id>/workflows/<run public id>/stages/<stage run public 
 | Situation | Behaviour |
 |---|---|
 | The worker restarts between steps 1, 2 and 4 | Under the VERIFY policy the lease expires and the job becomes `needs_verification`. The run moves to `stage_failed` and nothing is re-run. Steps are checkpointed, so a future accepted change to `RESUME` for pre-generate failures stays possible, but M3.1 does not use it. |
-| The worker restarts during `3-generate` | `needs_verification`. The ledger row stays `started` or `unknown`. The user sees "the provider may have processed and billed this request" and can start a new attempt. |
+| The worker restarts during the generate step, after the dispatch boundary and the ledger insert | `needs_verification`. The ledger row stays `started` or `unknown`. The user sees "the provider may have processed and billed this request" and can start a new attempt. |
 | A crash after `5-persist` committed but before the job finished | `needs_verification`. The output record exists (UNIQUE `created_by_stage_run_id`). The run's read model finds it, shows the stage as produced, and flags "job did not finish cleanly". |
 | A stage start repeated with the same `idempotency_key` | Returns the existing stage run (the same pattern as the M3.0-B admission keys) |
 | A second stage start while a stage runs | `409 a stage is already running for this workflow run` |
-| The user cancels before `3-generate` | The job becomes `cancelled`, nothing is sent, and the authorization is consumed (not reusable) |
+| The user cancels before the dispatch boundary commits | The job becomes `cancelled`, nothing is sent, and the authorization stays `consumed` (not reusable) |
+| The worker dies after the dispatch boundary, before the ledger insert | `needs_verification`; the authorization is `dispatched`, there is no ledger row, and the provider was certainly not contacted. No automatic retry (§5.4). |
+| Cloud processing is disabled while a job runs | Decided at the dispatch boundary: disable first means no call; boundary first means the request proceeds and cannot be recalled (§5.4) |
 | The user cancels during `3-generate` | The adapter request is cancelled and the ledger records `cancelled`; billing may still occur. The job becomes `cancelled` and there is no persist. |
 | The user cancels during `5-persist` | Deferred: the persist completes (M1 `run_blocking`), then the job is reported `cancelled`, and the produced record exists and is shown |
 
@@ -714,8 +827,8 @@ existing `_check_locator` against the verified **raw** snapshot bytes. Used for 
 | Category (stage run `error_category`) | Source | Stage outcome | Ledger | User option |
 |---|---|---|---|---|
 | `disabled` | Flag off | Start returns `409` | none | — |
-| `authorization_invalid` / `authorization_consumed` / `authorization_revoked` | Step 1 | `failed` | none | New authorization |
-| `project_confidential` | `POST …/authorizations` (`409`), or step 1 re-check (§5.3.1) | Refused, or `failed` before any call | none | Enable cloud processing explicitly, start a new attempt |
+| `authorization_invalid` / `authorization_consumed` / `authorization_revoked` | Step 1, or the dispatch boundary (the authorization is not `consumed` by this job) | `failed` | none | New authorization |
+| `project_confidential` | `POST …/authorizations` (`409`), the step 1 re-check, or **the dispatch boundary**, where a disable committed before the boundary (§5.4) | Refused, or `failed` before any gateway call | none | Enable cloud processing explicitly, start a new attempt |
 | `input_too_large` / `too_many_messages` | The stage-start dry render (`422`, nothing queued), or step 2 | Refused, or `failed` | none | Choose fewer or smaller sources |
 | `precheck_blocking` | Fact Checker step 3 with `generate_on_blocking = false` | `failed`; the deterministic report is kept | none | Resolve the blockers, start a new attempt |
 | `model_unavailable` | `resolve_for_generation` refuses (not `available`, disabled, no key) | `failed` before any call | none | Run a model check, choose a model, start a new attempt |
@@ -741,8 +854,9 @@ noted. **No table stores derived state** (§1.1).
 | Table | Key columns | Notes |
 |---|---|---|
 | `workflow_runs` | project, topic, format, the research package (created with the run), `version` (compare-and-set), `created_at`, `abandoned_at` | Facts only. There is **no `state` column**; the state is derived on read. |
-| `workflow_stage_runs` | run, `stage` (`research`, `strategy`, `script`, `factcheck`), `attempt` (≥1, unique per run and stage), `job_id` (FK `jobs.id`, UNIQUE, NOT NULL), `authorization_id` (UNIQUE), the AgentSpec id, version and sha256, the model provider and id, the input refs (JSON of public IDs), `generate_on_blocking` (Fact Checker only), `idempotency_key` (UNIQUE) and request digest, `created_at`; the worker-written outcome facts `error_category` (nullable) and `output_ref` (nullable) | Status is **derived** from `jobs.status` (§1.1). A trigger allows UPDATE only of `error_category` and `output_ref`, and only from NULL to non-NULL, once each. |
-| `ai_run_authorizations` | project, run, stage, model, purpose, `privacy_class`, `acknowledgement_version`, `max_attempts` (CHECK = 1), `cost_status` (`unknown` or `price_snapshot`) and the price snapshot JSON, `status` (`granted`, `consumed` or `revoked`), `expires_at`, `consumed_by_job_id` | Single-use. Expiry is evaluated against `expires_at` at use time, never written by a reader. A trigger allows only `granted → consumed` and `granted → revoked`. |
+| `workflow_stage_runs` | run, `stage` (`research`, `strategy`, `script`, `factcheck`), `attempt` (≥1, unique per run and stage), `job_id` (FK `jobs.id`, UNIQUE, NOT NULL), `authorization_id` (UNIQUE), the AgentSpec id, version and sha256, the model provider and id, the input refs (JSON of public IDs), `generate_on_blocking` (Fact Checker only), `idempotency_key` (UNIQUE) and request digest, `created_at`; the worker-written outcome fact `error_category` (nullable) | Status is **derived** from `jobs.status` (§1.1). A trigger allows UPDATE only of `error_category`, and only from NULL to non-NULL, once. Outputs are **not** a column (see `workflow_stage_outputs`). |
+| `workflow_stage_outputs` | stage run (FK), `kind` (the `OutputKind` values, §3.1), `output_public_id`, `content_sha256`, `created_at`; UNIQUE `(stage_run_id, kind)` | Immutable registry of produced records. Each row is inserted in the same transaction as its record. Research, strategy and script have 1 row; the Fact Checker has 1 (deterministic only, after a failure) or 2. |
+| `ai_run_authorizations` | project, run, stage, model, purpose, `privacy_class`, `acknowledgement_version`, `max_attempts` (CHECK = 1), `cost_status` (`unknown` or `price_snapshot`) and the price snapshot JSON, `status` (`granted`, `consumed`, `dispatched` or `revoked`), `expires_at`, `consumed_by_job_id`, `dispatched_at`, `revoked_at`, `revoked_reason` | Single-use. Expiry is evaluated against `expires_at` at consume time, never written by a reader. A trigger allows only `granted → consumed`, `granted → revoked`, `consumed → dispatched` and `consumed → revoked` (§5.4). `dispatched` and `revoked` are terminal. A CHECK requires `dispatched_at` to be set exactly when the status is `dispatched`. |
 | `snapshot_extractions` | snapshot (FK), `snapshot_sha256`, `extractor`, `artifact_path`, `sha256`, `size_bytes`, `truncated`, `created_at`; UNIQUE `(snapshot_id, extractor)` | Immutable (§10.2) |
 | `scripts` / `script_versions` | script: project, plan. version: script, `version`, `plan_version_id`, format, `content_sha256`, the artifact path and size, `word_count`, `estimated_seconds`, `origin`, `created_by_stage_run_id` (UNIQUE) | Versions are immutable |
 | `script_claim_refs` | script version, scene ordinal, claim (FK) | Immutable |
@@ -757,7 +871,7 @@ noted. **No table stores derived state** (§1.1).
 | `content_plan_versions` | the same | `ADD COLUMN` plus index |
 | `projects` | `confidential` (NOT NULL, default **1**), `cloud_opt_in_version`, `cloud_opt_in_at`, and the consistency CHECK (§5.3.1). Existing projects become confidential. | `ADD COLUMN` with constant defaults |
 | `claim_evidence` | the `extract_quote` locator type, `extraction_id` (FK) and `extraction_sha256`, and the new CHECKs (§10.3) | **Table rebuild** (the CHECK changes) |
-| `approvals` | `script_version_id` (the third target; exactly one of three), `report_sha256` (nullable JSON of the two report hashes), `acknowledged_findings` (JSON, nullable) | **Table rebuild** (the CHECK changes) |
+| `approvals` | `script_version_id` (the third target; exactly one of three), `fact_check_stage_run_id` (nullable FK), `deterministic_report_sha256` and `agent_report_sha256` (nullable; all three set exactly when `script_version_id` is set, CHECK), `acknowledged_findings` (JSON, nullable) | **Table rebuild** (the CHECK changes) |
 
 * **Rebuild discipline** for `claim_evidence` and `approvals`, following the 0005/0006 patterns:
   * a read-only preflight refuses custom triggers, partial or expression indexes, dependent views, and unreadable
@@ -778,7 +892,7 @@ when the flag is off. **Every `GET` is read-only** (§1.1).
 |---|---|
 | `GET /ai/cloud-processing-acknowledgement` | `{version, text}`, the current cloud-processing acknowledgement |
 | `POST /projects/{project_id}/cloud-processing/enable` | `{expected_version, acknowledgement_version}`, the opt-in (§5.3.1) |
-| `POST /projects/{project_id}/cloud-processing/disable` | `{expected_version}`. Re-enables confidential mode and revokes granted authorizations. |
+| `POST /projects/{project_id}/cloud-processing/disable` | `{expected_version}`. In one transaction it re-enables confidential mode and revokes `granted` and `consumed` authorizations. Returns `{project, revoked_authorization_ids[], already_dispatched: [{authorization_id, stage_run_id, dispatched_at}]}`; requests in `already_dispatched` cannot be recalled (§5.4). |
 | `POST /projects/{project_id}/workflow-runs` | Create a run: `{topic, format, idempotency_key?}`. Creates the run's research package. |
 | `GET /projects/{project_id}/workflow-runs`, `GET /workflow-runs/{run_id}` | List and detail: the derived state, stage runs (derived status), stale reasons, and a ledger summary per currency (unknown stays null) |
 | `POST /workflow-runs/{run_id}/authorizations` | `{stage, model: {provider_id, model_id}, privacy_class, acknowledgement_version}`. Fails closed on a confidential project. Returns the authorization and the exact disclosure text. |
@@ -786,10 +900,10 @@ when the flag is off. **Every `GET` is read-only** (§1.1).
 | `POST /workflow-runs/{run_id}/stages/strategy` | `{authorization_id, agent_spec, package_version_id, brief, idempotency_key?}` |
 | `POST /workflow-runs/{run_id}/stages/script` | `{authorization_id, agent_spec, plan_version_id, idempotency_key?}` |
 | `POST /workflow-runs/{run_id}/stages/factcheck` | `{authorization_id, agent_spec, script_version_id, generate_on_blocking?: false, idempotency_key?}` |
-| `GET /workflow-stage-runs/{stage_run_id}` | Derived status, error category, hashes, ledger attempt and output ref. Never the prompt or the raw output. |
+| `GET /workflow-stage-runs/{stage_run_id}` | Derived status, error category, input and validated-output hashes, ledger attempt, the authorization status (including `dispatched_at`), and `outputs: [{kind, id, content_sha256}]` from `workflow_stage_outputs`. For the Fact Checker it **also** returns `deterministic_report` and `agent_report`, each `{id, content_sha256}` or `null`. Never the prompt or the raw output. |
 | `GET /snapshot-extractions/{id}` | Metadata and integrity status (verification and re-derivation), and the text as a JSON string, like snapshot content |
 | `GET /scripts/{script_id}`, `GET /script-versions/{id}`, `GET /fact-check-reports/{id}` | Read |
-| `POST /script-versions/{id}/approve` and `/reject` | `{expected_sha256, deterministic_report_sha256, agent_report_sha256, acknowledged_finding_ids[], note?}` |
+| `POST /script-versions/{id}/approve` and `/reject` | `{expected_sha256, fact_check_stage_run_id, deterministic_report_sha256, agent_report_sha256, acknowledged_finding_ids[], note?}`. Both reports are resolved only through that stage run's outputs (§3.5). |
 | `POST /workflow-runs/{run_id}/abandon` | `{expected_version}` |
 | `GET /agent-specs` | Read-only list of `{id, version, sha256, purpose, output_schema}` for the UI to send back |
 
@@ -807,8 +921,8 @@ independent audit. Model execution stays behind the flag throughout.
 |---|---|---|
 | **M3.1-A** | Migration 0008 (§12.1–12.2, including the `claim_evidence` and `approvals` rebuilds and the confidential columns), the domain services for runs, stage runs, authorizations, extractions, scripts and reports (no jobs yet), `derive_run_state`, `JobQueue.enqueue_in`, the cloud-processing enable and disable routes, and the read and create routes behind the flag. Stage starts return `409 disabled`. | Migration upgrade, downgrade and guard, with trigger recreation after the rebuilds; immutability triggers; the authorization single-use compare-and-set; T-CONF-*; T-RO-*; derived state and stale propagation; public-UUID-only responses |
 | **M3.1-B** | AgentSpec registry and the exact hash framing (§6.1), the extractor `html-text/1` and extraction records (§10.2), `_check_extract_locator` (§10.3), and the deterministic renderer with chunking and refusals (§10.1) | T-HASH-*, T-HTML-*, T-LIM-*; golden prompt bytes; extractor fixtures |
-| **M3.1-C** | The stage handler skeleton (§4) with the five steps (and the six-step variant hook), `RetryPolicy.VERIFY`, catalog registration only under the flag, and the Research stage end to end with a **mock adapter** | Listed below as T-RUN, T-CAN, T-RST, T-LED, T-INJ for the research stage |
-| **M3.1-D** | Strategy, Script and the six-step Fact Check stages, and the G-S approval with both reports and acknowledgements | The full chain with mocks; the gates; T-FC-* |
+| **M3.1-C** | The stage handler skeleton (§4) with the five steps (and the six-step variant hook), the dispatch boundary (§5.4), the `workflow_stage_outputs` registry, `RetryPolicy.VERIFY`, catalog registration only under the flag, and the Research stage end to end with a **mock adapter** | Listed below as T-RUN, T-CAN, T-RST, T-LED, T-INJ for the research stage |
+| **M3.1-D** | Strategy, Script and the six-step Fact Check stages, and the G-S approval with both reports and acknowledgements | The full chain with mocks; the gates; T-FC-*; T-OUT-* |
 | **M3.1-E** | Frontend (Codex): the authorization disclosure, stage start and status, the review screens and the stale reasons | Contract tests against the mocked API; no prompt or raw output in the UI |
 
 **Test scenarios:**
@@ -888,7 +1002,7 @@ independent audit. Model execution stays behind the flag throughout.
   Authorization returns `409 project is confidential`, with no row inserted.
 * **T-CONF-2** — Enabling needs the current `acknowledgement_version` and `expected_version`; with a stale version
   of either, it returns `409`. On success it records the version and time, and `GET` shows them.
-* **T-CONF-3** — Disabling revokes granted authorizations in the same transaction. A job queued before the disable
+* **T-CONF-3** — Disabling revokes `granted` and `consumed` authorizations in the same transaction. A job queued before the disable
   fails in step 1 with `project_confidential` and makes zero adapter calls.
 * **T-CONF-4** — `PATCH /projects/{id}` with `confidential` returns `422` (an unknown field). An inconsistent row,
   forced through the database in a test, fails closed at authorization.
@@ -915,8 +1029,50 @@ independent audit. Model execution stays behind the flag throughout.
 * **T-HASH-2** — Changing one byte, swapping the file order, adding a fifth file, adding a BOM, or using a CRLF line
   ending each changes the hash or fails the registry load. A `.gitattributes` check asserts the `eol=lf` rule exists.
 
+
+**Tests added in revision 3** (race tests control ordering with `threading.Event` barriers and real SQLite
+`BEGIN IMMEDIATE` locking, never with sleeps; the adapter is a mock that counts calls):
+* **T-DSP-1, disable wins.** A barrier holds the worker after `2-assemble`, with the authorization `consumed`. Then
+  the disable route runs and commits, and the barrier is released. Result: the boundary sees `confidential = 1` (the
+  authorization is already `revoked` by the disable), **0 adapter calls**, 0 ledger rows, job and stage `failed` with
+  `project_confidential`, the authorization `revoked` with `revoked_reason = cloud_processing_disabled`, and the
+  disable response lists it in `revoked_authorization_ids`.
+* **T-DSP-2, boundary wins.** A barrier holds the worker immediately after the boundary commit and before
+  `gateway.generate`. Then the disable route commits and the barrier is released. Result: the authorization stays
+  `dispatched`, the disable response lists it in `already_dispatched` with the right `stage_run_id`, exactly **1
+  adapter call** and 1 ledger row are made, and the stage completes with its output persisted.
+* **T-DSP-3, concurrency.** The disable and the boundary are fired concurrently 50 times with randomised barrier
+  release order. Every iteration ends in exactly one of the T-DSP-1 or T-DSP-2 outcomes. The adapter is never
+  called when the authorization ended `revoked`, and an authorization is never both `revoked` and `dispatched`.
+* **T-DSP-4, interruption after the boundary, before the ledger.** The worker is killed after the boundary commit
+  and before `begin_attempt`. Result: the job is `needs_verification`, the authorization `dispatched`, 0 ledger rows,
+  0 adapter calls, and after a restart still 0 adapter calls. A forced re-entry of phase A is refused because the
+  authorization is already `dispatched`.
+* **T-DSP-5, interruption after the ledger insert.** The mock blocks in `generate` and the worker is killed. Result:
+  `needs_verification`, the ledger `started` or `unknown`, exactly 1 adapter call in total, none after a restart, and
+  the UI read model reports "may have been billed".
+* **T-DSP-6, no transaction across I/O.** An instrumented engine asserts that no write transaction is open when the
+  mock adapter's request starts, in every stage, including the Fact Checker's `4-generate`.
+* **T-DSP-7, UI text.** The mocked UI contract test asserts the two disable messages: "cancelled before anything was
+  sent" for revoked authorizations, and "already authorized for sending and cannot be recalled" for
+  `already_dispatched`.
+* **T-OUT-1, successful output.** A successful Fact Checker run gives `StageResult.outputs` with exactly two entries
+  (`fact_check_report.deterministic`, then `fact_check_report.agent`), whose IDs and `content_sha256` equal the
+  reports. `GET /workflow-stage-runs/{id}` returns the same `outputs` plus `deterministic_report` and `agent_report`.
+  Research, strategy and script runs each have exactly one output.
+* **T-OUT-2, provider failure.** A mock provider error at `4-generate` leaves `workflow_stage_outputs` with only the
+  deterministic row. `GET` returns `deterministic_report` set, `agent_report: null` and the stage `failed`. There is
+  no job result (`jobs.result_json` is NULL), but the registry still shows the committed report.
+* **T-OUT-3, idempotent recovery.** Re-entering `3-precheck` or `6-persist` for the same stage run (a simulated
+  crash after commit) creates no second report and no second output row. Both UNIQUE keys hold, and the existing
+  rows are returned.
+* **T-OUT-4, G-S binding.** Approval with report hashes from two **different** fact-check stage runs, a missing
+  agent row, a wrong hash, or a report whose `script_sha256` is not the current script hash returns `409`. The
+  correct pair from one stage run succeeds and is stored with that stage run.
+
 **Acceptance criteria for M3.1 as a whole:**
-1. All of the T-scenarios pass with mocked adapters, including T-HTML, T-LIM, T-CONF, T-FC, T-RO and T-HASH.
+1. All of the T-scenarios pass with mocked adapters, including T-HTML, T-LIM, T-CONF, T-FC, T-RO, T-HASH, T-DSP
+   and T-OUT.
 2. `scripts/check.ps1` passes.
 3. No real provider call happens in CI.
 4. `STUDIO_ENABLE_AI_WORKFLOWS` defaults to `false`.
