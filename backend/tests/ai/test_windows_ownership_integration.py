@@ -273,3 +273,63 @@ def test_cross_session_evidence_from_the_manual_harness():
 
     result, reasons = evaluate(*(_load(Path(folder) / name) for name in ("hold.json", "hold_end.json", "probe.json")))
     assert result == PASS, reasons
+
+
+# --------------------------------------------------------------------------- DACL read-back on real mutexes (P2)
+
+def _real_mutex(name_suffix=None):
+    import importlib
+
+    from app.ai.ownership import GlobalUserMutex, user_mutex_name
+    from app.storage.acl import current_user_sid
+
+    sid = current_user_sid()
+    name = user_mutex_name(sid, name_suffix or f".test-{uuid4().hex}")
+    mutex = GlobalUserMutex(name, sid, win32event=importlib.import_module("win32event"),
+                            win32api=importlib.import_module("win32api"),
+                            win32security=importlib.import_module("win32security"), timeout_ms=2000)
+    return mutex, name, sid
+
+
+def _precreate(name, sddl):
+    """Pre-create the named mutex with an arbitrary descriptor (as a same-user process could)."""
+    import win32event
+    import win32security
+
+    attributes = win32security.SECURITY_ATTRIBUTES()
+    attributes.SECURITY_DESCRIPTOR = win32security.ConvertStringSecurityDescriptorToSecurityDescriptor(
+        sddl, win32security.SDDL_REVISION_1)
+    attributes.bInheritHandle = False
+    return win32event.CreateMutex(attributes, False, name)
+
+
+def test_a_real_mutex_created_by_the_application_passes_read_back():
+    mutex, _name, _sid = _real_mutex()
+    with mutex.held():
+        pass
+
+
+@pytest.mark.parametrize("dacl, reason", [
+    ("D:P(A;;GA;;;{sid})(A;;GA;;;SY)(A;;GA;;;WD)", "unexpected number of ACEs"),        # broader: + Everyone
+    ("D:P(A;;GA;;;{sid})(A;;GA;;;AU)", "unexpected trustee"),                          # Authenticated Users
+    ("D:P(A;;GA;;;{sid})(A;;GR;;;SY)", "unexpected access mask"),                      # narrower SYSTEM access
+    ("D:(A;;GA;;;{sid})(A;;GA;;;SY)", "DACL is not protected from inheritance"),       # unprotected
+    ("D:P(A;;GA;;;{sid})", "unexpected number of ACEs"),                               # SYSTEM missing
+    ("D:NO_ACCESS_CONTROL", "no DACL"),                                               # NULL DACL (everyone)
+])
+def test_a_precreated_real_mutex_with_an_unexpected_dacl_is_rejected(dacl, reason):
+    import win32api
+
+    from app.ai.ownership import OwnershipRegistryError
+
+    mutex, name, sid = _real_mutex()
+    existing = _precreate(name, f"O:{sid}" + dacl.format(sid=sid))
+    try:
+        assert mutex.descriptor_problem(existing) == reason
+        with pytest.raises(OwnershipRegistryError):
+            with mutex.held():
+                pytest.fail("the protected section must not run")
+    finally:
+        win32api.CloseHandle(existing)
+    with mutex.held():  # once the bad object is gone, the application creates a correct one
+        pass

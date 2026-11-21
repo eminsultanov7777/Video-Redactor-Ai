@@ -47,6 +47,7 @@ from __future__ import annotations
 import hashlib
 import importlib
 import json
+import logging
 import os
 import sqlite3
 import sys
@@ -69,6 +70,8 @@ from app.db.models import AIModel, AIProvider, Setting, utc_now
 from app.storage.paths import UnsafeDataRootError, check_configured_root
 
 #: ``settings`` key holding this installation's credential namespace (a JSON string; not a secret).
+log = logging.getLogger("studio.ai.ownership")
+
 NAMESPACE_SETTING = "ai.credential_namespace"
 REGISTRY_KEY = r"Software\GTA6MediaStudio\CredentialOwnership"
 #: Prefix of the per-user mutex in the *global* kernel namespace, shared by every logon session of
@@ -78,6 +81,16 @@ LEGACY_RECORD = "legacy-v1"
 _RECORD_VERSION = 1
 _LOCK_TIMEOUT_MS = 15_000
 _DATABASE = ("db", "studio.sqlite")
+
+# Expected security descriptor of the ownership mutex, verified by reading back a mutex created by this
+# application with mutex_sddl(): control 0x9004 (SE_SELF_RELATIVE | SE_DACL_PROTECTED | SE_DACL_PRESENT),
+# two ACCESS_ALLOWED ACEs with flags 0 and mask 0x001F0001 (GA maps to MUTEX_ALL_ACCESS =
+# STANDARD_RIGHTS_REQUIRED | SYNCHRONIZE | MUTANT_QUERY_STATE), trustees: the user and LocalSystem.
+_SE_DACL_PRESENT = 0x0004
+_SE_DACL_PROTECTED = 0x1000
+_ACCESS_ALLOWED_ACE_TYPE = 0
+_MUTEX_ALL_ACCESS = 0x001F0001
+_SYSTEM_SID = "S-1-5-18"
 
 
 class OwnershipStatus(StrEnum):
@@ -160,20 +173,55 @@ class GlobalUserMutex:
         except Exception:  # includes ERROR_ACCESS_DENIED for an object we may not open
             raise OwnershipRegistryError() from None
 
-    def _owned_by_this_user(self, handle) -> bool:
+    def descriptor_problem(self, handle) -> str | None:
+        """Why the *actual* mutex object's security descriptor is unacceptable, or ``None`` if it matches.
+
+        Read back from the handle (new or pre-existing object alike) with ``GetSecurityInfo``; the policy
+        is exactly what :func:`mutex_sddl` produces, as verified on a real mutex created by this
+        application: owner = the user; DACL present (not NULL) and protected; exactly two
+        ``ACCESS_ALLOWED`` ACEs with no ACE flags (nothing inherited or inheritable) and the mask
+        ``MUTEX_ALL_ACCESS``, one for the user and one for LocalSystem. Anything else, including a
+        descriptor that cannot be read or parsed, is rejected. pywin32 owns and frees the returned
+        descriptor's memory. Reasons contain no SID.
+        """
+        security = self._security
         try:
-            descriptor = self._security.GetSecurityInfo(
-                handle, self._security.SE_KERNEL_OBJECT, self._security.OWNER_SECURITY_INFORMATION)
-            owner = descriptor.GetSecurityDescriptorOwner()
-            return self._security.ConvertSidToStringSid(owner) == self._sid
+            descriptor = security.GetSecurityInfo(
+                handle, security.SE_KERNEL_OBJECT,
+                security.OWNER_SECURITY_INFORMATION | security.DACL_SECURITY_INFORMATION)
+            if security.ConvertSidToStringSid(descriptor.GetSecurityDescriptorOwner()) != self._sid:
+                return "owner is not this user"
+            control, _revision = descriptor.GetSecurityDescriptorControl()
+            dacl = descriptor.GetSecurityDescriptorDacl()
+            if not control & _SE_DACL_PRESENT or dacl is None:  # absent, or a NULL DACL (everyone)
+                return "no DACL"
+            if not control & _SE_DACL_PROTECTED:
+                return "DACL is not protected from inheritance"
+            if dacl.GetAceCount() != 2:
+                return "unexpected number of ACEs"
+            trustees = []
+            for index in range(2):
+                (ace_type, ace_flags), mask, sid = dacl.GetAce(index)
+                if ace_type != _ACCESS_ALLOWED_ACE_TYPE:
+                    return "unexpected ACE type"
+                if ace_flags != 0:
+                    return "inherited or inheritable ACE"
+                if mask != _MUTEX_ALL_ACCESS:
+                    return "unexpected access mask"
+                trustees.append(security.ConvertSidToStringSid(sid))
+            if sorted(trustees) != sorted([self._sid, _SYSTEM_SID]):
+                return "unexpected trustee"
         except Exception:
-            return False
+            return "security descriptor could not be read"
+        return None
 
     @contextmanager
     def held(self) -> Iterator[None]:
         handle = self._create()
         try:
-            if not self._owned_by_this_user(handle):
+            problem = self.descriptor_problem(handle)
+            if problem is not None:  # never waited on, never repaired or replaced
+                log.warning("credential ownership lock rejected: %s", problem)
                 raise OwnershipRegistryError()
             try:
                 result = self._event.WaitForSingleObject(handle, self._timeout_ms)

@@ -1137,3 +1137,54 @@ Test tooling only. Production ownership code and the Batch 8.6 implementation ar
     modes; malformed nested records; invalid PIDs; and equal-but-invalid identities all FAIL.
   * Session 0 is valid, and complete evidence still passes.
 * The opt-in two-process race test still passes with the validated test key and suffix.
+
+### Ownership mutex DACL read-back (Codex final M2 audit, P2)
+
+**Finding:** the application verified only the owner SID of an existing Global ownership mutex. A same-user
+process could pre-create it with a broader DACL and it would still be accepted.
+
+**Verified first.** A real mutex created by this application with `mutex_sddl()` reads back as:
+
+* control `0x9004`: self-relative, DACL protected, DACL present;
+* exactly two `ACCESS_ALLOWED` ACEs, each with ACE flags `0` and mask `0x001F0001`. `GA` maps to
+  `MUTEX_ALL_ACCESS`, which is `STANDARD_RIGHTS_REQUIRED | SYNCHRONIZE | MUTANT_QUERY_STATE`;
+* trustees: the user and `S-1-5-18`.
+
+**Change** (`GlobalUserMutex.descriptor_problem`, `app/ai/ownership.py`):
+
+* Every opened handle, newly created or pre-existing, is read back with `GetSecurityInfo(SE_KERNEL_OBJECT,
+  OWNER | DACL)`. It must match the policy above exactly:
+  * the owner is the user;
+  * the DACL is present, not NULL and protected;
+  * there are exactly two allow ACEs, with no ACE flags (nothing inherited or inheritable), exactly
+    `MUTEX_ALL_ACCESS`, and the user and SYSTEM as trustees, in any order.
+* Anything else is rejected: unexpected ACEs or trustees, deny or other ACE types, broader or narrower masks,
+  inherited ACEs, missing ACEs, an absent, NULL or unprotected DACL, a different owner, or a descriptor that
+  cannot be read or parsed.
+* A rejection raises `OwnershipRegistryError` before the mutex is waited on, so every ownership change fails
+  closed. The object is never repaired or replaced. A warning without any SID is logged.
+* pywin32 owns and frees the descriptor memory, and the handle is always closed.
+* Naming, the namespace, the registry, the cleanup policy and the other code are unchanged.
+
+**Tests:**
+
+* **Unit** (`tests/ai/test_ownership_lock.py`, 21 new):
+  * The expected descriptor is accepted, the owner and DACL are both read back, and trustee order doesn't
+    matter.
+  * Each of these is rejected before any wait, never repaired, with no SID in the log: a broader DACL
+    (an extra Everyone ACE), a wrong or duplicate trustee, a broader or narrower mask, deny ACEs, inherited
+    and inheritable ACEs, missing ACEs, an absent, NULL or unprotected DACL, an owner mismatch, an
+    inspection or SID-conversion failure, and a malformed ACE.
+* **Opt-in Windows** (real mutexes, test-only `.test-<hex>` names, run on this machine): **14 passed,
+  1 skipped**, which is the G1 evidence test.
+  * A mutex created by the application passes the read-back.
+  * Same-user pre-created mutexes are rejected:
+    * with Everyone added;
+    * with Authenticated Users instead of SYSTEM;
+    * with narrower SYSTEM access;
+    * with an unprotected DACL;
+    * with SYSTEM missing;
+    * with a NULL DACL.
+  * After a bad object is gone, the application creates a correct mutex.
+
+**Limitation:** G1 (two-session evidence) is still open. This change does not verify cross-session behaviour.

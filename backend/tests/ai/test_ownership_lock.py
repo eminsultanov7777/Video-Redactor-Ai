@@ -62,31 +62,70 @@ class FakeApi:
         self.event.calls.append(("close", handle))
 
 
+SYSTEM = "S-1-5-18"
+#: The descriptor a real mutex created by this application reads back (see ownership.py constants).
+GOOD_CONTROL = 0x9004
+MUTEX_ALL_ACCESS = 0x001F0001
+
+
+def good_aces(sid: str = SID):
+    return [((0, 0), MUTEX_ALL_ACCESS, sid), ((0, 0), MUTEX_ALL_ACCESS, SYSTEM)]
+
+
+class FakeAcl:
+    def __init__(self, aces):
+        self.aces = aces
+
+    def GetAceCount(self):
+        return len(self.aces)
+
+    def GetAce(self, index):
+        return self.aces[index]
+
+
 class FakeSecurity:
-    SDDL_REVISION_1, SE_KERNEL_OBJECT, OWNER_SECURITY_INFORMATION = 1, 6, 1
+    """Fake ``win32security``: the read-back descriptor (owner, control flags, DACL) is configurable."""
+
+    SDDL_REVISION_1, SE_KERNEL_OBJECT, OWNER_SECURITY_INFORMATION, DACL_SECURITY_INFORMATION = 1, 6, 1, 4
 
     class SECURITY_ATTRIBUTES:
         SECURITY_DESCRIPTOR = None
         bInheritHandle = True
 
-    def __init__(self, owner: str = SID):
-        self.owner = owner
+    def __init__(self, owner: str = SID, *, control: int = GOOD_CONTROL, aces=None, dacl_is_null: bool = False,
+                 fail: str | None = None):
+        self.owner, self.control, self.dacl_is_null, self.fail = owner, control, dacl_is_null, fail
+        self.aces = good_aces() if aces is None else aces
+        self.requested: list[int] = []
 
     def ConvertStringSecurityDescriptorToSecurityDescriptor(self, sddl, revision):
         assert revision == 1
         return sddl
 
     def GetSecurityInfo(self, handle, object_type, information):
-        assert object_type == 6 and information == 1
-        owner = self.owner
+        assert object_type == 6 and information & 1
+        self.requested.append(information)
+        if self.fail == "GetSecurityInfo":
+            raise OSError(5, "Access is denied")
+        fake = self
 
         class Descriptor:
             def GetSecurityDescriptorOwner(self):
-                return owner
+                return fake.owner
+
+            def GetSecurityDescriptorControl(self):
+                if fake.fail == "control":
+                    raise OSError(87, "The parameter is incorrect")
+                return fake.control, 1
+
+            def GetSecurityDescriptorDacl(self):
+                return None if fake.dacl_is_null else FakeAcl(fake.aces)
 
         return Descriptor()
 
     def ConvertSidToStringSid(self, sid):
+        if self.fail == "sid":
+            raise OSError(1337, "The security ID structure is invalid")
         return sid
 
 
@@ -348,3 +387,78 @@ def test_a_claim_that_does_not_read_back_fails_closed(tmp_path):
         ownership.confirm_original()
     assert ownership.resolve().status is not OwnershipStatus.OWNED
     database.dispose()
+
+
+# --------------------------------------------------------------------------- DACL read-back (P2)
+
+def mutex_with(security: FakeSecurity, event: FakeEvent | None = None) -> tuple[GlobalUserMutex, FakeEvent]:
+    event = event or FakeEvent()
+    return GlobalUserMutex(user_mutex_name(SID, ".test-" + "c" * 32), SID, win32event=event,
+                           win32api=FakeApi(event), win32security=security, timeout_ms=1234), event
+
+
+def test_the_expected_descriptor_is_accepted_and_both_owner_and_dacl_are_read_back():
+    security = FakeSecurity()
+    mutex, event = mutex_with(security)
+    assert mutex.descriptor_problem("handle") is None
+    with mutex.held():
+        pass
+    assert kinds(event) == ["create", "wait", "release", "close"]
+    assert security.requested and all(info == 1 | 4 for info in security.requested)  # owner and DACL
+
+
+def test_the_trustee_order_does_not_matter():
+    mutex, _event = mutex_with(FakeSecurity(aces=list(reversed(good_aces()))))
+    assert mutex.descriptor_problem("handle") is None
+
+
+@pytest.mark.parametrize("security, reason", [
+    # A pre-existing mutex with a broader DACL: an extra Everyone / Authenticated Users / Users ACE.
+    (FakeSecurity(aces=good_aces() + [((0, 0), MUTEX_ALL_ACCESS, "S-1-1-0")]), "unexpected number of ACEs"),
+    # Same count, but another account instead of SYSTEM.
+    (FakeSecurity(aces=[((0, 0), MUTEX_ALL_ACCESS, SID), ((0, 0), MUTEX_ALL_ACCESS, "S-1-5-11")]),
+     "unexpected trustee"),
+    (FakeSecurity(aces=[((0, 0), MUTEX_ALL_ACCESS, SID), ((0, 0), MUTEX_ALL_ACCESS, SID)]), "unexpected trustee"),
+    # Broader or narrower access masks.
+    (FakeSecurity(aces=[((0, 0), 0x10000000, SID), ((0, 0), MUTEX_ALL_ACCESS, SYSTEM)]), "unexpected access mask"),
+    (FakeSecurity(aces=[((0, 0), 0x00100000, SID), ((0, 0), MUTEX_ALL_ACCESS, SYSTEM)]), "unexpected access mask"),
+    # A deny ACE (type 1) or another ACE type.
+    (FakeSecurity(aces=[((1, 0), MUTEX_ALL_ACCESS, SID), ((0, 0), MUTEX_ALL_ACCESS, SYSTEM)]), "unexpected ACE type"),
+    # Inherited (0x10) or inheritable (0x02) ACEs.
+    (FakeSecurity(aces=[((0, 0x10), MUTEX_ALL_ACCESS, SID), ((0, 0), MUTEX_ALL_ACCESS, SYSTEM)]),
+     "inherited or inheritable ACE"),
+    (FakeSecurity(aces=[((0, 0x02), MUTEX_ALL_ACCESS, SID), ((0, 0), MUTEX_ALL_ACCESS, SYSTEM)]),
+     "inherited or inheritable ACE"),
+    # Missing permissions: only one ACE, or none.
+    (FakeSecurity(aces=[((0, 0), MUTEX_ALL_ACCESS, SID)]), "unexpected number of ACEs"),
+    (FakeSecurity(aces=[]), "unexpected number of ACEs"),
+    # Missing, NULL or unprotected DACL.
+    (FakeSecurity(control=GOOD_CONTROL & ~0x0004), "no DACL"),
+    (FakeSecurity(dacl_is_null=True), "no DACL"),
+    (FakeSecurity(control=GOOD_CONTROL & ~0x1000), "DACL is not protected from inheritance"),
+    # Owner mismatch.
+    (FakeSecurity(owner="S-1-5-21-9-9-9-9"), "owner is not this user"),
+    # Inspection failures.
+    (FakeSecurity(fail="GetSecurityInfo"), "security descriptor could not be read"),
+    (FakeSecurity(fail="control"), "security descriptor could not be read"),
+    (FakeSecurity(fail="sid"), "security descriptor could not be read"),
+    (FakeSecurity(aces=[("malformed",), ((0, 0), MUTEX_ALL_ACCESS, SYSTEM)]), "security descriptor could not be read"),
+])
+def test_an_unexpected_descriptor_is_rejected_and_never_waited_on(security, reason, caplog):
+    mutex, event = mutex_with(security)
+    assert mutex.descriptor_problem("handle") == reason
+    with pytest.raises(OwnershipRegistryError):
+        with mutex.held():
+            pytest.fail("the protected section must not run")
+    assert kinds(event) == ["create", "close"]            # not waited on, not released, handle closed
+    assert SID not in caplog.text                          # the rejection reason never contains a SID
+
+
+def test_a_rejected_mutex_is_never_repaired_or_replaced():
+    security = FakeSecurity(aces=good_aces() + [((0, 0), MUTEX_ALL_ACCESS, "S-1-1-0")])
+    mutex, event = mutex_with(security)
+    with pytest.raises(OwnershipRegistryError):
+        with mutex.held():
+            pass
+    assert [call[0] for call in event.calls].count("create") == 1  # no second, "fixed" object
+    assert not hasattr(security, "SetSecurityInfo")
