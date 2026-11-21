@@ -14,6 +14,7 @@ from app.db.backup import BackupVerificationError, verify_backup
 from app.db.engine import connect_raw
 from app.db.schema import alembic_config, current_revision, ensure_database, head_revision
 from app.jobs.runtime import job_directory
+from app.projects.service import public_id_for
 from app.db.models import Job
 from tests.test_ai_schema import NOW, insert_usage, seed_registry
 from tests.test_db_baseline import check_constraint_names, model_check_constraint_names, schema_differences
@@ -78,7 +79,7 @@ def _projects(path: Path) -> dict[str, tuple]:
 
 def _upgrade(layout) -> None:
     assert cli.main(["db", "upgrade"]) == 0
-    assert current_revision(layout.database_path) == head_revision() == "0005"
+    assert current_revision(layout.database_path) == head_revision() == "0006"
 
 
 def _assert_schema_and_integrity(path: Path) -> None:
@@ -99,7 +100,7 @@ def _assert_schema_and_integrity(path: Path) -> None:
 
 def test_fresh_database_has_projects_and_restrictive_foreign_keys(layout):
     ensure_database(layout.database_path)
-    assert current_revision(layout.database_path) == "0005"
+    assert current_revision(layout.database_path) == head_revision()
     _assert_schema_and_integrity(layout.database_path)
     assert _projects(layout.database_path) == {}
 
@@ -357,13 +358,13 @@ def test_downgrade_keeps_attribution_and_refuses_to_drop_user_projects(layout, s
     _upgrade(layout)
 
     connection = connect_raw(layout.database_path)
-    connection.execute("INSERT INTO projects (id, name, status, origin, version, created_at, updated_at) "
-                       "VALUES ('user-made', 'Mine', 'active', 'user', 1, ?, ?)", (NOW, NOW))
+    connection.execute("INSERT INTO projects (id, public_id, name, status, origin, version, created_at, updated_at) "
+                       "VALUES ('user-made', ?, 'Mine', 'active', 'user', 1, ?, ?)", (public_id_for("user-made"), NOW, NOW))
     connection.commit()
     connection.close()
     with pytest.raises(RuntimeError, match="user-created or modified project"):
         command.downgrade(alembic_config(layout.database_path), "0004")
-    assert current_revision(layout.database_path) == "0005"
+    assert current_revision(layout.database_path) == head_revision()
     assert "user-made" in _projects(layout.database_path)
 
     connection = connect_raw(layout.database_path)
@@ -380,3 +381,31 @@ def test_downgrade_keeps_attribution_and_refuses_to_drop_user_projects(layout, s
     command.upgrade(alembic_config(layout.database_path), "head")
     assert set(_projects(layout.database_path)) == {"legacy"}
     _assert_schema_and_integrity(layout.database_path)
+
+
+# --------------------------------------------------------------------------- custom triggers (unsupported)
+
+@pytest.mark.parametrize("table", ["jobs", "ai_usage"])
+def test_a_custom_trigger_on_a_rebuilt_table_stops_the_migration_before_any_change(layout, settings, table):
+    connection = _at_0004(layout.database_path)
+    _job(connection, "job-1", "legacy")
+    insert_usage(connection, usage_id="u1", idempotency_key="u1", project_id="legacy", job_id="job-1")
+    connection.execute(f"CREATE TRIGGER custom_audit AFTER UPDATE ON {table} BEGIN SELECT 1; END")
+    connection.commit()
+    schema_before = connection.execute("SELECT type, name, tbl_name, sql FROM sqlite_master ORDER BY name").fetchall()
+    connection.close()
+    before = _state(layout.database_path)
+
+    with pytest.raises(RuntimeError, match="custom trigger"):
+        cli.main(["db", "upgrade"])
+
+    assert current_revision(layout.database_path) == "0004"
+    assert _state(layout.database_path) == before
+    connection = sqlite3.connect(layout.database_path)
+    try:  # schema byte-identical: trigger kept, no projects table, no temporary rebuild table
+        assert connection.execute(
+            "SELECT type, name, tbl_name, sql FROM sqlite_master ORDER BY name").fetchall() == schema_before
+    finally:
+        connection.close()
+    (backup,) = layout.folder("backups").glob("*.sqlite")
+    assert verify_backup(backup).revision == "0004"

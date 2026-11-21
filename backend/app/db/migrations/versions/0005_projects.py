@@ -5,8 +5,9 @@ projects table. This revision:
 
 1. **Preflight (read-only).** Refuses to run, before any change, if a legacy
    value is not stored as text (it could not be preserved exactly), if the
-   database already has foreign key violations, or if a ``projects`` table
-   already exists.
+   database already has foreign key violations, if a ``projects`` table
+   already exists, or if any trigger is attached to ``jobs`` or ``ai_usage``
+   (a batch rebuild would drop it; custom triggers are unsupported).
 2. Creates ``projects``.
 3. Creates one ``legacy_unresolved`` placeholder project per distinct non-NULL
    legacy value found in either table. The placeholder's ID **is** that exact
@@ -84,6 +85,16 @@ def _preflight() -> list[str]:
     bind = op.get_bind()
     if bind.exec_driver_sql("SELECT 1 FROM sqlite_master WHERE type='table' AND name='projects'").first():
         raise LegacyAttributionError("a projects table already exists; refusing to guess how to merge it")
+    # A batch rebuild drops triggers attached to the rebuilt table. The application defines none;
+    # custom triggers on app-managed tables are unsupported, so refuse rather than silently drop one.
+    triggers = bind.exec_driver_sql(
+        "SELECT name FROM sqlite_master WHERE type='trigger' AND tbl_name IN ('jobs', 'ai_usage') "
+        "ORDER BY name").fetchall()
+    if triggers:
+        raise LegacyAttributionError(
+            f"{len(triggers)} custom trigger(s) are attached to jobs or ai_usage; rebuilding those tables "
+            "would drop them. Custom SQLite triggers on application tables are unsupported. No change was "
+            "made; remove the trigger(s) (after a backup) and run the upgrade again.")
     for table in ATTRIBUTED_TABLES:
         non_text = _scalar(
             f"SELECT count(*) FROM {table} WHERE project_id IS NOT NULL AND typeof(project_id) <> 'text'")

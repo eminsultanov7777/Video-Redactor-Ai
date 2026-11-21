@@ -959,7 +959,10 @@ export interface components {
         };
         /** ProjectDetailOut */
         ProjectDetailOut: {
-            /** Id */
+            /**
+             * Id
+             * @description Public project ID (UUID); not the internal key referenced by jobs or AI usage
+             */
             id: string;
             /** Name */
             name: string;
@@ -1005,7 +1008,10 @@ export interface components {
         };
         /** ProjectOut */
         ProjectOut: {
-            /** Id */
+            /**
+             * Id
+             * @description Public project ID (UUID); not the internal key referenced by jobs or AI usage
+             */
             id: string;
             /** Name */
             name: string;
@@ -2209,6 +2215,7 @@ export interface operations {
             query?: never;
             header?: never;
             path: {
+                /** @description Public project ID (UUID), not the internal database key */
                 project_id: string;
             };
             cookie?: never;
@@ -2240,6 +2247,7 @@ export interface operations {
             query?: never;
             header?: never;
             path: {
+                /** @description Public project ID (UUID), not the internal database key */
                 project_id: string;
             };
             cookie?: never;
@@ -2275,6 +2283,7 @@ export interface operations {
             query?: never;
             header?: never;
             path: {
+                /** @description Public project ID (UUID), not the internal database key */
                 project_id: string;
             };
             cookie?: never;
@@ -2310,6 +2319,7 @@ export interface operations {
             query?: never;
             header?: never;
             path: {
+                /** @description Public project ID (UUID), not the internal database key */
                 project_id: string;
             };
             cookie?: never;

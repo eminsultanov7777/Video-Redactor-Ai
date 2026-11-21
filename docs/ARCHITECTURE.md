@@ -211,18 +211,25 @@ blocked by the gates in `docs/roadmap/M2_RELEASE_CHECKLIST.md`.
 
 ## 5b. Projects (M3.0-A)
 
-Code: `backend/app/projects/`, `backend/app/api/projects.py`, migration `0005`. Branch `feature/m3-foundation`.
+Code: `backend/app/projects/`, `backend/app/api/projects.py`, migrations `0005` and `0006`. Branch
+`feature/m3-foundation`.
 
 * `projects` holds the name, status (`active`/`archived`), origin (`user`/`legacy_unresolved`), optional default
-  format and language, a `version` for optimistic concurrency, and timestamps. New IDs are UUIDs.
+  format and language, a `version` for optimistic concurrency, and timestamps. The immutable internal `id` is a
+  UUID for new projects and preserves exact legacy attribution for placeholders. A separate canonical public
+  UUID is used in API resource paths, responses and pagination cursors; the internal key is not exposed there.
 * `jobs.project_id` and `ai_usage.project_id` are foreign keys to `projects` with `ON DELETE RESTRICT` (no
   cascade). NULL means unassigned/system work. Job folders stay `projects/<project_id or _jobs>/<job id>/`.
 * API `/api/v1/projects`: create, list (cursor), detail (with job/usage counts), `PATCH` (rename, defaults;
   `expected_version`, `409` when stale or archived), `archive`, `unarchive`. There is no delete route.
-* Migration 0005 gives every pre-existing non-NULL `project_id` a `legacy_unresolved` placeholder whose ID is
-  that exact value; it refuses to run if a value is not text or the database has foreign key violations, and it
-  verifies every row of `jobs` and `ai_usage` before committing. Migrations run in one transaction with foreign
-  keys off for table rebuilds and a full `foreign_key_check` before commit.
+* Migration 0005 gives every pre-existing non-NULL `project_id` a `legacy_unresolved` placeholder whose internal
+  ID is that exact value. Migration 0006 adds a deterministic path-safe public UUID. Legacy job/usage attribution
+  and job folders stay unchanged. Project responses and cursors expose only public UUIDs; the jobs and AI usage
+  APIs still report the internal `project_id` (not the public `id`).
+* **Custom SQLite triggers on application tables are unsupported.** Both migrations refuse, before any change,
+  when a trigger is attached to a table they rebuild.
+  They refuse non-text attribution or pre-existing foreign key violations, verify data preservation, and run in
+  one transaction with foreign keys off for table rebuilds and a full `foreign_key_check` before commit.
 * Not yet: archive does not block new jobs (no project-scoped job types exist yet), and there is no project UI.
 
 ## 6. Milestones

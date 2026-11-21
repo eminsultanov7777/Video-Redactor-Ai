@@ -23,6 +23,7 @@ from app.ai.contracts import (
 )
 from app.ai.errors import ProviderError, ProviderErrorCategory
 from app.ai.gateway import GatewayAccountingError
+from app.projects.service import public_id_for
 from app.ai.pricing import CostOverflowError, calculate_cost_nano_units
 from app.ai.secrets import SecretReference
 from app.ai.service import create_ai_runtime
@@ -157,7 +158,7 @@ async def test_success_calls_one_adapter_and_records_fixed_point_cost_without_co
     gateway = build_gateway(database, adapter, secret_store)
     with database.write() as session:
         # Usage attribution references a real project (restrictive foreign key since M3.0-A).
-        session.add(Project(id="future-project", name="Attributed", status="active", origin="user", version=1,
+        session.add(Project(id="future-project", public_id=public_id_for("future-project"), name="Attributed", status="active", origin="user", version=1,
                             created_at=NOW, updated_at=NOW))
         session.add(Job(
             id="job-existing-reference", type="test.ai", status="queued", retry_policy="fail", created_at=NOW,

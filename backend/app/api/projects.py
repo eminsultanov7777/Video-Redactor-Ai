@@ -3,11 +3,17 @@
 Routes only validate strict, bounded bodies and call :class:`ProjectService`.
 There is no delete route: archive is the only way to retire a project. Nothing
 here enqueues work or calls an AI provider.
+
+The resource ``id`` is the project's **public ID**, a canonical UUID used in every
+path and pagination cursor. It is not the internal database key that
+``jobs.project_id`` and ``ai_usage.project_id`` reference (legacy internal keys can
+be arbitrary text and are never accepted in a path or cursor).
 """
 
 from __future__ import annotations
 
 import unicodedata
+import uuid
 from datetime import datetime
 from typing import Annotated, Literal
 
@@ -22,8 +28,8 @@ from app.projects.service import (
 router = APIRouter(prefix="/api/v1/projects", tags=["projects"])
 
 MAX_NAME_LENGTH = 200
-#: Legacy placeholder IDs are preserved exactly, so the path accepts any bounded value, not only UUIDs.
-ProjectIdPath = Annotated[str, Path(min_length=1, max_length=256)]
+#: The public project ID; anything that is not a UUID is rejected with 422 before reaching the service.
+ProjectIdPath = Annotated[uuid.UUID, Path(description="Public project ID (UUID), not the internal database key")]
 LanguageTag = Annotated[str, Field(min_length=2, max_length=35, pattern=r"^[A-Za-z]{2,3}(-[A-Za-z0-9]{2,8})*$")]
 CURSOR_SEPARATOR = "~"
 
@@ -73,7 +79,9 @@ class ProjectVersionIn(_Strict):
 
 
 class ProjectOut(_Strict):
-    id: str
+    #: Public project ID (canonical UUID). Use it in paths and cursors. It is not the internal key that
+    #: ``project_id`` on jobs and AI usage records refers to.
+    id: str = Field(description="Public project ID (UUID); not the internal key referenced by jobs or AI usage")
     name: str
     status: Literal["active", "archived"]
     #: ``legacy_unresolved``: a placeholder created by migration for an ID that existed before projects.
@@ -117,11 +125,11 @@ def _call(function, *args, **kwargs):
 
 
 def _decode_cursor(value: str) -> tuple[datetime, str]:
-    created, separator, project_id = value.partition(CURSOR_SEPARATOR)
+    created, separator, public_id = value.partition(CURSOR_SEPARATOR)
     try:
-        if not separator or not 1 <= len(project_id) <= 256:
+        if not separator or str(uuid.UUID(public_id)) != public_id:
             raise ValueError
-        return from_utc_text(created), project_id
+        return from_utc_text(created), public_id
     except ValueError:
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, "invalid cursor") from None
 
@@ -138,7 +146,7 @@ def list_projects(
     request: Request,
     project_status: Literal["active", "archived"] | None = Query(default=None, alias="status"),
     limit: int = Query(default=50, ge=1, le=200),
-    cursor: str | None = Query(default=None, max_length=300),
+    cursor: str | None = Query(default=None, max_length=80),
 ) -> ProjectListOut:
     page = _call(_service(request).list, status=ProjectStatus(project_status) if project_status else None,
                  limit=limit, after=_decode_cursor(cursor) if cursor else None)
@@ -150,7 +158,7 @@ def list_projects(
 
 @router.get("/{project_id}", response_model=ProjectDetailOut)
 def get_project(request: Request, project_id: ProjectIdPath) -> ProjectDetailOut:
-    detail = _call(_service(request).get, project_id)
+    detail = _call(_service(request).get, str(project_id))
     return ProjectDetailOut(**{name: getattr(detail, name) for name in ProjectDetailOut.model_fields})
 
 
@@ -164,7 +172,7 @@ def update_project(request: Request, project_id: ProjectIdPath, body: ProjectUpd
     default_language = None
     if "default_language" in sent:
         default_language = body.default_language if body.default_language else CLEAR
-    return _out(_call(_service(request).update, project_id, expected_version=body.expected_version,
+    return _out(_call(_service(request).update, str(project_id), expected_version=body.expected_version,
                       name=body.name if "name" in sent else None,
                       default_format=default_format, default_language=default_language))
 
@@ -172,12 +180,12 @@ def update_project(request: Request, project_id: ProjectIdPath, body: ProjectUpd
 @router.post("/{project_id}/archive", response_model=ProjectOut)
 def archive_project(request: Request, project_id: ProjectIdPath, body: ProjectVersionIn) -> ProjectOut:
     """Archive is explicit and reversible; it deletes nothing."""
-    return _out(_call(_service(request).archive, project_id, expected_version=body.expected_version))
+    return _out(_call(_service(request).archive, str(project_id), expected_version=body.expected_version))
 
 
 @router.post("/{project_id}/unarchive", response_model=ProjectOut)
 def unarchive_project(request: Request, project_id: ProjectIdPath, body: ProjectVersionIn) -> ProjectOut:
-    return _out(_call(_service(request).unarchive, project_id, expected_version=body.expected_version))
+    return _out(_call(_service(request).unarchive, str(project_id), expected_version=body.expected_version))
 
 
 __all__ = ["router"]

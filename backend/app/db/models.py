@@ -79,14 +79,21 @@ PROJECT_STATUSES = ("active", "archived")
 #: existed before the projects table; its ID is that exact legacy value. The origin never changes.
 PROJECT_ORIGINS = ("user", "legacy_unresolved")
 PROJECT_FORMATS = ("short", "long_form")
+#: Canonical lowercase UUID text (8-4-4-4-12 hex), enforced in SQL for ``projects.public_id``.
+_HEX = "[0-9a-f]"
+PUBLIC_ID_GLOB = "-".join(_HEX * n for n in (8, 4, 4, 4, 12))
 
 
 class Project(Base):
     """A content workspace that owns jobs and AI usage attribution. Never deleted (no delete path, RESTRICT FKs)."""
 
     __tablename__ = "projects"
-    #: A UUID for new projects; the exact pre-existing value for ``legacy_unresolved`` placeholders.
+    #: Internal key referenced by ``jobs``/``ai_usage``: a UUID for new projects, the exact pre-existing
+    #: value for ``legacy_unresolved`` placeholders. Immutable and never used in API paths or cursors.
     id: Mapped[str] = mapped_column(String(40), primary_key=True)
+    #: Path-safe public identifier exposed as the API resource ``id`` (not the foreign key). Always the
+    #: UUIDv5 of ``id`` under a fixed namespace, so restores and migration replays reproduce it.
+    public_id: Mapped[str] = mapped_column(String(36), unique=True)
     name: Mapped[str] = mapped_column(String(200))
     status: Mapped[str] = mapped_column(String(16))
     origin: Mapped[str] = mapped_column(String(24))
@@ -107,6 +114,7 @@ class Project(Base):
         ),
         CheckConstraint("version >= 1", name="version_positive"),
         CheckConstraint("(status = 'archived') = (archived_at IS NOT NULL)", name="archived_at_consistency"),
+        CheckConstraint(f"length(public_id) = 36 AND public_id GLOB '{PUBLIC_ID_GLOB}'", name="public_id_format"),
         Index(None, "status", "created_at"),
     )
 

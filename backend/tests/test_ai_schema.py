@@ -8,6 +8,7 @@ from alembic import command
 from app import cli
 from app.db.backup import verify_backup
 from app.db.engine import connect_raw
+from app.projects.service import public_id_for
 from app.db.schema import alembic_config, current_revision, ensure_database, head_revision
 
 NOW = "2026-11-20T00:00:00.000000Z"
@@ -61,8 +62,8 @@ def insert_usage(connection: sqlite3.Connection, *, usage_id: str = "attempt-1",
 
 def insert_project(connection: sqlite3.Connection, project_id: str) -> None:
     connection.execute(
-        "INSERT INTO projects (id, name, status, origin, version, created_at, updated_at) "
-        "VALUES (?, 'Test project', 'active', 'user', 1, ?, ?)", (project_id, NOW, NOW))
+        "INSERT INTO projects (id, public_id, name, status, origin, version, created_at, updated_at) "
+        "VALUES (?, ?, 'Test project', 'active', 'user', 1, ?, ?)", (project_id, public_id_for(project_id), NOW, NOW))
 
 
 def seed_registry(connection: sqlite3.Connection) -> None:
