@@ -8,9 +8,12 @@ accepted yet. The frontend is owned by Codex and was not touched, apart from the
 `docs/roadmap/M3_0_B_API_CONTRACT.md`, which was pushed first in `7c1a47cc`. A refinement in this branch adds
 review-state precedence: `rejected`, then `stale`, then `approved`, then `draft`.
 
-**Relation to the earlier slice:** `feature/m3-0-b-source-admission` (`e14b7ca`) is a completed, smaller first slice
-(BLOB storage, its own UI). This branch is the M3.0-B backend design that supersedes it. The two branches both add a
-migration `0007` and must not both be merged.
+**Relation to the earlier slice:** the smaller first slice `feature/m3-0-b-source-admission` (`e14b7ca`: BLOB
+storage, its own UI) is **retired**.
+* Its remote branch was deleted on 2026-11-22. The commit is preserved by the annotated tag
+  `archive/m3-0-b-source-admission`, for reference only.
+* It is not to be merged. Its migration `0007` would conflict with this branch's.
+* This branch is the M3.0-B backend.
 
 ## Implemented
 
@@ -142,4 +145,3 @@ migration `0007` and must not both be merged.
 * **Request size:** there is no server-wide request-body limit (pre-existing). Limits are applied by schema
   validation after the JSON is parsed.
 * **No UI:** the Research Hub UI is Codex's.
-* **Conflict:** this branch and `feature/m3-0-b-source-admission` both add a migration `0007`; only one can be merged.
