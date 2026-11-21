@@ -87,11 +87,17 @@ def _preflight_unsupported_objects(bind) -> None:
             # Batch mode recreates an index from column names only, so COLLATE and DESC would be lost.
             plain_key = all(int(part[3]) == 0 and str(part[4]).upper() == "BINARY" for part in key_parts)
 
-            is_primary_key = origin == "pk" and bool(unique) and not partial and columns == ("id",)
+            # The primary key must be exactly ``id`` ascending with BINARY collation: a rebuild cannot be
+            # trusted to keep, e.g., COLLATE NOCASE, which would silently change uniqueness semantics.
+            is_primary_key = (
+                origin == "pk" and bool(unique) and not partial and columns == ("id",)
+                and len(key_parts) == 1 and str(key_parts[0][2]) == "id" and not has_expression and plain_key
+            )
             expected_columns = APPLICATION_INDEXES.get(name)
             is_application_index = (
                 expected_columns is not None and origin == "c" and not unique and not partial
                 and not has_expression and plain_key and columns == expected_columns
+                and tuple(str(part[2]) for part in key_parts) == expected_columns
             )
             if not (is_primary_key or is_application_index):
                 kind = "expression or unsupported" if has_expression or partial or origin != "c" else "custom"

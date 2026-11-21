@@ -6,8 +6,9 @@ projects table. This revision:
 1. **Preflight (read-only).** Refuses to run, before any change, if a legacy
    value is not stored as text (it could not be preserved exactly), if the
    database already has foreign key violations, if a ``projects`` table
-   already exists, or if any trigger is attached to ``jobs`` or ``ai_usage``
-   (a batch rebuild would drop it; custom triggers are unsupported).
+   already exists, if any trigger is attached to ``jobs`` or ``ai_usage``
+   (a batch rebuild would drop it; custom triggers are unsupported), or if an
+   index on those tables uses an expression or cannot be read and parsed.
 2. Creates ``projects``.
 3. Creates one ``legacy_unresolved`` placeholder project per distinct non-NULL
    legacy value found in either table. The placeholder's ID **is** that exact
@@ -37,7 +38,6 @@ Create Date: 2026-11-21
 
 from __future__ import annotations
 
-import re
 from datetime import datetime, timezone
 
 import sqlalchemy as sa
@@ -64,38 +64,144 @@ def _scalar(sql: str, **params: object) -> int:
     return op.get_bind().execute(sa.text(sql), params).scalar_one()
 
 
-IndexSignature = tuple[str, int, int, str | None, tuple[tuple[str, int, str], ...]]
+#: (name, unique, partial, normalised WHERE predicate, normalised expression column list, key parts)
+IndexSignature = tuple[str, int, int, str | None, str | None, tuple[tuple[str, int, str], ...]]
+
+_CLOSING_QUOTE = {"'": "'", '"': '"', "`": "`", "[": "]"}
+#: Characters around which whitespace carries no meaning in SQL and is dropped by normalisation.
+_TIGHT_PUNCTUATION = set("=<>!(),+-*/|%&~")
+
+
+def _split_index_sql(sql: str) -> tuple[str, str]:
+    """Split ``CREATE [UNIQUE] INDEX name ON table (columns) [WHERE ...]`` into (columns, tail).
+
+    Quoted identifiers and string literals (including doubled quotes) and nested parentheses are honoured,
+    so parentheses or the word WHERE inside a literal or a name never end the column list early.
+    """
+    quote: str | None = None
+    depth, start, index = 0, None, 0
+    while index < len(sql):
+        char = sql[index]
+        if quote is not None:
+            if char == _CLOSING_QUOTE[quote]:
+                if quote != "[" and index + 1 < len(sql) and sql[index + 1] == char:
+                    index += 2  # doubled quote inside a literal or identifier
+                    continue
+                quote = None
+        elif char in _CLOSING_QUOTE:
+            quote = char
+        elif char == "(":
+            if depth == 0 and start is None:
+                start = index
+            depth += 1
+        elif char == ")":
+            depth -= 1
+            if depth == 0 and start is not None:
+                return sql[start + 1:index], sql[index + 1:]
+        index += 1
+    raise LegacyAttributionError("an index definition could not be parsed; no change was made")
+
+
+def _normalise_sql(text: str) -> str:
+    """Collapse whitespace outside literals and quoted names; literal content is kept byte for byte."""
+    out: list[str] = []
+    quote: str | None = None
+    pending_space = False
+    index = 0
+    while index < len(text):
+        char = text[index]
+        if quote is not None:
+            out.append(char)
+            if char == _CLOSING_QUOTE[quote]:
+                if quote != "[" and index + 1 < len(text) and text[index + 1] == char:
+                    out.append(char)
+                    index += 2
+                    continue
+                quote = None
+        elif char.isspace():
+            pending_space = True
+        else:
+            if pending_space and out and out[-1] not in _TIGHT_PUNCTUATION and char not in _TIGHT_PUNCTUATION:
+                out.append(" ")
+            pending_space = False
+            out.append(char)
+            if char in _CLOSING_QUOTE:
+                quote = char
+        index += 1
+    return "".join(out)
 
 
 def _where_clause(sql: str | None) -> str | None:
+    """The normalised partial-index predicate of a CREATE INDEX statement, or None for a full index."""
     if not sql:
         return None
-    match = re.search(r"WHERE(.*)$", sql, flags=re.IGNORECASE | re.DOTALL)
-    return " ".join(match.group(1).split()) if match else None
+    _columns_text, tail = _split_index_sql(sql)
+    tail = tail.strip()
+    if not tail:
+        return None
+    keyword, rest = tail[:5], tail[5:]
+    if keyword.upper() != "WHERE" or (rest and not (rest[0].isspace() or rest[0] == "(")):
+        raise LegacyAttributionError("an index definition has unexpected trailing text; no change was made")
+    predicate = _normalise_sql(rest).strip()
+    if not predicate:
+        raise LegacyAttributionError("a partial index has an empty predicate; no change was made")
+    return predicate
+
+
+def _index_signature(name: str, unique: int, partial: int, sql: str | None,
+                     xinfo: list[tuple]) -> IndexSignature:
+    """Pure comparison key for one index (``xinfo`` are its ``PRAGMA index_xinfo`` rows)."""
+    key_rows = [row for row in xinfo if int(row[5]) == 1]
+    if not key_rows:
+        raise LegacyAttributionError(f"index '{name}' has no key columns; no change was made")
+    parts = tuple(("<expr>" if int(row[1]) == -2 else str(row[2]), int(row[3]), str(row[4]).upper())
+                  for row in key_rows)
+    has_expression = any(int(row[1]) == -2 for row in key_rows)
+    if has_expression and not sql:
+        raise LegacyAttributionError(f"expression index '{name}' has no SQL definition; no change was made")
+    expression = _normalise_sql(_split_index_sql(sql)[0]).strip() if has_expression and sql else None
+    where = _where_clause(sql)
+    if bool(partial) != (where is not None):
+        raise LegacyAttributionError(f"index '{name}' partial metadata is inconsistent; no change was made")
+    if name.startswith("sqlite_autoindex_"):  # automatic PK/UNIQUE indexes are renamed freely by a rebuild
+        name = "<auto:" + ",".join(part[0] for part in parts) + ">"
+    return name, int(unique), int(partial), where, expression, parts
 
 
 def _indexes(table: str) -> set[IndexSignature]:
     """Full definition of every index on ``table``, so a rebuild cannot silently change one.
 
-    Compared: name (automatic indexes by their columns), UNIQUE, partial flag and WHERE clause, and for each
-    key column its name (``<expr>`` for an expression), sort order and collation (``PRAGMA index_xinfo``).
-    Batch mode drops COLLATE/DESC and expression indexes when it recreates custom indexes; such a change
-    makes verification fail and the whole revision roll back.
+    Compared: name (automatic indexes by their columns), UNIQUE, partial flag and normalised WHERE predicate,
+    the normalised expression text of expression indexes, and for each key column its name, sort order and
+    collation (``PRAGMA index_xinfo``). Expression indexes are additionally refused by the preflight.
     """
     bind = op.get_bind()
     result: set[IndexSignature] = set()
     for row in bind.exec_driver_sql(f"PRAGMA index_list('{table}')").fetchall():
         name, unique, partial = row[1], int(row[2]), int(row[4])
         quoted = name.replace("'", "''")
-        parts = tuple(
-            ("<expr>" if part[1] == -2 else str(part[2]), int(part[3]), str(part[4]).upper())
-            for part in bind.exec_driver_sql(f"PRAGMA index_xinfo('{quoted}')").fetchall() if part[5] == 1)
+        xinfo = [tuple(part) for part in bind.exec_driver_sql(f"PRAGMA index_xinfo('{quoted}')").fetchall()]
         sql = bind.execute(sa.text("SELECT sql FROM sqlite_master WHERE type='index' AND name=:n"),
                            {"n": name}).scalar()
-        if name.startswith("sqlite_autoindex_"):  # automatic PK/UNIQUE indexes are renamed freely by a rebuild
-            name = "<auto:" + ",".join(part[0] for part in parts) + ">"
-        result.add((name, unique, partial, _where_clause(sql), parts))
+        result.add(_index_signature(name, unique, partial, sql, xinfo))
     return result
+
+
+def _preflight_indexes() -> None:
+    """Read-only: every index on the rebuilt tables must be readable, and none may use an expression."""
+    try:
+        for table in ATTRIBUTED_TABLES:
+            for signature in _indexes(table):
+                if signature[4] is not None:
+                    raise LegacyAttributionError(
+                        f"expression index '{signature[0]}' is attached to {table}; the rebuild cannot "
+                        "reproduce expression indexes. No change was made; remove it (after a backup) and "
+                        "run the upgrade again.")
+    except LegacyAttributionError:
+        raise
+    except Exception as exc:
+        raise LegacyAttributionError(
+            "could not inspect indexes on jobs or ai_usage; refusing the rebuild. No change was made.") from exc
 
 
 def _columns(table: str) -> list[str]:
@@ -126,6 +232,7 @@ def _preflight() -> list[str]:
     if bind.exec_driver_sql("PRAGMA foreign_key_check").first():
         raise LegacyAttributionError(
             "the database already has foreign key violations; refusing to rebuild tables. No change was made.")
+    _preflight_indexes()
     rows = bind.exec_driver_sql(
         "SELECT project_id FROM jobs WHERE project_id IS NOT NULL "
         "UNION SELECT project_id FROM ai_usage WHERE project_id IS NOT NULL "
@@ -163,7 +270,7 @@ def _verify(snapshot: dict[str, object], legacy: list[str]) -> None:
         if missing or added:
             problems.append(f"{table}: {missing} row(s) lost or changed, {added} unexpected")
         expected = snapshot["indexes"][table] | {
-            (name, 0, 0, None, (("project_id", 0, "BINARY"), ("created_at", 0, "BINARY")))
+            (name, 0, 0, None, None, (("project_id", 0, "BINARY"), ("created_at", 0, "BINARY")))
             for t, name in NEW_INDEXES if t == table}
         actual = _indexes(table)
         if actual != expected:

@@ -230,9 +230,10 @@ Code: `backend/app/projects/`, `backend/app/api/projects.py`, migrations `0005` 
   when a trigger is attached to a table they rebuild.
 * **Custom indexes on application tables are not guaranteed.** Migration 0005 compares every index on `jobs`
   and `ai_usage` in full (UNIQUE, partial clause, columns or expressions, sort order, collation) before and
-  after its rebuild and rolls back on any difference; a custom index with COLLATE, DESC or an expression
-  therefore stops the upgrade. Migration 0006 accepts only the primary key and the unmodified application
-  index on `projects`.
+  after its rebuild and rolls back on any difference; a custom index with COLLATE or DESC therefore stops
+  the upgrade, and expression indexes are refused by a read-only preflight before any change. Migration
+  0006 accepts only the primary key (`id`, ascending, BINARY collation) and the unmodified application index
+  on `projects`.
   They refuse non-text attribution or pre-existing foreign key violations, verify data preservation, and run in
   one transaction with foreign keys off for table rebuilds and a full `foreign_key_check` before commit.
 * Migration 0006 preserves the application-defined project index and refuses before changes if it finds any

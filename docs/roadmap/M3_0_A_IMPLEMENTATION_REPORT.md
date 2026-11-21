@@ -188,6 +188,57 @@ Not accepted yet: this change awaits Codex's independent review.
   assertion is ineffective for the JSON-escaped `quote'and"double` ID (the field-equality checks still
   cover it).
 
+## Final migration fixes (audit of `d697c83`)
+
+Not accepted yet: this change awaits Codex's independent review.
+
+* **P2: partial-index predicates (0005).**
+  * Cause: the `_where_clause` regex in `0005_projects.py` contained literal ASCII backspace bytes (0x08)
+    where `\b` word boundaries were intended. They were introduced by shell escaping in an earlier edit. The
+    regex never matched, so every predicate became `None` and `status='running'` compared equal to
+    `status='failed'`.
+  * Fix: the regex is gone. `_split_index_sql` finds the column list while honouring quoted names, string
+    literals (including doubled quotes) and nesting. The text after it must be empty or `WHERE <predicate>`;
+    anything else fails closed.
+  * Normalisation: `_normalise_sql` collapses whitespace outside literals and quoted names and drops it
+    around punctuation. Literal content is kept byte for byte.
+  * Signature: `_index_signature` is a pure function of one index's `index_list`/`index_xinfo` rows and SQL.
+    The partial flag must agree with the parsed predicate.
+* **P2: primary key (0006).** The `projects` primary-key index is accepted only if `index_xinfo` shows exactly
+  one key column, `id`, not an expression, ascending, with BINARY collation. A NOCASE or DESC primary key is
+  refused before any change, and unreadable metadata fails closed. The application index also must have
+  exactly its expected key columns.
+* **P3: expression indexes (0005), conservative refusal.** Expression indexes on `jobs` or `ai_usage` are
+  refused by a read-only preflight before any change. The signature also carries the normalised expression
+  text, so different expressions never compare equal. Unreadable index metadata fails closed.
+* **P3: independent UNIQUE enforcement.** `custom_unique (type, id)` was replaced by
+  `custom_unique_type (type)`. A distinct job ID with a duplicate type is rejected after the upgrade, and the
+  same insert succeeds once that index is dropped, which proves the index is the cause. The partial UNIQUE
+  index has its own test: allowed outside the predicate, rejected inside it.
+* **Tests:** `tests/test_migration_index_signatures.py` (24 tests):
+  * The migration sources contain no control characters.
+  * `_where_clause` extraction and normalisation, including literals containing `WHERE` and quoted names
+    containing parentheses, and fail-closed parsing.
+  * `status='running'` and `status='failed'` produce different signatures.
+  * COLLATE, DESC and UNIQUE are part of the signature, and different expressions never compare equal.
+  * A predicate changed by the rebuild is rolled back with `sqlite_master`, data and revision unchanged.
+  * 0005 expression-index refusal before any rebuild, and 0005 metadata-failure refusal.
+  * 0006 refusal of a NOCASE primary key (case-insensitive uniqueness still intact afterwards) and a DESC
+    primary key, the ordinary primary key upgrading, and 0006 metadata-failure refusal.
+* **Commands and results:**
+  * Focused: `uv run --frozen --extra dev pytest -q -p no:cacheprovider` over the index, migration,
+    public-ID, projects, jobs, AI management, gateway, baseline and release tests: 192 passed.
+  * Full backend: `uv run --frozen --extra dev pytest -q -p no:cacheprovider`. Two runs each gave 919 passed,
+    21 skipped and 1 failed with a transient SQLite `disk I/O error`: the first in an unidentified test, the
+    second in `test_worker_restart.py::test_resumable_job_continues_after_a_crash_without_rerunning_finished_steps`.
+    That error comes from opening a connection right after killed worker processes exit. The crash tests
+    passed 3 of 3 in isolation, and no worker, job, engine or runtime code changed.
+  * `scripts/check.ps1` (backend step `uv run --frozen pytest`; pytest was available in this environment):
+    * The first run FAILED on that same crash test (919 passed, 1 failed, 21 skipped). The other steps passed.
+    * The second run passed every step: backend 920 passed, 21 skipped; API contract current; frontend
+      typecheck and lint passed; frontend 58 passed.
+  * The opt-in Windows tests were not run. G1 remains OPEN / NOT VERIFIED.
+
 ## Not in M3.0-A
 
 * There is no project UI. The generated frontend types include the new endpoints.

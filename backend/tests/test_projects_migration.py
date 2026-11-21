@@ -446,10 +446,39 @@ def test_a_custom_index_the_rebuild_would_weaken_stops_the_migration(layout, set
     assert verify_backup(backup).revision == "0004"
 
 
-def test_custom_indexes_the_rebuild_reproduces_exactly_are_kept_and_still_enforced(layout, settings):
+def test_a_custom_unique_index_is_kept_and_independently_enforced(layout, settings):
     connection = _at_0004(layout.database_path)
     _job(connection, "job-1", "legacy")
-    connection.execute("CREATE UNIQUE INDEX custom_unique ON jobs(type, id)")
+    connection.execute("CREATE UNIQUE INDEX custom_unique_type ON jobs(type)")
+    connection.commit()
+    connection.close()
+
+    _upgrade(layout)
+
+    connection = connect_raw(layout.database_path)
+    try:
+        flags = {row[1]: (row[2], row[4]) for row in connection.execute("PRAGMA index_list('jobs')")}
+        assert flags["custom_unique_type"] == (1, 0)  # still UNIQUE, still a full index
+        key = [(row[2], row[3], row[4]) for row in connection.execute("PRAGMA index_xinfo('custom_unique_type')")
+               if row[5] == 1]
+        assert key == [("type", 0, "BINARY")]
+        # A distinct job ID with a duplicate type: only the custom index can reject this row.
+        duplicate = ("INSERT INTO jobs (id, type, status, retry_policy, created_at) "
+                     "VALUES ('job-2', 'demo.no_retry', 'failed', 'fail', ?)")
+        with pytest.raises(sqlite3.IntegrityError, match=r"UNIQUE constraint failed: jobs\.type"):
+            connection.execute(duplicate, (NOW,))
+        connection.rollback()
+        connection.execute("BEGIN")
+        connection.execute("DROP INDEX custom_unique_type")
+        connection.execute(duplicate, (NOW,))  # accepted once the custom index is gone: it was the cause
+        connection.rollback()
+    finally:
+        connection.close()
+
+
+def test_a_custom_partial_unique_index_is_kept_and_enforced_only_for_its_predicate(layout, settings):
+    connection = _at_0004(layout.database_path)
+    _job(connection, "job-1", "legacy")
     connection.execute("CREATE UNIQUE INDEX custom_partial ON jobs(type) WHERE status = 'running'")
     connection.commit()
     connection.close()
@@ -459,15 +488,15 @@ def test_custom_indexes_the_rebuild_reproduces_exactly_are_kept_and_still_enforc
     connection = connect_raw(layout.database_path)
     try:
         flags = {row[1]: (row[2], row[4]) for row in connection.execute("PRAGMA index_list('jobs')")}
-        assert flags["custom_unique"] == (1, 0) and flags["custom_partial"] == (1, 1)
+        assert flags["custom_partial"] == (1, 1)
         partial_sql = connection.execute("SELECT sql FROM sqlite_master WHERE name='custom_partial'").fetchone()[0]
         assert "WHERE status = 'running'" in partial_sql
-        connection.execute("UPDATE jobs SET status='running', lease_owner='w', lease_expires_at=? WHERE id='job-1'",
-                           (NOW,))
-        with pytest.raises(sqlite3.IntegrityError, match="UNIQUE"):
-            connection.execute(
-                "INSERT INTO jobs (id, type, status, retry_policy, created_at, lease_owner, lease_expires_at) "
-                "VALUES ('job-2', 'demo.no_retry', 'running', 'fail', ?, 'w', ?)", (NOW, NOW))
+        insert = ("INSERT INTO jobs (id, type, status, retry_policy, created_at, lease_owner, lease_expires_at) "
+                  "VALUES (?, 'demo.no_retry', ?, 'fail', ?, 'w', ?)")
+        connection.execute(insert, ("job-2", "failed", NOW, NOW))  # outside the predicate: allowed
+        connection.execute(insert, ("job-3", "running", NOW, NOW))
+        with pytest.raises(sqlite3.IntegrityError, match=r"UNIQUE constraint failed: jobs\.type"):
+            connection.execute(insert, ("job-4", "running", NOW, NOW))
         connection.rollback()
     finally:
         connection.close()
