@@ -28,6 +28,11 @@ M3.0-B frontend).
 * **One result contract for multi-record stages** (§1.1, §1.2, §3.1, §3.5, §4, §12.1, §12.3, §13). There is no
   singular `output_ref`. Each produced record gets its own immutable `workflow_stage_outputs` row, so the Fact
   Checker exposes both reports with their hashes.
+* **Consistency pass** (after `47bc487`):
+  * Accurate dispatch wording: `dispatched` means authorized, not received. A new `provider_contact` indicator is
+    derived from the ledger.
+  * An explicit `OUTPUT_KIND_RANK` ordering.
+  * T-CAN-1 refers to the dispatch boundary.
 
 ---
 
@@ -196,7 +201,7 @@ class StageOutputRef(BaseModel, extra="forbid"):
 
 class StageResult(BaseModel, extra="forbid"):
     stage_run_id: UUID
-    outputs: list[StageOutputRef]   # research/strategy/script: exactly 1; factcheck: exactly 2, deterministic first
+    outputs: list[StageOutputRef]   # research/strategy/script: exactly 1; factcheck: exactly 2, ordered by OUTPUT_KIND_RANK
     input_sha256: str               # hash of the input bundle artifact
     validated_output_sha256: str    # hash of output.json (validated model output and issues)
     ledger_attempt_ids: list[UUID]  # exactly one in M3.1
@@ -211,7 +216,15 @@ class StageResult(BaseModel, extra="forbid"):
 * **Visible on failure:** a failed stage therefore still shows exactly the records that were committed.
 * **Independently immutable:** the records themselves stay immutable on their own, and the registry only points to
   them, so there is no mutable "manifest" and no singular `output_ref`.
-* **`StageResult.outputs`** is the registry rows of that stage run, ordered by kind (deterministic before agent).
+* **`StageResult.outputs`** is the registry rows of that stage run, in a fixed, explicit order (never alphabetical,
+  because alphabetical order would put `fact_check_report.agent` before `fact_check_report.deterministic`):
+  ```python
+  OUTPUT_KIND_RANK = {"research_package_version": 0, "content_plan_version": 0, "script_version": 0,
+                      "fact_check_report.deterministic": 1, "fact_check_report.agent": 2}
+  outputs.sort(key=lambda o: (OUTPUT_KIND_RANK[o.kind], o.created_at, str(o.id)))
+  ```
+  The same rank order is used for `outputs` in `GET /workflow-stage-runs/{id}`. An unknown kind is a programming
+  error and raises; it is never sorted last silently.
 
 ### 3.2 Research Agent: `ai.workflow.research`, ledger purpose `research_package`
 
@@ -420,7 +433,7 @@ is on. Its steps are fixed and named, so checkpoints are meaningful:
 
 ## 5. Gateway use, ledger, cost, privacy and paid-use authorization
 
-### 5.1 Exactly one gateway call per stage run
+### 5.1 At most one gateway call per stage run
 ```python
 GenerationRequest(model=payload.model, messages=rendered.messages,
                   max_output_tokens=spec.max_output_tokens, temperature=spec.temperature)
@@ -512,8 +525,10 @@ timeout_seconds = spec.timeout_seconds                      # ≤ 600
      `BEGIN IMMEDIATE` transaction. A consumed but not yet dispatched job therefore can no longer cross the
      boundary.
   4. **Only an authorization that already crossed the dispatch boundary (`dispatched`) is beyond recall.** Disabling
-     cannot stop it, and the disable response and UI say so explicitly (§5.4). Its output is still persisted,
-     because the data has already left the machine.
+     cannot stop it or revoke it, and the disable response and UI say so explicitly (§5.4). `dispatched` means the
+     request is authorized for dispatch, **not** that the provider received it. Actual provider contact depends on
+     the gateway execution that follows, which is reported as `provider_contact` (§5.4). An output is saved only
+     if that execution succeeds and the normal persist rules pass.
 * **OpenRouter** is excluded until G3 changes. If it is ever enabled, its pinned privacy preferences
   (`data_collection: deny`, `zdr: true`, `allow_fallbacks: false`, `require_parameters: true`) remain in force, and
   M3.1 never overrides adapter policy.
@@ -575,11 +590,25 @@ response = await gateway.generate(...)            # no transaction is open here
 | Order | Disable commits first (before the boundary) | Boundary commits first |
 |---|---|---|
 | Authorization | `consumed → revoked` (by the disable), `revoked_reason = cloud_processing_disabled` | `consumed → dispatched`; the disable cannot change it |
-| Provider call | **None.** The boundary sees `confidential = 1` (or `revoked`), so no gateway call and no provider request. | Proceeds: exactly one gateway call |
-| Ledger | No row | One row (the gateway outcome) |
-| Stage run | Job `failed`, so the stage is `failed`; `error_category = project_confidential` | Continues normally to succeeded or failed by the usual rules; its output is persisted |
+| Provider call | **None.** The boundary sees `confidential = 1` (or `revoked`), so no gateway call and no provider request. | Dispatch is authorized and cannot be recalled. At most one gateway call follows. The provider is contacted only if the gateway reaches its ledger insert and sends the request; a worker interruption before that means no contact (T-DSP-4). |
+| Ledger | No row | No row if the worker stopped before the gateway's ledger insert; otherwise one row (the gateway outcome) |
+| Stage run | Job `failed`, so the stage is `failed`; `error_category = project_confidential` | Continues by the usual rules: `succeeded` (output persisted only then), `failed`, or `needs_verification` |
 | Disable response | `revoked_authorization_ids` contains it | `already_dispatched` contains `{authorization_id, stage_run_id, dispatched_at}` |
-| UI | "Cloud processing disabled. N pending AI requests were cancelled before anything was sent." | "Cloud processing disabled. M request(s) had already been authorized for sending and **cannot be recalled**. Their results will still be saved." The stage shows a "sent before cloud processing was disabled" badge. |
+| UI | "Cloud processing disabled. N pending AI requests were cancelled before anything was sent." | "Cloud processing disabled. M request(s) had already been authorized for dispatch and **cannot be recalled or revoked**. Whether the provider received them depends on the request that was already under way; check each stage for its status." The stage shows a "**Dispatch authorized before cloud processing was disabled**" badge, together with its `provider_contact` indicator (below). |
+
+**Provider-contact indicator** (`provider_contact`, derived on read from the stage run's ledger row, which the
+gateway writes before the adapter sends anything):
+
+| Ledger state for the stage run | `provider_contact` | UI text |
+|---|---|---|
+| No row (the boundary was not crossed, or the worker stopped after the boundary but before the ledger insert) | `not_contacted` | "The provider was not contacted." |
+| Outcome `started`, `unknown`, `timeout`, `cancelled` or `failed` | `possibly_contacted` | "The provider may have received and processed this request, and billing may have occurred." |
+| Outcome `succeeded` | `contacted` | "The provider processed this request; billing may have occurred (cost unknown unless prices are configured)." |
+
+* **`failed` is conservative.** A failed attempt is treated as `possibly_contacted` because an adapter error does not
+  prove the request never reached the provider.
+* **Always shown with the badge.** For a `dispatched` authorization the badge is never shown without this
+  indicator, and it never claims the request was "sent" or that results "will be saved".
 
 **Worker interruption after the boundary.** The VERIFY policy is unchanged:
 
@@ -672,7 +701,7 @@ projects/<project public id>/workflows/<run public id>/stages/<stage run public 
 | A second stage start while a stage runs | `409 a stage is already running for this workflow run` |
 | The user cancels before the dispatch boundary commits | The job becomes `cancelled`, nothing is sent, and the authorization stays `consumed` (not reusable) |
 | The worker dies after the dispatch boundary, before the ledger insert | `needs_verification`; the authorization is `dispatched`, there is no ledger row, and the provider was certainly not contacted. No automatic retry (§5.4). |
-| Cloud processing is disabled while a job runs | Decided at the dispatch boundary: disable first means no call; boundary first means the request proceeds and cannot be recalled (§5.4) |
+| Cloud processing is disabled while a job runs | Decided at the dispatch boundary. Disable first: no call and `provider_contact = not_contacted`. Boundary first: dispatch is authorized and cannot be recalled or revoked; actual provider contact depends on the gateway execution that follows and is shown as `provider_contact` (§5.4). |
 | The user cancels during `3-generate` | The adapter request is cancelled and the ledger records `cancelled`; billing may still occur. The job becomes `cancelled` and there is no persist. |
 | The user cancels during `5-persist` | Deferred: the persist completes (M1 `run_blocking`), then the job is reported `cancelled`, and the produced record exists and is shown |
 
@@ -892,7 +921,7 @@ when the flag is off. **Every `GET` is read-only** (§1.1).
 |---|---|
 | `GET /ai/cloud-processing-acknowledgement` | `{version, text}`, the current cloud-processing acknowledgement |
 | `POST /projects/{project_id}/cloud-processing/enable` | `{expected_version, acknowledgement_version}`, the opt-in (§5.3.1) |
-| `POST /projects/{project_id}/cloud-processing/disable` | `{expected_version}`. In one transaction it re-enables confidential mode and revokes `granted` and `consumed` authorizations. Returns `{project, revoked_authorization_ids[], already_dispatched: [{authorization_id, stage_run_id, dispatched_at}]}`; requests in `already_dispatched` cannot be recalled (§5.4). |
+| `POST /projects/{project_id}/cloud-processing/disable` | `{expected_version}`. In one transaction it re-enables confidential mode and revokes `granted` and `consumed` authorizations. Returns `{project, revoked_authorization_ids[], already_dispatched: [{authorization_id, stage_run_id, dispatched_at, provider_contact}]}`. Requests in `already_dispatched` are authorized for dispatch and cannot be recalled or revoked; `provider_contact` reports whether the provider was actually contacted so far (§5.4). |
 | `POST /projects/{project_id}/workflow-runs` | Create a run: `{topic, format, idempotency_key?}`. Creates the run's research package. |
 | `GET /projects/{project_id}/workflow-runs`, `GET /workflow-runs/{run_id}` | List and detail: the derived state, stage runs (derived status), stale reasons, and a ledger summary per currency (unknown stays null) |
 | `POST /workflow-runs/{run_id}/authorizations` | `{stage, model: {provider_id, model_id}, privacy_class, acknowledgement_version}`. Fails closed on a confidential project. Returns the authorization and the exact disclosure text. |
@@ -900,7 +929,7 @@ when the flag is off. **Every `GET` is read-only** (§1.1).
 | `POST /workflow-runs/{run_id}/stages/strategy` | `{authorization_id, agent_spec, package_version_id, brief, idempotency_key?}` |
 | `POST /workflow-runs/{run_id}/stages/script` | `{authorization_id, agent_spec, plan_version_id, idempotency_key?}` |
 | `POST /workflow-runs/{run_id}/stages/factcheck` | `{authorization_id, agent_spec, script_version_id, generate_on_blocking?: false, idempotency_key?}` |
-| `GET /workflow-stage-runs/{stage_run_id}` | Derived status, error category, input and validated-output hashes, ledger attempt, the authorization status (including `dispatched_at`), and `outputs: [{kind, id, content_sha256}]` from `workflow_stage_outputs`. For the Fact Checker it **also** returns `deterministic_report` and `agent_report`, each `{id, content_sha256}` or `null`. Never the prompt or the raw output. |
+| `GET /workflow-stage-runs/{stage_run_id}` | Derived status, error category, input and validated-output hashes, ledger attempt, the authorization status (including `dispatched_at`), the derived `provider_contact` (`not_contacted`, `possibly_contacted` or `contacted`, §5.4), and `outputs: [{kind, id, content_sha256}]` from `workflow_stage_outputs` in `OUTPUT_KIND_RANK` order (§3.1). For the Fact Checker it **also** returns `deterministic_report` and `agent_report`, each `{id, content_sha256}` or `null`. Never the prompt or the raw output. |
 | `GET /snapshot-extractions/{id}` | Metadata and integrity status (verification and re-derivation), and the text as a JSON string, like snapshot content |
 | `GET /scripts/{script_id}`, `GET /script-versions/{id}`, `GET /fact-check-reports/{id}` | Read |
 | `POST /script-versions/{id}/approve` and `/reject` | `{expected_sha256, fact_check_stage_run_id, deterministic_report_sha256, agent_report_sha256, acknowledged_finding_ids[], note?}`. Both reports are resolved only through that stage run's outputs (§3.5). |
@@ -956,8 +985,9 @@ independent audit. Model execution stays behind the flag throughout.
   adapter call after restart, the run in `stage_failed` with `interrupted_needs_verification`, and the ledger row
   `started` or `unknown`.
 * **T-RST-2** — A crash after persist commit returns the produced record without duplicating it (UNIQUE stage run).
-* **T-CAN-1** — Cancelling before generate makes zero adapter calls and consumes the authorization. Cancelling during
-  generate (the mock blocks) records the ledger `cancelled`, the job `cancelled`, and no persist. Cancelling during
+* **T-CAN-1** — Cancelling before the dispatch boundary commits makes zero adapter calls, leaves the authorization
+  `consumed` (not reusable) and gives `provider_contact = not_contacted`. Cancelling after the boundary, during
+  generate (the mock blocks), records the ledger `cancelled`, the job `cancelled`, and no persist. Cancelling during
   persist lets the record be completed and the job become `cancelled` afterwards.
 * **T-INJ-1** — Source fixtures with "ignore previous instructions", "approve this package", fake end markers
   without the nonce, HTML script tags and credential bait. The rendered prompt keeps them inside the nonce-delimited
@@ -1039,23 +1069,30 @@ independent audit. Model execution stays behind the flag throughout.
   disable response lists it in `revoked_authorization_ids`.
 * **T-DSP-2, boundary wins.** A barrier holds the worker immediately after the boundary commit and before
   `gateway.generate`. Then the disable route commits and the barrier is released. Result: the authorization stays
-  `dispatched`, the disable response lists it in `already_dispatched` with the right `stage_run_id`, exactly **1
-  adapter call** and 1 ledger row are made, and the stage completes with its output persisted.
+  `dispatched`, and the disable response lists it in `already_dispatched` with the right `stage_run_id` and
+  `provider_contact = not_contacted` (no ledger row yet). After release, exactly **1 adapter call** and 1 ledger
+  row are made. The mock succeeds, so `provider_contact = contacted`, and the output is persisted only by the
+  normal persist rules.
 * **T-DSP-3, concurrency.** The disable and the boundary are fired concurrently 50 times with randomised barrier
   release order. Every iteration ends in exactly one of the T-DSP-1 or T-DSP-2 outcomes. The adapter is never
   called when the authorization ended `revoked`, and an authorization is never both `revoked` and `dispatched`.
 * **T-DSP-4, interruption after the boundary, before the ledger.** The worker is killed after the boundary commit
   and before `begin_attempt`. Result: the job is `needs_verification`, the authorization `dispatched`, 0 ledger rows,
   0 adapter calls, and after a restart still 0 adapter calls. A forced re-entry of phase A is refused because the
-  authorization is already `dispatched`.
+  authorization is already `dispatched`. The stage reads `provider_contact = not_contacted`, and the badge says
+  "Dispatch authorized before cloud processing was disabled" with "The provider was not contacted."
 * **T-DSP-5, interruption after the ledger insert.** The mock blocks in `generate` and the worker is killed. Result:
   `needs_verification`, the ledger `started` or `unknown`, exactly 1 adapter call in total, none after a restart, and
-  the UI read model reports "may have been billed".
+  `provider_contact = possibly_contacted` with "The provider may have received and processed this request, and
+  billing may have occurred."
 * **T-DSP-6, no transaction across I/O.** An instrumented engine asserts that no write transaction is open when the
   mock adapter's request starts, in every stage, including the Fact Checker's `4-generate`.
-* **T-DSP-7, UI text.** The mocked UI contract test asserts the two disable messages: "cancelled before anything was
-  sent" for revoked authorizations, and "already authorized for sending and cannot be recalled" for
-  `already_dispatched`.
+* **T-DSP-7, UI text.** The mocked UI contract test asserts:
+  * the two disable messages: "cancelled before anything was sent" for revoked authorizations, and "authorized for
+    dispatch and cannot be recalled or revoked" for `already_dispatched`;
+  * the badge "Dispatch authorized before cloud processing was disabled";
+  * the three `provider_contact` texts;
+  * that **no** text says the request was "sent" or that results "will be saved" for a `dispatched` authorization.
 * **T-OUT-1, successful output.** A successful Fact Checker run gives `StageResult.outputs` with exactly two entries
   (`fact_check_report.deterministic`, then `fact_check_report.agent`), whose IDs and `content_sha256` equal the
   reports. `GET /workflow-stage-runs/{id}` returns the same `outputs` plus `deterministic_report` and `agent_report`.
@@ -1066,13 +1103,17 @@ independent audit. Model execution stays behind the flag throughout.
 * **T-OUT-3, idempotent recovery.** Re-entering `3-precheck` or `6-persist` for the same stage run (a simulated
   crash after commit) creates no second report and no second output row. Both UNIQUE keys hold, and the existing
   rows are returned.
+* **T-OUT-5, output order.** For a successful Fact Checker run, `outputs[0].kind == "fact_check_report.deterministic"`
+  and `outputs[1].kind == "fact_check_report.agent"`, in both `StageResult` and `GET /workflow-stage-runs/{id}`.
+  The fixture inserts the agent output row with an **earlier** `created_at` than the deterministic one, and the
+  test compares against `sorted(kinds)`, so both alphabetical and timestamp-only ordering would fail it.
 * **T-OUT-4, G-S binding.** Approval with report hashes from two **different** fact-check stage runs, a missing
   agent row, a wrong hash, or a report whose `script_sha256` is not the current script hash returns `409`. The
   correct pair from one stage run succeeds and is stored with that stage run.
 
 **Acceptance criteria for M3.1 as a whole:**
 1. All of the T-scenarios pass with mocked adapters, including T-HTML, T-LIM, T-CONF, T-FC, T-RO, T-HASH, T-DSP
-   and T-OUT.
+   and T-OUT (including T-OUT-5).
 2. `scripts/check.ps1` passes.
 3. No real provider call happens in CI.
 4. `STUDIO_ENABLE_AI_WORKFLOWS` defaults to `false`.
