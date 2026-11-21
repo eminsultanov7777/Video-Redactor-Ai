@@ -149,7 +149,7 @@ def mutated(path: tuple, value):
     ((2, "local", "outcome"), "access_denied", "Local control was not acquired"),
     ((2, "local", "waited_seconds"), 1.5, "Local control took too long"),
     ((2, "session_id"), 1, "same logon session"),
-    ((2, "user"), "someone-else", "same Windows user"),
+    ((2, "user"), "c" * 32, "same Windows user"),                     # a well-formed, different user
     ((2, "global", "name"), GLOBAL + "x", "names differ"),
     ((2, "started_at"), 900.0, "entirely while the hold process"),
     ((2, "finished_at"), 1200.0, "entirely while the hold process"),
@@ -190,3 +190,132 @@ def test_missing_measurements_are_never_a_pass(path):
 def test_missing_session_ids_are_never_a_pass():
     result, _reasons = evaluate(*mutated((2, "session_id"), KeyError))
     assert result in (FAIL, INCONCLUSIVE)
+
+
+# --------------------------------------------------------------------------- confirm never touches the production lock
+
+import argparse  # noqa: E402
+
+import tests.manual.cross_session_ownership_harness as harness  # noqa: E402
+
+TEST_KEY = "Software\\GTA6MediaStudio-test-" + "a" * 32 + "\\CredentialOwnership"
+TEST_SUFFIX = ".test-" + "b" * 32
+
+
+@pytest.fixture
+def no_registry(monkeypatch):
+    """Fails the test if confirm ever constructs a registry (and so a mutex)."""
+    import app.ai.ownership as ownership
+
+    constructed = []
+
+    class Refused:
+        def __init__(self, *args, **kwargs):
+            constructed.append(args)
+            raise AssertionError("a registry/mutex was constructed")
+
+    monkeypatch.setattr(ownership, "WindowsOwnershipRegistry", Refused)
+    return constructed
+
+
+def confirm_args(**overrides):
+    values = {"key": TEST_KEY, "suffix": TEST_SUFFIX, "root": "C:\\nowhere", "standard": "C:\\nowhere-std",
+              "start_at": 0.0, "delay": 0.0}
+    values.update(overrides)
+    return argparse.Namespace(**values)
+
+
+@pytest.mark.parametrize("suffix", [
+    "",                        # the production mutex itself
+    None,                      # missing
+    SUFFIX,                    # the manual cross-session suffix is not a per-test suffix
+    ".test-",                  # no identifier
+    ".test-" + "A" * 32,       # not lowercase hex
+    ".test-" + "a" * 31,
+    ".test-" + "a" * 33,
+    "test-" + "a" * 32,        # no leading dot
+    ".test-" + "a" * 32 + "\\x",
+    ".production",
+])
+def test_confirm_refuses_any_non_test_suffix_before_creating_a_mutex(no_registry, suffix):
+    with pytest.raises(SystemExit):
+        harness.confirm(confirm_args(suffix=suffix))
+    assert no_registry == []
+
+
+def test_confirm_refuses_a_missing_suffix_attribute(no_registry):
+    args = confirm_args()
+    del args.suffix
+    with pytest.raises(SystemExit):
+        harness.confirm(args)
+    assert no_registry == []
+
+
+@pytest.mark.parametrize("key", [
+    "",
+    None,
+    "Software\\GTA6MediaStudio\\CredentialOwnership",                     # the production key
+    "Software\\GTA6MediaStudio-test-" + "a" * 32,                          # parent only
+    "Software\\GTA6MediaStudio-test-" + "A" * 32 + "\\CredentialOwnership",
+    "Software\\GTA6MediaStudio-test-x\\CredentialOwnership",
+    "Software\\GTA6MediaStudio-test-" + "a" * 32 + "\\CredentialOwnership\\more",
+    "SOFTWARE\\GTA6MediaStudio-test-" + "a" * 32 + "\\CredentialOwnership",
+])
+def test_confirm_refuses_a_malformed_temporary_registry_key(no_registry, key):
+    with pytest.raises(SystemExit):
+        harness.confirm(confirm_args(key=key))
+    assert no_registry == []
+
+
+def test_the_production_suffix_cannot_reach_the_production_mutex_through_the_cli(no_registry):
+    with pytest.raises(SystemExit):
+        harness.main(["confirm", "--key", TEST_KEY, "--suffix", "", "--root", "C:\\x", "--standard", "C:\\y",
+                      "--start-at", "0"])
+    assert no_registry == []
+
+
+def test_a_valid_test_target_passes_validation():
+    harness.validate_confirm_target(TEST_KEY, TEST_SUFFIX)  # does not raise
+
+
+# --------------------------------------------------------------------------- malformed evidence
+
+@pytest.mark.parametrize("path, value, reason", [
+    ((0, "mode"), "probe", "hold.json is not a hold record"),
+    ((1, "mode"), "hold", "hold_end.json is not a hold_end record"),
+    ((2, "mode"), KeyError, "probe.json is not a probe record"),
+    ((0, "user"), 123, "hold.json has no valid user identity hash"),
+    ((2, "user"), True, "probe.json has no valid user identity hash"),
+    ((2, "user"), "A" * 32, "probe.json has no valid user identity hash"),
+    ((0, "user"), "a" * 31, "hold.json has no valid user identity hash"),
+    ((0, "session_id"), True, "hold.json has no valid session ID"),
+    ((2, "session_id"), False, "probe.json has no valid session ID"),
+    ((2, "session_id"), -1, "probe.json has no valid session ID"),
+    ((0, "session_id"), "1", "hold.json has no valid session ID"),
+    ((0, "global"), "acquired", "hold.json has no global mutex record"),
+    ((0, "local"), None, "hold.json has no local mutex record"),
+    ((2, "global"), ["timeout"], "probe.json has no global mutex record"),
+    ((2, "local"), KeyError, "probe.json has no local mutex record"),
+    ((0, "pid"), True, "hold.json has no valid process ID"),
+    ((1, "pid"), 0, "hold_end.json has no valid process ID"),
+    ((2, "pid"), -5, "probe.json has no valid process ID"),
+    ((2, "pid"), "200", "probe.json has no valid process ID"),
+])
+def test_malformed_evidence_fails(path, value, reason):
+    result, reasons = evaluate(*mutated(path, value))
+    assert result == FAIL and reason in reasons, reasons
+
+
+def test_matching_malformed_identities_do_not_pass():
+    """Equal but invalid identities (both integers, both booleans) are not the same user."""
+    for value in (7, True):
+        evidence = mutated((0, "user"), value)
+        evidence[2]["user"] = value
+        assert evaluate(*evidence)[0] == FAIL
+
+
+def test_session_id_zero_is_valid_and_valid_evidence_still_passes():
+    hold, end, probe = good_evidence()
+    hold["session_id"] = 0  # session 0 is a valid (if unusual) session ID
+    assert evaluate(hold, end, probe)[0] == PASS
+    assert evaluate(*good_evidence())[0] == PASS

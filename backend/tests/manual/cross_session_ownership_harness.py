@@ -63,6 +63,7 @@ import hashlib
 import importlib
 import json
 import os
+import re
 import sys
 import time
 from ctypes import wintypes
@@ -79,6 +80,20 @@ MAX_WAIT_SLACK_SECONDS = 3.0
 #: The Local control must be acquired within this many seconds.
 LOCAL_MAX_SECONDS = 1.0
 _ERROR_ACCESS_DENIED = 5
+
+#: ``confirm`` only ever runs against the per-test mutex suffix and temporary registry key that the
+#: multi-process tests create: ``.test-<32 hex>`` and ``Software\GTA6MediaStudio-test-<32 hex>\CredentialOwnership``.
+CONFIRM_SUFFIX_PATTERN = re.compile(r"\.test-[0-9a-f]{32}")
+CONFIRM_KEY_PATTERN = re.compile(r"Software\\GTA6MediaStudio-test-[0-9a-f]{32}\\CredentialOwnership")
+USER_HASH_PATTERN = re.compile(r"[0-9a-f]{32}")
+
+
+def validate_confirm_target(key: object, suffix: object) -> None:
+    """Refuse anything but a temporary test key and a per-test mutex suffix (never the production lock)."""
+    if not isinstance(suffix, str) or CONFIRM_SUFFIX_PATTERN.fullmatch(suffix) is None:
+        raise SystemExit("confirm only runs with a per-test mutex suffix (.test-<32 lowercase hex>)")
+    if not isinstance(key, str) or CONFIRM_KEY_PATTERN.fullmatch(key) is None:
+        raise SystemExit("confirm only runs against a temporary test registry key")
 
 PASS, FAIL, INCONCLUSIVE = "PASS", "FAIL", "INCONCLUSIVE"
 
@@ -197,6 +212,30 @@ def attempt(win32: Win32, name: str, sid: str, timeout_ms: int, *, hold_for: flo
 
 # --------------------------------------------------------------------------- evaluation
 
+def _is_int(value: object, minimum: int) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool) and value >= minimum
+
+
+def structure_problems(hold: dict, hold_end: dict, probe: dict) -> list[str]:
+    """Malformed evidence (record types, modes, identities, session IDs, PIDs) is never a PASS."""
+    problems: list[str] = []
+    for label, data, mode in (("hold", hold, "hold"), ("hold_end", hold_end, "hold_end"), ("probe", probe, "probe")):
+        if data.get("mode") != mode:
+            problems.append(f"{label}.json is not a {mode} record")
+        if not _is_int(data.get("pid"), 1):
+            problems.append(f"{label}.json has no valid process ID")
+    for label, data in (("hold", hold), ("probe", probe)):
+        user = data.get("user")
+        if not isinstance(user, str) or USER_HASH_PATTERN.fullmatch(user) is None:
+            problems.append(f"{label}.json has no valid user identity hash")
+        if not _is_int(data.get("session_id"), 0):
+            problems.append(f"{label}.json has no valid session ID")
+        for part in ("global", "local"):
+            if not isinstance(data.get(part), dict):
+                problems.append(f"{label}.json has no {part} mutex record")
+    return problems
+
+
 def evaluate(hold: dict | None, hold_end: dict | None, probe: dict | None, *,
              global_timeout_ms: int = GLOBAL_TIMEOUT_MS) -> tuple[str, list[str]]:
     """PASS only if every condition holds; missing evidence → INCONCLUSIVE; contradiction → FAIL."""
@@ -204,6 +243,9 @@ def evaluate(hold: dict | None, hold_end: dict | None, probe: dict | None, *,
                if not isinstance(data, dict)]
     if missing:
         return INCONCLUSIVE, [f"missing evidence: {', '.join(missing)}"]
+    malformed = structure_problems(hold, hold_end, probe)
+    if malformed:
+        return FAIL, malformed
     failures: list[str] = []
     unclear: list[str] = []
 
@@ -363,8 +405,8 @@ def confirm(args) -> int:
     from app.ai.ownership import CredentialOwnership, OwnershipActionError, WindowsOwnershipRegistry
     from app.db.engine import Database
 
-    if not args.key.startswith("Software\\GTA6MediaStudio-test-"):
-        raise SystemExit("confirm only runs against a temporary test registry key")
+    # Validated before any registry or mutex object is constructed.
+    validate_confirm_target(getattr(args, "key", None), getattr(args, "suffix", None))
     registry = WindowsOwnershipRegistry(args.key, args.suffix, timeout_ms=30_000)
     real_read = registry.read
 

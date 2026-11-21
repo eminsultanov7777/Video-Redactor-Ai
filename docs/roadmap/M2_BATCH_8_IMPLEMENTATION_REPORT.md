@@ -1113,3 +1113,27 @@ audit) are open.
   recommended before release.
 * **Accepted limitations** for the release notes: OpenRouter is not verifiable (8.3), and costs are unknown
   without configured prices.
+
+### Harness P2 fixes (Codex audit of `a4487c4`)
+
+Test tooling only. Production ownership code and the Batch 8.6 implementation are unchanged.
+
+* **`confirm` never touches the production lock.** `validate_confirm_target` runs before any registry or
+  mutex object is constructed. It requires exactly the per-test suffix the multi-process tests use
+  (`.test-` + 32 lowercase hex) and exactly a temporary key
+  (`Software\GTA6MediaStudio-test-<32 hex>\CredentialOwnership`). Empty, missing, production and any other
+  suffixes or keys exit with an error.
+* **Strict evidence.** `evaluate` returns FAIL for malformed evidence before any other check:
+  * wrong `mode` values (`hold`, `hold_end`, `probe`);
+  * user identity hashes that are not strings matching `[0-9a-f]{32}`;
+  * session IDs that are not non-negative integers (booleans excluded);
+  * missing or non-dictionary Global/Local records;
+  * PIDs that are not positive integers (booleans excluded).
+* **Tests** (`tests/ai/test_cross_session_harness.py`, 83 in total):
+  * Ten bad suffixes (empty, missing, the manual suffix, malformed forms) and eight bad keys (including the
+    production key) are refused, with a guard proving no registry or mutex was constructed. The CLI path
+    with `--suffix ""` is refused the same way.
+  * Integer, boolean, uppercase and short identities; boolean, negative and string session IDs; wrong
+    modes; malformed nested records; invalid PIDs; and equal-but-invalid identities all FAIL.
+  * Session 0 is valid, and complete evidence still passes.
+* The opt-in two-process race test still passes with the validated test key and suffix.
