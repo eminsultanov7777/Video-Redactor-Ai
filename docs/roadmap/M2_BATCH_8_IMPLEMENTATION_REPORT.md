@@ -886,10 +886,122 @@ Manager.
   automatically and a custom location needs confirmation again.
 * **Something placed at the standard path.** A copy put at the standard path while the original is elsewhere
   and unregistered would be treated as the standard installation.
-* **Mutex scope.** The mutex is per logon session (`Local\`). Two sessions of the same user registering at the
-  same instant rely on the re-check and atomic writes instead.
+* **Mutex scope** (fixed by the P1 remediation below). The mutex was per logon session (`Local\`).
 * **Old namespaces.** Credentials of a namespace whose database is gone stay in Credential Manager, invisible
   to every installation. Remove them manually.
 * **Registry cleanup.** No action deletes registry records. Unused records are harmless and contain no
   secrets.
 * **Browser.** The UI was verified with Vitest and jsdom only, not in a browser against a running API.
+
+## 8.4 P1 remediation — cross-session ownership lock
+
+**Starting commit:** `5be1dc1dcdc9d6133da3d584cd7f35fed109b4ab`. No migration.
+
+**Confirmed problem (Codex P1):** the ownership mutex `Local\GTA6MediaStudio.CredentialOwnership` lived in the
+session namespace. Two logon sessions of the same Windows user could therefore run the registry
+read → check → write sequence at the same time, and two installations could both believe they owned one
+namespace.
+
+### Microsoft documentation checked
+
+* **Kernel Object Namespaces.** Each session has its own namespace, and the `Global\` prefix selects the
+  global namespace shared by all sessions. Creating a *file-mapping or symbolic-link* object in `Global\` from
+  a session other than 0 needs `SeCreateGlobalPrivilege`; mutexes are not in that list. Confirmed in
+  practice: a standard user process on this machine created the global mutex.
+* **CreateMutexW.** When the named mutex already exists, its security descriptor is ignored and the existing
+  object is opened. The documentation warns that another user can create the mutex first.
+* **WaitForSingleObject.** `WAIT_ABANDONED` grants ownership to the caller, and "you should check [the
+  protected state] for consistency". `WAIT_TIMEOUT` and `WAIT_FAILED` are failures.
+
+### Implementation (`app/ai/ownership.py`)
+
+* **Name:** `user_mutex_name(sid)` gives `Global\GTA6MediaStudio.CredentialOwnership.<first 32 hex of
+  SHA-256(user SID)>`. Every session of one user gets the same name; different users get different names.
+  The raw SID never appears in the name, logs or UI. Opt-in tests add a suffix so they never contend with
+  the production lock.
+* **Security descriptor:** `mutex_sddl(sid)` is `O:<user SID>D:P(A;;GA;;;<user SID>)(A;;GA;;;SY)`.
+  * The owner is the user, and the DACL is protected (no inheritance).
+  * Full access is granted only to that user and LocalSystem.
+  * The handle is not inheritable.
+* **`GlobalUserMutex.held()`:**
+  1. `CreateMutex` with that descriptor. Any error, including `ERROR_ACCESS_DENIED`, raises
+     `OwnershipRegistryError`.
+  2. The owner of the opened object is read back with `GetSecurityInfo(SE_KERNEL_OBJECT,
+     OWNER_SECURITY_INFORMATION)` and must be the current user. A mutex squatted by another account is
+     never waited on and never trusted.
+  3. `WaitForSingleObject` with a 15 s timeout. Timeout, failure or an exception means fail closed.
+     `WAIT_ABANDONED` is accepted, because every claim re-validates the state under the lock.
+  4. `ReleaseMutex` runs whenever the mutex was acquired, including when the protected section raises.
+     `CloseHandle` always runs.
+* **`WindowsOwnershipRegistry`** reads the user SID from the process token (`app.storage.acl.current_user_sid`)
+  and uses that mutex for `lock()`.
+* **Verified claims:** every ownership write now goes through `_claim`, which writes the record, reads it
+  back and requires the expected owner (`OwnershipRegistryError` otherwise), while the lock is held. No
+  registry write exists outside a locked section.
+
+### Ownership mutations protected
+
+Each runs in one locked section: acquire → read → validate → write → verify → release.
+
+* **`CredentialOwnership.resolve()`:**
+  * Claiming a new namespace.
+  * The standard-location claim of an unregistered namespace.
+  * The standard-location legacy v1 claim.
+* **`confirm_original()`:** custom-installation confirmation and the explicit legacy claim.
+* **`register_independent()`:** independent registration, and recovery or re-registration from `foreign`,
+  `unconfirmed` or `invalid`.
+* **`transfer()`:** relocation, including moving the legacy record.
+
+`resolve()` and every action first re-resolve the state under the lock, so a decision is never based on
+state read outside it.
+
+### Evidence
+
+* **Unit tests** (`tests/ai/test_ownership_lock.py`, 19 tests):
+  * Naming is `Global\` and never `Local\`, has no raw SID, is equal for one user and different for two.
+  * The exact restrictive SDDL is used.
+  * The normal path waits, releases and closes. An abandoned mutex is acquired and released.
+  * A timeout or `WAIT_FAILED` never runs the protected section and releases nothing. Access denied on
+    creation fails closed. A wait error closes the handle.
+  * A squatted mutex is never waited on. The mutex is released when the protected section raises.
+  * **Race:** four data folders confirming one namespace at the same time end with exactly one owner and
+    three `foreign`. The negative control without the lock produces more than one claim.
+  * The loser of a race cannot get a credential store, while the winner's credential is intact.
+  * A lock failure blocks every mutation path and writes nothing. A claim that does not read back fails
+    closed.
+* **Opt-in Windows** (`STUDIO_RUN_WINDOWS_CREDENTIAL_INTEGRATION=1`, run twice on this machine): **7 passed,
+  1 skipped**.
+  * Separate processes in session 3: a process holding the real global mutex blocks another process's
+    acquisition (it waited at least 1.5 s and timed out), and the lock is free after release.
+  * Two processes confirming two copies of one namespace at the same instant, with the real registry and
+    mutex, end with exactly one `owned` and one `refused`. A final resolution gives one `owned` and one
+    `foreign`. Both ran in session 3, PIDs recorded.
+  * The earlier HKCU and Credential Manager tests also pass, and no temporary registry key remains.
+  * **Skipped:** `test_cross_session_evidence_from_the_manual_harness`.
+* **Cross-session verification is NOT done.** This environment cannot open a second logon session for the
+  same user without that user's credentials (Remote Desktop or fast user switching). The manual harness
+  `tests/manual/cross_session_ownership_harness.py` (`hold`, `probe`, `summarize`) records each process's
+  Windows session ID. Its docstring has exact instructions. Its output can be validated with
+  `STUDIO_CROSS_SESSION_EVIDENCE=<folder>`, and the test fails unless the two session IDs differ.
+
+**Full `scripts/check.ps1`:** all checks passed. Backend 726 passed, 14 skipped (the opt-in Windows tests and
+one symlink test that needs privileges). API contract current. Frontend type check, lint and 56 tests passed.
+
+### Files
+
+* `backend/app/ai/ownership.py`
+* `backend/tests/ai/test_ownership_lock.py` (new)
+* `backend/tests/ai/test_windows_ownership_integration.py`
+* `backend/tests/manual/cross_session_ownership_harness.py` (new)
+* This report
+
+### Remaining limitations
+
+* **Cross-session.** Verification across two real logon sessions is pending the manual run.
+* **Squatting causes denial of service only.** Another local account that creates the mutex name first
+  cannot break ownership, because its object is rejected. It can, however, keep this user's ownership
+  changes failing, a risk the CreateMutex documentation also notes.
+* **No cross-session synchronization below session level.** An elevated administrator or a service running
+  as a different account is a different user and uses a different lock. HKCU is per user anyway.
+* **Lock timeout.** The 15 s timeout means a very slow holder makes the other side fail closed; it never
+  makes it proceed.

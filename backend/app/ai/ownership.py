@@ -14,9 +14,12 @@ Registry layout (``HKEY_CURRENT_USER\\Software\\GTA6MediaStudio\\CredentialOwner
 * value ``legacy-v1`` (``REG_SZ``): the same record for the installation allowed to use legacy v1
   credentials.
 
-Each record is one ``RegSetValueEx`` (atomic). Claims run under a per-user named mutex, so the API,
-the worker and a second installation never interleave a check and a claim. The registry holds no
-key, credential value or secret.
+Every read → validate → write → verify sequence runs while holding one per-user mutex in the
+**global** kernel namespace (``Global\\GTA6MediaStudio.CredentialOwnership.<hash of the user SID>``,
+see :class:`GlobalUserMutex`), shared by all logon sessions of that user, so no two processes or
+sessions can interleave a check and a claim. Atomic value writes are not relied on for that. If the
+lock cannot be obtained, nothing changes (fail closed). The registry holds no key, credential value or
+secret.
 
 Rules, applied by :meth:`CredentialOwnership.resolve` (automatic, deterministic) and by explicit
 user actions:
@@ -41,6 +44,7 @@ Credential operations require ``owned``. No action ever deletes a credential.
 
 from __future__ import annotations
 
+import hashlib
 import importlib
 import json
 import os
@@ -67,7 +71,9 @@ from app.storage.paths import UnsafeDataRootError, check_configured_root
 #: ``settings`` key holding this installation's credential namespace (a JSON string; not a secret).
 NAMESPACE_SETTING = "ai.credential_namespace"
 REGISTRY_KEY = r"Software\GTA6MediaStudio\CredentialOwnership"
-MUTEX_NAME = r"Local\GTA6MediaStudio.CredentialOwnership"
+#: Prefix of the per-user mutex in the *global* kernel namespace, shared by every logon session of
+#: one Windows user (a ``Local\`` name is per session and would let two sessions interleave claims).
+MUTEX_PREFIX = r"Global\GTA6MediaStudio.CredentialOwnership."
 LEGACY_RECORD = "legacy-v1"
 _RECORD_VERSION = 1
 _LOCK_TIMEOUT_MS = 15_000
@@ -105,39 +111,116 @@ class OwnershipRegistry(Protocol):
     def write(self, name: str, value: str) -> None: ...
 
 
-class WindowsOwnershipRegistry:
-    """``HKCU`` values under one key, serialized by a named mutex for this user's session."""
+def user_mutex_name(user_sid: str, suffix: str = "") -> str:
+    """``Global\\GTA6MediaStudio.CredentialOwnership.<hash>``: one name per Windows user, every session.
 
-    def __init__(self, key_path: str = REGISTRY_KEY, mutex_name: str = MUTEX_NAME) -> None:
+    The SID is hashed so the raw SID never appears in object names, logs or the UI. ``suffix`` is
+    only for opt-in tests, which must not contend with the production lock.
+    """
+    if not isinstance(user_sid, str) or not user_sid.startswith("S-1-"):
+        raise OwnershipRegistryError()
+    digest = hashlib.sha256(user_sid.encode("ascii", "strict")).hexdigest()[:32]
+    if suffix and ("\\" in suffix or len(suffix) > 64):
+        raise OwnershipRegistryError()
+    return f"{MUTEX_PREFIX}{digest}{suffix}"
+
+
+def mutex_sddl(user_sid: str) -> str:
+    """Owner: the user. Protected DACL: full access for that user and LocalSystem only (no inheritance)."""
+    return f"O:{user_sid}D:P(A;;GA;;;{user_sid})(A;;GA;;;SY)"
+
+
+class GlobalUserMutex:
+    """A per-user, cross-session named mutex (Windows ``CreateMutex`` + ``WaitForSingleObject``).
+
+    * Created with an explicit security descriptor (:func:`mutex_sddl`). ``CreateMutex`` ignores the
+      descriptor when the object already exists, so the owner of the opened object is always read back
+      and must be this user: a mutex squatted by another account fails closed instead of being trusted.
+    * ``WAIT_ABANDONED`` (a holder died) grants ownership; the protected state is re-validated by the
+      caller under the lock, as the documentation advises. ``WAIT_TIMEOUT``, ``WAIT_FAILED``, creation or
+      access errors raise :class:`OwnershipRegistryError`, so no ownership change proceeds.
+    * The mutex is always released (if acquired) and its handle always closed.
+    """
+
+    def __init__(self, name: str, user_sid: str, *, win32event, win32api, win32security,
+                 timeout_ms: int = _LOCK_TIMEOUT_MS) -> None:
+        self.name = name
+        self._sid = user_sid
+        self._event, self._api, self._security = win32event, win32api, win32security
+        self._timeout_ms = timeout_ms
+
+    def _create(self):
+        try:
+            descriptor = self._security.ConvertStringSecurityDescriptorToSecurityDescriptor(
+                mutex_sddl(self._sid), self._security.SDDL_REVISION_1)
+            attributes = self._security.SECURITY_ATTRIBUTES()
+            attributes.SECURITY_DESCRIPTOR = descriptor
+            attributes.bInheritHandle = False
+            return self._event.CreateMutex(attributes, False, self.name)
+        except Exception:  # includes ERROR_ACCESS_DENIED for an object we may not open
+            raise OwnershipRegistryError() from None
+
+    def _owned_by_this_user(self, handle) -> bool:
+        try:
+            descriptor = self._security.GetSecurityInfo(
+                handle, self._security.SE_KERNEL_OBJECT, self._security.OWNER_SECURITY_INFORMATION)
+            owner = descriptor.GetSecurityDescriptorOwner()
+            return self._security.ConvertSidToStringSid(owner) == self._sid
+        except Exception:
+            return False
+
+    @contextmanager
+    def held(self) -> Iterator[None]:
+        handle = self._create()
+        try:
+            if not self._owned_by_this_user(handle):
+                raise OwnershipRegistryError()
+            try:
+                result = self._event.WaitForSingleObject(handle, self._timeout_ms)
+            except Exception:
+                raise OwnershipRegistryError() from None
+            if result not in (self._event.WAIT_OBJECT_0, self._event.WAIT_ABANDONED):
+                raise OwnershipRegistryError()  # WAIT_TIMEOUT or WAIT_FAILED: never proceed
+            try:
+                yield
+            finally:
+                self._event.ReleaseMutex(handle)
+        finally:
+            self._api.CloseHandle(handle)
+
+
+class WindowsOwnershipRegistry:
+    """``HKCU`` values under one key, serialized by :class:`GlobalUserMutex` across all of the
+    user's logon sessions."""
+
+    def __init__(self, key_path: str = REGISTRY_KEY, mutex_suffix: str = "", *,
+                 user_sid: str | None = None, timeout_ms: int = _LOCK_TIMEOUT_MS) -> None:
         if sys.platform != "win32":
             raise SecretStoreUnavailableError()
         try:
             self._winreg = importlib.import_module("winreg")
-            self._win32event = importlib.import_module("win32event")
-            self._win32api = importlib.import_module("win32api")
+            win32event = importlib.import_module("win32event")
+            win32api = importlib.import_module("win32api")
+            win32security = importlib.import_module("win32security")
         except (ImportError, OSError):
             raise SecretStoreUnavailableError() from None
-        self._key_path = key_path
-        self._mutex_name = mutex_name
-
-    @contextmanager
-    def lock(self) -> Iterator[None]:
-        try:
-            handle = self._win32event.CreateMutex(None, False, self._mutex_name)
-        except Exception:
-            raise OwnershipRegistryError() from None
-        try:
-            result = self._win32event.WaitForSingleObject(handle, _LOCK_TIMEOUT_MS)
-            # WAIT_ABANDONED: a previous holder died; every record is a single atomic write, so the
-            # registry is consistent and the claim logic re-checks everything under the lock.
-            if result not in (self._win32event.WAIT_OBJECT_0, self._win32event.WAIT_ABANDONED):
-                raise OwnershipRegistryError()
+        if user_sid is None:
             try:
-                yield
-            finally:
-                self._win32event.ReleaseMutex(handle)
-        finally:
-            self._win32api.CloseHandle(handle)
+                from app.storage.acl import current_user_sid
+
+                user_sid = current_user_sid()
+            except Exception:
+                raise SecretStoreUnavailableError() from None
+        self._key_path = key_path
+        self._mutex = GlobalUserMutex(user_mutex_name(user_sid, mutex_suffix), user_sid, win32event=win32event,
+                                      win32api=win32api, win32security=win32security, timeout_ms=timeout_ms)
+
+    @property
+    def mutex_name(self) -> str:
+        return self._mutex.name
+
+    def lock(self) -> AbstractContextManager[None]:
+        return self._mutex.held()
 
     def read(self, name: str) -> str | None:
         winreg = self._winreg
@@ -192,6 +275,13 @@ def _canonical_or_none(path: Path) -> str | None:
 
 def _record(root: str) -> str:
     return json.dumps({"v": _RECORD_VERSION, "root": root}, sort_keys=True)
+
+
+def _claim(registry: "OwnershipRegistry", name: str, root: str) -> None:
+    """Write an ownership record and verify the final state by reading it back (caller holds the lock)."""
+    registry.write(name, _record(root))
+    if _parse_record(registry.read(name)) != root:
+        raise OwnershipRegistryError()
 
 
 def _parse_record(raw: str | None) -> str | None:
@@ -329,7 +419,7 @@ class CredentialOwnership:
             return self._invalid(can_register_independent=True)
         if namespace is None:
             namespace = uuid4().hex
-            registry.write(namespace, _record(root))  # claim first: a crash leaves only an unused value
+            _claim(registry, namespace, root)  # claim first; a crash leaves only an unused value
             self._store_namespace(namespace)
             stored = read_namespace(self._database)
             if stored != namespace:
@@ -341,7 +431,7 @@ class CredentialOwnership:
             except OwnershipRegistryError:
                 return self._invalid(can_register_independent=True)
             if owner is None and is_standard:
-                registry.write(namespace, _record(root))
+                _claim(registry, namespace, root)
                 owner = root
         if owner is None:
             return CredentialAccess(OwnershipStatus.UNCONFIRMED, namespace, False, False, False, True, True, False,
@@ -361,7 +451,7 @@ class CredentialOwnership:
         except OwnershipRegistryError:
             return False, False  # damaged legacy record: no access, no automatic repair
         if owner is None and is_standard:
-            registry.write(LEGACY_RECORD, _record(root))
+            _claim(registry, LEGACY_RECORD, root)
             owner = root
         if owner is not None:
             return owner == root, False
@@ -409,9 +499,9 @@ class CredentialOwnership:
                         raise OwnershipActionError(_REASONS["copy_of_standard"])
                 if _parse_record(registry.read(current.namespace)) is not None:
                     raise OwnershipActionError("another installation registered these credentials first")
-                registry.write(current.namespace, _record(root))
+                _claim(registry, current.namespace, root)
             if _parse_record(registry.read(LEGACY_RECORD)) is None and not self._standard_has_database():
-                registry.write(LEGACY_RECORD, _record(root))
+                _claim(registry, LEGACY_RECORD, root)
 
         return self._action(run)
 
@@ -426,7 +516,7 @@ class CredentialOwnership:
                 raise OwnershipActionError("this installation already owns its credentials")
             root, _standard = self._roots()
             namespace = uuid4().hex
-            registry.write(namespace, _record(root))  # claim first; a crash leaves only an unused value
+            _claim(registry, namespace, root)  # claim first; a crash leaves only an unused value
             now = utc_now()
             with self._database.write() as session:
                 session.execute(insert(Setting).values(
@@ -451,13 +541,13 @@ class CredentialOwnership:
             previous = _parse_record(registry.read(current.namespace))
             if previous is None or previous == root or _database_at(previous).is_file():
                 raise OwnershipActionError("the original installation still exists; register an independent one")
-            registry.write(current.namespace, _record(root))
+            _claim(registry, current.namespace, root)
             try:
                 legacy_owner = _parse_record(registry.read(LEGACY_RECORD))
             except OwnershipRegistryError:
                 legacy_owner = None  # a damaged legacy record is left exactly as it is
             if legacy_owner == previous:
-                registry.write(LEGACY_RECORD, _record(root))
+                _claim(registry, LEGACY_RECORD, root)
 
         return self._action(run)
 
@@ -467,7 +557,8 @@ class CredentialOwnership:
 
 
 __all__ = [
-    "LEGACY_RECORD", "MUTEX_NAME", "NAMESPACE_SETTING", "REGISTRY_KEY", "CredentialAccess", "CredentialOwnership",
+    "GlobalUserMutex", "LEGACY_RECORD", "MUTEX_PREFIX", "NAMESPACE_SETTING", "REGISTRY_KEY", "CredentialAccess", "CredentialOwnership",
     "CredentialOwnershipError", "OwnershipActionError", "OwnershipRegistry", "OwnershipRegistryError",
-    "OwnershipStatus", "WindowsOwnershipRegistry", "canonical_root", "create_ownership_registry", "read_namespace",
+    "OwnershipStatus", "WindowsOwnershipRegistry", "canonical_root", "create_ownership_registry", "mutex_sddl",
+    "read_namespace", "user_mutex_name",
 ]

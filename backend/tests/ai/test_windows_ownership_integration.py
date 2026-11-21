@@ -20,6 +20,7 @@ from pydantic import SecretStr
 from app.ai.adapters.gemini import GeminiAdapter
 from app.ai.ownership import (
     CredentialOwnership,
+    MUTEX_PREFIX,
     CredentialOwnershipError,
     OwnershipRegistryError,
     OwnershipStatus,
@@ -45,8 +46,7 @@ def temporary_registry():
     suffix = uuid4().hex
     parent = rf"Software\GTA6MediaStudio-test-{suffix}"
     key_path = parent + r"\CredentialOwnership"
-    mutex = rf"Local\GTA6MediaStudio.test.{suffix}"
-    yield (lambda: WindowsOwnershipRegistry(key_path, mutex)), key_path
+    yield (lambda: WindowsOwnershipRegistry(key_path, f".test-{suffix}")), key_path
     for path in (key_path, parent):
         try:
             winreg.DeleteKey(winreg.HKEY_CURRENT_USER, path)
@@ -148,3 +148,118 @@ def test_real_copy_is_isolated_from_the_original(temporary_registry, tmp_path):
                 except Exception:
                     pass
                 database.dispose()
+
+
+# --------------------------------------------------------------------------- separate processes (P1 fix)
+
+HARNESS = "tests.manual.cross_session_ownership_harness"
+BACKEND = __import__("pathlib").Path(__file__).resolve().parents[2]
+
+
+def _harness(*args, timeout=90):
+    import json
+    import subprocess
+
+    completed = subprocess.run([sys.executable, "-m", HARNESS, *args], cwd=BACKEND, capture_output=True,
+                               text=True, timeout=timeout)
+    assert completed.returncode == 0, completed.stderr[-2000:]
+    return json.loads(completed.stdout.strip().splitlines()[-1])
+
+
+def test_a_lock_held_by_another_process_blocks_with_the_global_mutex(tmp_path):
+    import subprocess
+    import time
+
+    suffix = f".test-{uuid4().hex}"
+    ready = tmp_path / "ready"
+    holder = subprocess.Popen([sys.executable, "-m", HARNESS, "hold", "--seconds", "8", "--out", str(tmp_path),
+                               "--ready", str(ready), "--suffix", suffix], cwd=BACKEND)
+    try:
+        deadline = time.monotonic() + 30
+        while not ready.exists():
+            assert time.monotonic() < deadline and holder.poll() is None, "holder did not acquire the lock"
+            time.sleep(0.05)
+        probe = _harness("probe", "--out", str(tmp_path), "--timeout-ms", "1500", "--suffix", suffix, "--no-local")
+    finally:
+        holder.wait(30)
+    import json
+
+    held = json.loads((tmp_path / "hold.json").read_text(encoding="utf-8"))
+    assert held["mutex"].startswith(MUTEX_PREFIX) and held["mutex"] == probe["mutex"]
+    assert held["mutex"].startswith("Global\\") and not held["mutex"].startswith("Local\\")
+    assert probe["global_lock_blocked"] is True and probe["waited_seconds"] >= 1.0
+    print(f"session ids: holder={held['session_id']} probe={probe['session_id']} (same session, separate processes)")
+    after = _harness("probe", "--out", str(tmp_path), "--timeout-ms", "1500", "--suffix", suffix, "--no-local")
+    assert after["global_lock_blocked"] is False  # released when the holder finished
+
+
+def _unconfirmed_copy(root, namespace):
+    import json as _json
+
+    from app.db.models import Setting, utc_now
+
+    database = _database(root)
+    with database.write() as session:
+        session.add(Setting(key="ai.credential_namespace", value_json=_json.dumps(namespace), updated_at=utc_now()))
+    database.dispose()
+
+
+def test_two_processes_racing_for_one_namespace(temporary_registry, tmp_path):
+    """Two processes confirm two copies of one unconfirmed namespace at the same instant: exactly one owns it.
+
+    (The lock-sensitivity negative control runs deterministically with threads in test_ownership_lock.py;
+    across processes the read-back verification can also catch an unlocked overwrite, so an unlocked
+    process race is not a reliable control.)
+    """
+    locked = True
+    import json
+    import subprocess
+    import time
+
+    factory, key_path = temporary_registry
+    suffix = factory().mutex_name.rsplit(".", 1)[-1]
+    namespace = uuid4().hex
+    roots = [tmp_path / "copy-a", tmp_path / "copy-b"]
+    for root in roots:
+        _unconfirmed_copy(root, namespace)
+    start_at = time.time() + 20  # after both children finished importing the app
+    processes = [subprocess.Popen(
+        [sys.executable, "-m", HARNESS, "confirm", "--key", key_path, "--suffix", "." + suffix, "--root", str(root),
+         "--standard", str(tmp_path / "no-standard"), "--start-at", str(start_at), "--delay", "1.5",
+         *([] if locked else ["--unlocked"])],
+        cwd=BACKEND, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) for root in roots]
+    results = []
+    for process in processes:
+        out, err = process.communicate(timeout=120)
+        assert process.returncode == 0, err[-2000:]
+        results.append(json.loads(out.strip().splitlines()[-1]))
+    statuses = sorted(item["status"] for item in results)
+    print(f"{'locked' if locked else 'unlocked'} race: {results}")
+    assert len({item["pid"] for item in results}) == 2
+    if locked:
+        assert statuses == ["owned", "refused"]  # exactly one owner
+        finals = []
+        for root in roots:
+            database = Database(root / "db" / "studio.sqlite")
+            finals.append(CredentialOwnership(database, root, factory, standard_root=tmp_path / "no-standard")
+                          .resolve().status)
+            database.dispose()
+        assert sorted(finals) == [OwnershipStatus.FOREIGN, OwnershipStatus.OWNED]
+
+
+def test_cross_session_evidence_from_the_manual_harness():
+    """Validates evidence produced by the manual harness in two separate logon sessions.
+
+    Skipped unless STUDIO_CROSS_SESSION_EVIDENCE points at the harness output folder. It never
+    claims cross-session verification on its own.
+    """
+    import json
+    from pathlib import Path
+
+    folder = os.environ.get("STUDIO_CROSS_SESSION_EVIDENCE")
+    if not folder:
+        pytest.skip("no cross-session evidence: run tests/manual/cross_session_ownership_harness.py in two sessions")
+    held = json.loads((Path(folder) / "hold.json").read_text(encoding="utf-8"))
+    probed = json.loads((Path(folder) / "probe.json").read_text(encoding="utf-8"))
+    assert held["session_id"] != probed["session_id"], "both runs were in the same logon session"
+    assert held["mutex"] == probed["mutex"] and probed["global_lock_blocked"] is True
