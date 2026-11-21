@@ -43,13 +43,13 @@ export function DashboardPage() {
           <span className="hero-label"><span className="local-indicator" aria-hidden="true" /> Production workspace</span>
           <h2 className="hero-title">Build the next GTA VI story.</h2>
           <p className="hero-description">
-            Research, planning and script production will live here. The studio foundation is online; the
-            Research workspace is the next feature being built.
+            Project research, source admission and human-reviewed content plans are available in the Research Hub.
+            Script production is planned for M3.1.
           </p>
         </div>
         <div className="hero-side-note">
           <span>Current focus</span>
-          <strong>M3 · Research foundation</strong>
+          <strong>M3 · Project research</strong>
         </div>
       </section>
 

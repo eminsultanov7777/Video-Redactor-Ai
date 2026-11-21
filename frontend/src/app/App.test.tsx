@@ -60,6 +60,13 @@ describe("studio shell", () => {
     expect(await screen.findByText("Worker online")).toBeTruthy();
   });
 
+  it("describes the implemented Research Hub without claiming it is still upcoming", () => {
+    renderAt("/");
+    expect(screen.getByText(/Project research, source admission and human-reviewed content plans are available/)).toBeTruthy();
+    expect(screen.getByText(/Script production is planned for M3\.1/)).toBeTruthy();
+    expect(screen.queryByText(/Research workspace is the next feature being built/)).toBeNull();
+  });
+
   it("marks modules that are not built yet with their milestone", () => {
     renderAt("/production");
     expect(screen.getByRole("heading", { name: "Production Studio" })).toBeTruthy();
