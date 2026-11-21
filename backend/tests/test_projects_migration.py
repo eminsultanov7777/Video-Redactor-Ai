@@ -474,29 +474,3 @@ def test_a_custom_unique_index_is_kept_and_independently_enforced(layout, settin
         connection.rollback()
     finally:
         connection.close()
-
-
-def test_a_custom_partial_unique_index_is_kept_and_enforced_only_for_its_predicate(layout, settings):
-    connection = _at_0004(layout.database_path)
-    _job(connection, "job-1", "legacy")
-    connection.execute("CREATE UNIQUE INDEX custom_partial ON jobs(type) WHERE status = 'running'")
-    connection.commit()
-    connection.close()
-
-    _upgrade(layout)
-
-    connection = connect_raw(layout.database_path)
-    try:
-        flags = {row[1]: (row[2], row[4]) for row in connection.execute("PRAGMA index_list('jobs')")}
-        assert flags["custom_partial"] == (1, 1)
-        partial_sql = connection.execute("SELECT sql FROM sqlite_master WHERE name='custom_partial'").fetchone()[0]
-        assert "WHERE status = 'running'" in partial_sql
-        insert = ("INSERT INTO jobs (id, type, status, retry_policy, created_at, lease_owner, lease_expires_at) "
-                  "VALUES (?, 'demo.no_retry', ?, 'fail', ?, 'w', ?)")
-        connection.execute(insert, ("job-2", "failed", NOW, NOW))  # outside the predicate: allowed
-        connection.execute(insert, ("job-3", "running", NOW, NOW))
-        with pytest.raises(sqlite3.IntegrityError, match=r"UNIQUE constraint failed: jobs\.type"):
-            connection.execute(insert, ("job-4", "running", NOW, NOW))
-        connection.rollback()
-    finally:
-        connection.close()

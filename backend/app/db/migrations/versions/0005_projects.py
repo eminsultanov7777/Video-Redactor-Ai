@@ -8,7 +8,8 @@ projects table. This revision:
    database already has foreign key violations, if a ``projects`` table
    already exists, if any trigger is attached to ``jobs`` or ``ai_usage``
    (a batch rebuild would drop it; custom triggers are unsupported), or if an
-   index on those tables uses an expression or cannot be read and parsed.
+   index on those tables is partial, uses an expression, or cannot be read.
+   Partial-index predicates are never compared as SQL text.
 2. Creates ``projects``.
 3. Creates one ``legacy_unresolved`` placeholder project per distinct non-NULL
    legacy value found in either table. The placeholder's ID **is** that exact
@@ -23,8 +24,8 @@ projects table. This revision:
 5. **Verifies** inside the same transaction that both tables hold exactly the
    same rows as before (every column, compared with ``EXCEPT`` both ways), that
    dependent tables kept their row counts, that every previous index still
-   exists with the same definition (UNIQUE, partial clause, columns or
-   expressions, sort order and collation), and that every legacy value maps to exactly one
+   exists with the same definition (UNIQUE, key columns, sort order and
+   collation), and that every legacy value maps to exactly one
    placeholder. Any mismatch raises, which rolls the whole revision back.
 
 The migration environment turns foreign keys off for the rebuild and runs a
@@ -64,139 +65,64 @@ def _scalar(sql: str, **params: object) -> int:
     return op.get_bind().execute(sa.text(sql), params).scalar_one()
 
 
-#: (name, unique, partial, normalised WHERE predicate, normalised expression column list, key parts)
-IndexSignature = tuple[str, int, int, str | None, str | None, tuple[tuple[str, int, str], ...]]
-
-_CLOSING_QUOTE = {"'": "'", '"': '"', "`": "`", "[": "]"}
-#: Characters around which whitespace carries no meaning in SQL and is dropped by normalisation.
-_TIGHT_PUNCTUATION = set("=<>!(),+-*/|%&~")
+#: (name, unique, key parts as (column, descending, collation)). Only plain, full indexes are supported:
+#: partial and expression indexes are refused before any change, so no SQL text is ever compared.
+IndexSignature = tuple[str, int, tuple[tuple[str, int, str], ...]]
 
 
-def _split_index_sql(sql: str) -> tuple[str, str]:
-    """Split ``CREATE [UNIQUE] INDEX name ON table (columns) [WHERE ...]`` into (columns, tail).
+def _index_signature(name: str, unique: int, partial: int, xinfo: list[tuple]) -> IndexSignature:
+    """Pure comparison key for one supported index (``xinfo`` are its ``PRAGMA index_xinfo`` rows).
 
-    Quoted identifiers and string literals (including doubled quotes) and nested parentheses are honoured,
-    so parentheses or the word WHERE inside a literal or a name never end the column list early.
+    Raises for anything this migration does not support (partial index, expression column, missing key
+    columns), so an unsupported index can never be accepted by comparing signatures.
     """
-    quote: str | None = None
-    depth, start, index = 0, None, 0
-    while index < len(sql):
-        char = sql[index]
-        if quote is not None:
-            if char == _CLOSING_QUOTE[quote]:
-                if quote != "[" and index + 1 < len(sql) and sql[index + 1] == char:
-                    index += 2  # doubled quote inside a literal or identifier
-                    continue
-                quote = None
-        elif char in _CLOSING_QUOTE:
-            quote = char
-        elif char == "(":
-            if depth == 0 and start is None:
-                start = index
-            depth += 1
-        elif char == ")":
-            depth -= 1
-            if depth == 0 and start is not None:
-                return sql[start + 1:index], sql[index + 1:]
-        index += 1
-    raise LegacyAttributionError("an index definition could not be parsed; no change was made")
-
-
-def _normalise_sql(text: str) -> str:
-    """Collapse whitespace outside literals and quoted names; literal content is kept byte for byte."""
-    out: list[str] = []
-    quote: str | None = None
-    pending_space = False
-    index = 0
-    while index < len(text):
-        char = text[index]
-        if quote is not None:
-            out.append(char)
-            if char == _CLOSING_QUOTE[quote]:
-                if quote != "[" and index + 1 < len(text) and text[index + 1] == char:
-                    out.append(char)
-                    index += 2
-                    continue
-                quote = None
-        elif char.isspace():
-            pending_space = True
-        else:
-            if pending_space and out and out[-1] not in _TIGHT_PUNCTUATION and char not in _TIGHT_PUNCTUATION:
-                out.append(" ")
-            pending_space = False
-            out.append(char)
-            if char in _CLOSING_QUOTE:
-                quote = char
-        index += 1
-    return "".join(out)
-
-
-def _where_clause(sql: str | None) -> str | None:
-    """The normalised partial-index predicate of a CREATE INDEX statement, or None for a full index."""
-    if not sql:
-        return None
-    _columns_text, tail = _split_index_sql(sql)
-    tail = tail.strip()
-    if not tail:
-        return None
-    keyword, rest = tail[:5], tail[5:]
-    if keyword.upper() != "WHERE" or (rest and not (rest[0].isspace() or rest[0] == "(")):
-        raise LegacyAttributionError("an index definition has unexpected trailing text; no change was made")
-    predicate = _normalise_sql(rest).strip()
-    if not predicate:
-        raise LegacyAttributionError("a partial index has an empty predicate; no change was made")
-    return predicate
-
-
-def _index_signature(name: str, unique: int, partial: int, sql: str | None,
-                     xinfo: list[tuple]) -> IndexSignature:
-    """Pure comparison key for one index (``xinfo`` are its ``PRAGMA index_xinfo`` rows)."""
+    if partial:
+        raise LegacyAttributionError(f"index '{name}' is a partial index, which migration 0005 does not support")
     key_rows = [row for row in xinfo if int(row[5]) == 1]
     if not key_rows:
         raise LegacyAttributionError(f"index '{name}' has no key columns; no change was made")
-    parts = tuple(("<expr>" if int(row[1]) == -2 else str(row[2]), int(row[3]), str(row[4]).upper())
-                  for row in key_rows)
-    has_expression = any(int(row[1]) == -2 for row in key_rows)
-    if has_expression and not sql:
-        raise LegacyAttributionError(f"expression index '{name}' has no SQL definition; no change was made")
-    expression = _normalise_sql(_split_index_sql(sql)[0]).strip() if has_expression and sql else None
-    where = _where_clause(sql)
-    if bool(partial) != (where is not None):
-        raise LegacyAttributionError(f"index '{name}' partial metadata is inconsistent; no change was made")
+    if any(int(row[1]) == -2 or row[2] is None for row in key_rows):
+        raise LegacyAttributionError(f"index '{name}' uses an expression, which migration 0005 does not support")
+    parts = tuple((str(row[2]), int(row[3]), str(row[4]).upper()) for row in key_rows)
     if name.startswith("sqlite_autoindex_"):  # automatic PK/UNIQUE indexes are renamed freely by a rebuild
         name = "<auto:" + ",".join(part[0] for part in parts) + ">"
-    return name, int(unique), int(partial), where, expression, parts
+    return name, int(unique), parts
+
+
+def _index_rows(table: str) -> list[tuple[str, int, int, list[tuple]]]:
+    """(name, unique, partial, index_xinfo rows) for every index on ``table``, read-only."""
+    bind = op.get_bind()
+    rows = []
+    for row in bind.exec_driver_sql(f"PRAGMA index_list('{table}')").fetchall():
+        name, unique, partial = str(row[1]), int(row[2]), int(row[4])
+        quoted = name.replace("'", "''")
+        xinfo = [tuple(part) for part in bind.exec_driver_sql(f"PRAGMA index_xinfo('{quoted}')").fetchall()]
+        rows.append((name, unique, partial, xinfo))
+    return rows
 
 
 def _indexes(table: str) -> set[IndexSignature]:
-    """Full definition of every index on ``table``, so a rebuild cannot silently change one.
-
-    Compared: name (automatic indexes by their columns), UNIQUE, partial flag and normalised WHERE predicate,
-    the normalised expression text of expression indexes, and for each key column its name, sort order and
-    collation (``PRAGMA index_xinfo``). Expression indexes are additionally refused by the preflight.
-    """
-    bind = op.get_bind()
-    result: set[IndexSignature] = set()
-    for row in bind.exec_driver_sql(f"PRAGMA index_list('{table}')").fetchall():
-        name, unique, partial = row[1], int(row[2]), int(row[4])
-        quoted = name.replace("'", "''")
-        xinfo = [tuple(part) for part in bind.exec_driver_sql(f"PRAGMA index_xinfo('{quoted}')").fetchall()]
-        sql = bind.execute(sa.text("SELECT sql FROM sqlite_master WHERE type='index' AND name=:n"),
-                           {"n": name}).scalar()
-        result.add(_index_signature(name, unique, partial, sql, xinfo))
-    return result
+    """Definition of every index on ``table``: name, UNIQUE, and per key column its name, order, collation."""
+    return {_index_signature(*row) for row in _index_rows(table)}
 
 
 def _preflight_indexes() -> None:
-    """Read-only: every index on the rebuilt tables must be readable, and none may use an expression."""
+    """Read-only, before any change: refuse partial and expression indexes and unreadable index metadata."""
     try:
         for table in ATTRIBUTED_TABLES:
-            for signature in _indexes(table):
-                if signature[4] is not None:
+            for name, unique, partial, xinfo in _index_rows(table):
+                if partial:
                     raise LegacyAttributionError(
-                        f"expression index '{signature[0]}' is attached to {table}; the rebuild cannot "
-                        "reproduce expression indexes. No change was made; remove it (after a backup) and "
-                        "run the upgrade again.")
+                        f"partial index '{name}' is attached to {table}; partial indexes on jobs and ai_usage "
+                        "are unsupported by migration 0005 because their predicates cannot be verified across "
+                        "the table rebuild. No change was made; remove it (after a backup) and run the upgrade "
+                        "again.")
+                if any(int(part[5]) == 1 and (int(part[1]) == -2 or part[2] is None) for part in xinfo):
+                    raise LegacyAttributionError(
+                        f"expression index '{name}' is attached to {table}; the rebuild cannot reproduce "
+                        "expression indexes. No change was made; remove it (after a backup) and run the "
+                        "upgrade again.")
+                _index_signature(name, unique, partial, xinfo)
     except LegacyAttributionError:
         raise
     except Exception as exc:
@@ -270,14 +196,14 @@ def _verify(snapshot: dict[str, object], legacy: list[str]) -> None:
         if missing or added:
             problems.append(f"{table}: {missing} row(s) lost or changed, {added} unexpected")
         expected = snapshot["indexes"][table] | {
-            (name, 0, 0, None, None, (("project_id", 0, "BINARY"), ("created_at", 0, "BINARY")))
+            (name, 0, (("project_id", 0, "BINARY"), ("created_at", 0, "BINARY")))
             for t, name in NEW_INDEXES if t == table}
         actual = _indexes(table)
         if actual != expected:
             changed = sorted({signature[0] for signature in actual ^ expected})
             problems.append(
                 f"{table}: index definition(s) {changed} would not survive the rebuild exactly (custom indexes "
-                "with COLLATE, DESC, expressions or partial clauses cannot be guaranteed)")
+                "with COLLATE or DESC cannot be guaranteed)")
     for table, count in snapshot["counts"].items():
         if _scalar(f"SELECT count(*) FROM main.{table}") != count:
             problems.append(f"{table}: row count changed")

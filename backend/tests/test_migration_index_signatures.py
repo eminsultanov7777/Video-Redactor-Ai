@@ -1,8 +1,9 @@
 """Index-definition safety in migrations 0005 and 0006 (M3.0-A final audit fixes).
 
-* 0005 compares a full signature of every index on ``jobs``/``ai_usage`` across its rebuild; the comparator
-  itself is tested here (partial predicates, expressions), not only migrations that happen to succeed.
-* 0005 refuses expression indexes in a read-only preflight.
+* 0005 supports only plain, full indexes on ``jobs``/``ai_usage``. Partial and expression indexes, and
+  unreadable index metadata, are refused by a read-only preflight before any change; no SQL predicate or
+  expression text is ever compared. Supported indexes are compared by name, UNIQUE, key columns, sort
+  order and collation across the rebuild.
 * 0006 accepts the ``projects`` primary key only as ``id`` ascending with BINARY collation.
 """
 
@@ -10,14 +11,13 @@ from __future__ import annotations
 
 import importlib.util
 import sqlite3
-from contextlib import contextmanager
 from pathlib import Path
 
 import pytest
 from alembic import command
 
 from app.db.schema import alembic_config, current_revision
-from tests.test_ai_schema import NOW
+from tests.test_ai_schema import NOW, insert_usage, seed_registry
 
 VERSIONS = Path(__file__).resolve().parents[1] / "app" / "db" / "migrations" / "versions"
 
@@ -32,8 +32,8 @@ def _load(filename: str):
 M0005 = _load("0005_projects.py")
 
 
-def _signature(ddl: str, name: str = "custom_ix") -> tuple:
-    """Signature of one index created in a throwaway in-memory table."""
+def _index_metadata(ddl: str, name: str = "custom_ix") -> tuple[str, int, int, list[tuple]]:
+    """(name, unique, partial, index_xinfo rows) of one index created in a throwaway in-memory table."""
     connection = sqlite3.connect(":memory:")
     try:
         connection.execute("CREATE TABLE jobs (id TEXT PRIMARY KEY, type TEXT, status TEXT, note TEXT)")
@@ -41,10 +41,13 @@ def _signature(ddl: str, name: str = "custom_ix") -> tuple:
         unique, partial = next((row[2], row[4]) for row in connection.execute("PRAGMA index_list('jobs')")
                                if row[1] == name)
         xinfo = [tuple(row) for row in connection.execute(f"PRAGMA index_xinfo('{name}')")]
-        sql = connection.execute("SELECT sql FROM sqlite_master WHERE name=?", (name,)).fetchone()[0]
-        return M0005._index_signature(name, unique, partial, sql, xinfo)
+        return name, unique, partial, xinfo
     finally:
         connection.close()
+
+
+def _signature(ddl: str, name: str = "custom_ix") -> tuple:
+    return M0005._index_signature(*_index_metadata(ddl, name))
 
 
 def _master(path: Path) -> list[tuple]:
@@ -71,93 +74,107 @@ def test_the_source_has_no_control_characters():
         assert not [ch for ch in text if ord(ch) < 32 and ch not in "\n\r\t"], filename
 
 
-@pytest.mark.parametrize(("sql", "expected"), [
-    ("CREATE UNIQUE INDEX i ON jobs(type) WHERE status='running'", "status='running'"),
-    ("CREATE UNIQUE INDEX i ON jobs (type) WHERE status = 'running'", "status='running'"),
-    ("create index i on jobs(type)\n  where   status  IS NOT NULL", "status IS NOT NULL"),
-    ("CREATE INDEX i ON jobs(type) WHERE(status='a')", "(status='a')"),
-    ("CREATE INDEX i ON jobs(type) WHERE note = 'two  spaces WHERE x'", "note='two  spaces WHERE x'"),
-    ("CREATE INDEX \"where(\" ON jobs(\"a)b\") WHERE status = 'x'", "status='x'"),
-    ("CREATE INDEX i ON jobs(type)", None),
-    (None, None),
-])
-def test_where_clause_extracts_and_normalises_partial_predicates(sql, expected):
-    assert M0005._where_clause(sql) == expected
+def test_no_sql_text_normalisation_or_predicate_parsing_remains_in_0005():
+    for name in ("_normalise_sql", "_where_clause", "_split_index_sql"):
+        assert not hasattr(M0005, name), name
+    source = (VERSIONS / "0005_projects.py").read_text(encoding="utf-8")
+    assert "SELECT sql FROM sqlite_master WHERE type='index'" not in source  # index SQL is never compared
 
 
-@pytest.mark.parametrize("sql", [
-    "CREATE INDEX i ON jobs(type) WHEREstatus='x'",
-    "CREATE INDEX i ON jobs(type) WHERE   ",
-    "CREATE INDEX i ON jobs(type",
-])
-def test_where_clause_fails_closed_on_unparseable_definitions(sql):
-    with pytest.raises(M0005.LegacyAttributionError):
-        M0005._where_clause(sql)
+def test_the_signature_records_name_uniqueness_columns_order_and_collation_only():
+    assert _signature("CREATE UNIQUE INDEX custom_ix ON jobs(type, status)") == (
+        "custom_ix", 1, (("type", 0, "BINARY"), ("status", 0, "BINARY")))
 
 
-def test_different_partial_predicates_have_different_signatures():
-    running = _signature("CREATE UNIQUE INDEX custom_ix ON jobs(type) WHERE status='running'")
-    failed = _signature("CREATE UNIQUE INDEX custom_ix ON jobs(type) WHERE status='failed'")
-    assert running[3] == "status='running'" and failed[3] == "status='failed'"
-    assert running != failed
-    # Whitespace-only differences outside literals are not differences.
-    assert running == _signature("CREATE UNIQUE INDEX custom_ix ON jobs (type)  WHERE status = 'running'")
-
-
-def test_collation_sort_order_and_uniqueness_are_part_of_the_signature():
+def test_collation_sort_order_uniqueness_and_columns_are_part_of_the_signature():
     base = _signature("CREATE UNIQUE INDEX custom_ix ON jobs(type)")
     assert base != _signature("CREATE UNIQUE INDEX custom_ix ON jobs(type COLLATE NOCASE)")
     assert base != _signature("CREATE UNIQUE INDEX custom_ix ON jobs(type DESC)")
     assert base != _signature("CREATE INDEX custom_ix ON jobs(type)")
+    assert base != _signature("CREATE UNIQUE INDEX custom_ix ON jobs(status)")
 
 
-def test_different_expression_definitions_never_compare_equal():
-    lower = _signature("CREATE INDEX custom_ix ON jobs(lower(type))")
-    upper = _signature("CREATE INDEX custom_ix ON jobs(upper(type))")
-    concatenated = _signature("CREATE INDEX custom_ix ON jobs(type || 'x')")
-    assert lower[4] == "lower(type)" and upper[4] == "upper(type)"
-    assert len({lower, upper, concatenated}) == 3  # not collapsed to a shared placeholder
-    assert lower == _signature("CREATE INDEX custom_ix ON jobs( lower( type ) )")
+@pytest.mark.parametrize("ddl", [
+    "CREATE UNIQUE INDEX custom_ix ON jobs(type) WHERE status - -1 > 0",
+    "CREATE UNIQUE INDEX custom_ix ON jobs(type) WHERE status--1 > 0",
+    "CREATE INDEX custom_ix ON jobs(type) WHERE status = 'running'",
+], ids=["minus-minus", "comment", "plain-predicate"])
+def test_a_partial_index_can_never_produce_a_signature(ddl):
+    with pytest.raises(M0005.LegacyAttributionError, match="partial index"):
+        _signature(ddl)
+
+
+@pytest.mark.parametrize("ddl", [
+    "CREATE INDEX custom_ix ON jobs(lower(type))",
+    "CREATE INDEX custom_ix ON jobs(upper(type))",
+    "CREATE UNIQUE INDEX custom_ix ON jobs(type || 'x')",
+], ids=["lower", "upper", "concat"])
+def test_an_expression_index_can_never_produce_a_signature(ddl):
+    # Expressions are rejected outright, so two different expressions can never compare as equivalent.
+    with pytest.raises(M0005.LegacyAttributionError, match="expression"):
+        _signature(ddl)
 
 
 # --------------------------------------------------------------------------- 0005 migrations
 
-def _at_0004_with_jobs(path: Path, *ddl: str) -> None:
+def _at_0004(path: Path, *ddl: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     command.upgrade(alembic_config(path), "0004")
     connection = sqlite3.connect(path)
+    connection.execute("PRAGMA foreign_keys = ON")
+    seed_registry(connection)
     connection.execute("INSERT INTO jobs (id, type, status, retry_policy, created_at, project_id) "
                        "VALUES ('job-1', 'demo.no_retry', 'failed', 'fail', ?, 'legacy')", (NOW,))
+    insert_usage(connection, usage_id="u1", idempotency_key="u1", project_id="legacy", job_id="job-1",
+                 purpose="script_draft")
     for statement in ddl:
         connection.execute(statement)
     connection.commit()
     connection.close()
 
 
-def test_a_predicate_changed_by_the_rebuild_is_rolled_back(layout, monkeypatch):
+@pytest.fixture
+def no_rebuild(monkeypatch):
+    """Arm to fail the test if a batch rebuild (or any batch operation) is started."""
     import alembic.op
 
+    started: list[str] = []
+
+    def refuse(table, *_args, **_kwargs):
+        started.append(table)
+        raise AssertionError(f"a batch rebuild of {table} was started; the preflight must refuse first")
+
+    def arm() -> list[str]:  # called after the 0004 setup, which itself uses batch mode
+        monkeypatch.setattr(alembic.op, "batch_alter_table", refuse)
+        return started
+
+    return arm
+
+
+@pytest.mark.parametrize(("table", "name", "ddl"), [
+    ("jobs", "custom_math", "CREATE UNIQUE INDEX custom_math ON jobs(type) WHERE status - -1 > 0"),
+    ("jobs", "custom_comment", "CREATE UNIQUE INDEX custom_comment ON jobs(type) WHERE status--1 > 0"),
+    ("ai_usage", "custom_usage_partial",
+     "CREATE UNIQUE INDEX custom_usage_partial ON ai_usage(purpose) WHERE outcome = 'started'"),
+], ids=["jobs-minus-minus", "jobs-comment", "ai_usage-partial"])
+def test_0005_refuses_partial_indexes_before_any_change(layout, no_rebuild, table, name, ddl):
     path = layout.database_path
-    _at_0004_with_jobs(path, "CREATE UNIQUE INDEX custom_partial ON jobs(type) WHERE status='running'")
-    master, jobs = _master(path), _rows(path, "jobs")
-    real_batch = alembic.op.batch_alter_table
+    _at_0004(path, ddl)
+    started = no_rebuild()
+    master, jobs, usage = _master(path), _rows(path, "jobs"), _rows(path, "ai_usage")
+    index_sql = next(row[3] for row in master if row[1] == name)
 
-    @contextmanager
-    def predicate_changing_batch(table, **kwargs):  # simulate a rebuild that alters the predicate
-        with real_batch(table, **kwargs) as batch:
-            yield batch
-        if table == "jobs":
-            bind = alembic.op.get_bind()
-            bind.exec_driver_sql("DROP INDEX custom_partial")
-            bind.exec_driver_sql("CREATE UNIQUE INDEX custom_partial ON jobs(type) WHERE status='failed'")
-
-    monkeypatch.setattr(alembic.op, "batch_alter_table", predicate_changing_batch)
-    with pytest.raises(RuntimeError, match=r"jobs: index definition\(s\) \['custom_partial'\]"):
+    with pytest.raises(RuntimeError, match=rf"partial index '{name}' is attached to {table}.*unsupported by "
+                                           r"migration 0005.*No change was made"):
         command.upgrade(alembic_config(path), "head")
 
+    assert started == []  # the preflight refused before any batch operation
     assert current_revision(path) == "0004"
-    assert _master(path) == master  # original predicate status='running' kept
-    assert _rows(path, "jobs") == jobs
+    after = _master(path)
+    assert after == master
+    assert not [row for row in after if row[1] == "projects"]
+    assert next(row[3] for row in after if row[1] == name) == index_sql  # byte-identical
+    assert _rows(path, "jobs") == jobs and _rows(path, "ai_usage") == usage
 
 
 @pytest.mark.parametrize("ddl", [
@@ -165,20 +182,16 @@ def test_a_predicate_changed_by_the_rebuild_is_rolled_back(layout, monkeypatch):
     "CREATE UNIQUE INDEX custom_expr ON jobs(lower(id))",
     "CREATE INDEX custom_expr ON ai_usage(purpose || 'x')",
 ], ids=["jobs", "jobs-unique", "ai_usage"])
-def test_0005_refuses_expression_indexes_before_any_change(layout, monkeypatch, ddl):
-    import alembic.op
-
+def test_0005_refuses_expression_indexes_before_any_change(layout, no_rebuild, ddl):
     path = layout.database_path
-    _at_0004_with_jobs(path, ddl)
+    _at_0004(path, ddl)
+    started = no_rebuild()
     master, jobs = _master(path), _rows(path, "jobs")
 
-    def no_rebuild(*_args, **_kwargs):
-        raise AssertionError("the preflight must refuse before any table rebuild")
-
-    monkeypatch.setattr(alembic.op, "batch_alter_table", no_rebuild)
     with pytest.raises(RuntimeError, match="expression index 'custom_expr'.*No change was made"):
         command.upgrade(alembic_config(path), "head")
 
+    assert started == []
     assert current_revision(path) == "0004"
     assert _master(path) == master and _rows(path, "jobs") == jobs
 
@@ -187,7 +200,7 @@ def test_0005_fails_closed_when_index_metadata_cannot_be_read(layout, monkeypatc
     from sqlalchemy.engine import Connection
 
     path = layout.database_path
-    _at_0004_with_jobs(path)
+    _at_0004(path)
     master = _master(path)
     real = Connection.exec_driver_sql
 

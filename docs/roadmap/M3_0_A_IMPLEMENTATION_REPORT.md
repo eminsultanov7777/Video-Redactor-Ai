@@ -173,12 +173,13 @@ Not accepted yet: this change awaits Codex's independent review.
   rebuild fails verification and rolls back the whole revision, naming the index.
 * **0006 (P3):** the application index `ix_projects_status_created_at` is accepted only with plain key columns
   (ascending, BINARY collation). A same-named index with COLLATE or DESC is refused before any change.
-* **Still supported:** custom indexes the rebuild reproduces exactly (plain UNIQUE, partial UNIQUE) are kept
-  and remain enforced.
+* **Still supported:** custom plain and full UNIQUE indexes the rebuild reproduces exactly are kept and
+  remain enforced. *(Superseded for partial indexes: they are now refused; see "Partial indexes refused".)*
 * **Tests:** `test_projects_migration.py` adds 5 tests:
   * A unique NOCASE index and a DESC index, each on `jobs` and on `ai_usage`, stop the upgrade at `0004` with
     `sqlite_master` and data byte-identical and a verified backup (4 tests).
-  * Plain and partial UNIQUE custom indexes are kept and still enforced (1 test).
+  * Plain UNIQUE custom indexes are kept and still enforced (1 test). *(Its partial-index part was removed
+    when partial indexes became unsupported.)*
 * `test_project_public_ids.py` adds a test that a modified application index stops 0006 at `0005`.
 * **Results:** focused tests 42 passed. `scripts/check.ps1`: all checks passed. Backend 895 passed,
   21 skipped; API contract current; frontend typecheck and lint passed; frontend 58 passed. The opt-in
@@ -190,7 +191,8 @@ Not accepted yet: this change awaits Codex's independent review.
 
 ## Final migration fixes (audit of `d697c83`)
 
-Not accepted yet: this change awaits Codex's independent review.
+*Superseded in part:* the partial-predicate parser and normalisation described below were removed by
+"Partial indexes refused", because normalising SQL text was itself unsafe.
 
 * **P2: partial-index predicates (0005).**
   * Cause: the `_where_clause` regex in `0005_projects.py` contained literal ASCII backspace bytes (0x08)
@@ -213,8 +215,8 @@ Not accepted yet: this change awaits Codex's independent review.
   text, so different expressions never compare equal. Unreadable index metadata fails closed.
 * **P3: independent UNIQUE enforcement.** `custom_unique (type, id)` was replaced by
   `custom_unique_type (type)`. A distinct job ID with a duplicate type is rejected after the upgrade, and the
-  same insert succeeds once that index is dropped, which proves the index is the cause. The partial UNIQUE
-  index has its own test: allowed outside the predicate, rejected inside it.
+  same insert succeeds once that index is dropped, which proves the index is the cause. *(The separate
+  partial UNIQUE test was later replaced by refusal tests.)*
 * **Tests:** `tests/test_migration_index_signatures.py` (24 tests):
   * The migration sources contain no control characters.
   * `_where_clause` extraction and normalisation, including literals containing `WHERE` and quoted names
@@ -238,6 +240,75 @@ Not accepted yet: this change awaits Codex's independent review.
     * The second run passed every step: backend 920 passed, 21 skipped; API contract current; frontend
       typecheck and lint passed; frontend 58 passed.
   * The opt-in Windows tests were not run. G1 remains OPEN / NOT VERIFIED.
+
+## Partial indexes refused (audit of `be4c53c`)
+
+Not accepted yet: this change awaits Codex's independent review.
+
+* **Finding (P2):** `_normalise_sql()` dropped whitespace around punctuation. It mapped `status - -1 > 0`
+  and `status--1 > 0` to the same text, but SQLite reads the second `--` as a line comment, so a rebuild
+  could silently replace one predicate with the other and weaken a UNIQUE partial index. The same
+  normalisation could merge other tokens and operators.
+* **Policy change, not another normalisation patch:**
+  * Migration 0005 no longer supports partial indexes on `jobs` or `ai_usage`; the application defines none.
+  * `_preflight_indexes()` reads `PRAGMA index_list`/`index_xinfo` for both tables inside `_preflight()`,
+    before `_snapshot()`, table creation or any batch rebuild. It refuses with a `LegacyAttributionError`
+    naming the table and index for any index with `partial != 0` ("partial indexes on jobs and ai_usage are
+    unsupported by migration 0005") and for any expression index. Unreadable metadata also refuses.
+* **Parser removed:** `_split_index_sql`, `_normalise_sql` and `_where_clause` are gone, and index SQL text
+  is no longer read or compared.
+  * `IndexSignature` is now `(name, unique, key parts)`, where each key part is (column, descending,
+    collation).
+  * `_index_signature()` raises for a partial index, an expression column or missing key columns, so no
+    code path can accept an unsupported index by comparing strings.
+  * Supported plain and full UNIQUE indexes are still compared by name, UNIQUE, columns, sort order and
+    collation across the rebuild.
+* **Tests:** `tests/test_migration_index_signatures.py` was rewritten: 21 tests, of which 17 cover 0005 and 4 are
+  the unchanged 0006 primary-key tests.
+  * The actual `alembic upgrade` refuses each of these at revision 0004 during preflight:
+    * `CREATE UNIQUE INDEX custom_math ON jobs(type) WHERE status - -1 > 0`;
+    * `CREATE UNIQUE INDEX custom_comment ON jobs(type) WHERE status--1 > 0`;
+    * a partial UNIQUE index on `ai_usage`.
+  * For each refusal: no batch operation started (a guard fails the test if one does), `projects` was not
+    created, the index SQL is byte-identical, `sqlite_master` and all job and AI usage rows are unchanged,
+    and the revision stays `0004`.
+  * Expression indexes are refused before any batch operation, and metadata failure refuses.
+  * Partial and expression indexes can never produce a signature.
+  * The signature records exactly name, UNIQUE, columns, sort order and collation, and COLLATE, DESC,
+    UNIQUE and column changes alter it.
+  * No predicate parser or normalisation remains, and the migration sources contain no control characters.
+* **`tests/test_projects_migration.py`:** the test claiming custom partial UNIQUE indexes survive was removed.
+  `custom_unique_type (type)` still survives and stays independently enforced.
+* **Commands and results:**
+  * Focused: `uv run --frozen --extra dev pytest -q -p no:cacheprovider` over the index, migration,
+    public-ID, projects, jobs, AI management, gateway, baseline and release tests: 188 passed.
+  * Full backend: `uv run --frozen --extra dev pytest -q -p no:cacheprovider`: 916 passed, 21 skipped.
+  * `scripts/check.ps1`, first run: FAILED with 915 passed, 1 failed, 21 skipped. The failing test was
+    `tests/test_job_cancellation.py::test_worker_shutdown_waits_for_the_thread_then_hands_the_job_back`;
+    the API contract, typecheck, lint and frontend 58 passed. Investigated: a pre-existing M1 race in
+    `JobRunner`.
+    * `_keep_lease` (`app/jobs/runtime.py:503-507`) checks `handler.done()` and then starts a heartbeat
+      write in a thread.
+    * If the handler finishes at that moment, the shutdown path's `release_lease` (`:461-462`) runs
+      concurrently.
+    * `keeper.cancel()` cannot interrupt the in-flight heartbeat thread, so a heartbeat committing after
+      the hand-back re-extends the lease. The observed lease was about 2 s ahead, which is the test's
+      `lease_seconds=2`.
+    * Impact: a gracefully stopped job is recovered only when that lease expires (at most one lease
+      period), not at once. No data changes.
+    * The test passed 5 of 5 in isolation. No M1 code changed on this branch, so this is left for a
+      separate M1 fix.
+  * `scripts/check.ps1`, second run: all checks passed. Backend 916 passed, 21 skipped; API contract
+    current; frontend typecheck and lint passed; frontend 58 passed.
+  * Earlier `disk I/O error` failures in the worker crash tests: each followed a forced
+    `taskkill /T /F` of a worker started through the venv `python.exe` launcher.
+    * The test helper `cleanup()` waits for the launcher process only, so the next read can race the
+      dying interpreter's release of its WAL `-shm` mapping.
+    * The harness already tolerates `OperationalError` in `interpreter_pid()` for this reason.
+    * This is the most likely mechanism, not proven with SQLite's extended error code. It is unrelated to
+      the migrations, and no disk I/O failure occurred in this round's runs.
+  * The opt-in Windows tests were not run. G1 remains OPEN / NOT VERIFIED, and credential cleanup stays
+    disabled by default.
 
 ## Not in M3.0-A
 
