@@ -209,6 +209,22 @@ blocked by the gates in `docs/roadmap/M2_RELEASE_CHECKLIST.md`.
 * **Backups.** Backups and restores do not include Credential Manager keys. After restoring onto another
   computer or Windows account, enter the keys again. A restore into a different folder is treated as a copy.
 
+## 5b. Projects (M3.0-A)
+
+Code: `backend/app/projects/`, `backend/app/api/projects.py`, migration `0005`. Branch `feature/m3-foundation`.
+
+* `projects` holds the name, status (`active`/`archived`), origin (`user`/`legacy_unresolved`), optional default
+  format and language, a `version` for optimistic concurrency, and timestamps. New IDs are UUIDs.
+* `jobs.project_id` and `ai_usage.project_id` are foreign keys to `projects` with `ON DELETE RESTRICT` (no
+  cascade). NULL means unassigned/system work. Job folders stay `projects/<project_id or _jobs>/<job id>/`.
+* API `/api/v1/projects`: create, list (cursor), detail (with job/usage counts), `PATCH` (rename, defaults;
+  `expected_version`, `409` when stale or archived), `archive`, `unarchive`. There is no delete route.
+* Migration 0005 gives every pre-existing non-NULL `project_id` a `legacy_unresolved` placeholder whose ID is
+  that exact value; it refuses to run if a value is not text or the database has foreign key violations, and it
+  verifies every row of `jobs` and `ai_usage` before committing. Migrations run in one transaction with foreign
+  keys off for table rebuilds and a full `foreign_key_check` before commit.
+* Not yet: archive does not block new jobs (no project-scoped job types exist yet), and there is no project UI.
+
 ## 6. Milestones
 
 | # | Milestone | Status |
@@ -216,7 +232,7 @@ blocked by the gates in `docs/roadmap/M2_RELEASE_CHECKLIST.md`.
 | M0 | Skeleton: layout, API + worker + SPA, SQLite baseline, local security, backup | done |
 | M1 | Job queue, worker lifecycle, job logs, Dashboard v0 | done |
 | M2 | AI Provider Manager, secrets, cost ledger | implemented on `feature/m2-ai-provider-gateway`; release blocked by open gates (see the M2 release checklist) |
-| M3 | Research Hub, Script Studio | planned |
+| M3 | Research Hub, Script Studio | in progress on `feature/m3-foundation` (M3.0-A projects) |
 | M4 | Asset library, Production Studio (FFmpeg, subtitles, handoff) | planned |
 | M5 | Review & Publishing (YouTube) | planned |
 | M6 | Analytics | planned |

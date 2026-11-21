@@ -59,6 +59,12 @@ def insert_usage(connection: sqlite3.Connection, *, usage_id: str = "attempt-1",
     connection.execute(f"INSERT INTO ai_usage ({columns}) VALUES ({placeholders})", tuple(fields.values()))
 
 
+def insert_project(connection: sqlite3.Connection, project_id: str) -> None:
+    connection.execute(
+        "INSERT INTO projects (id, name, status, origin, version, created_at, updated_at) "
+        "VALUES (?, 'Test project', 'active', 'user', 1, ?, ?)", (project_id, NOW, NOW))
+
+
 def seed_registry(connection: sqlite3.Connection) -> None:
     insert_provider(connection)
     insert_model(connection)
@@ -111,7 +117,7 @@ def test_ai_table_schema_is_exactly_four_new_tables(migrated_db):
     names = {row[0] for row in connection.execute("SELECT name FROM sqlite_master WHERE type='table'")}
     connection.close()
     assert {"ai_providers", "ai_models", "ai_defaults", "ai_usage"} <= names
-    assert not {"projects", "ai_events", "ai_queue"} & names
+    assert not {"ai_events", "ai_queue"} & names  # ``projects`` arrives with M3.0 (migration 0005)
 
 
 def test_provider_secret_reference_is_unique_opaque_uuid_hex_and_config_json_is_valid(migrated_db):
@@ -207,6 +213,7 @@ def test_singleton_default_foreign_key_and_usage_ledger_constraints(migrated_db)
             connection.execute("INSERT INTO ai_defaults VALUES (1, 'missing-model', ?)", (NOW,))
         connection.execute("DELETE FROM ai_defaults")
 
+        insert_project(connection, "future-project")
         insert_usage(connection, usage_id="unknown-cost", idempotency_key="idem-unknown", project_id="future-project")
         insert_usage(connection, usage_id="zero-cost", idempotency_key="idem-zero", input_tokens=0,
                      usage_source="provider_reported", cost_nano_units=0, currency="USD",
@@ -258,7 +265,7 @@ def test_singleton_default_foreign_key_and_usage_ledger_constraints(migrated_db)
         connection.close()
 
 
-def test_referenced_rows_are_restricted_and_usage_project_id_is_not_a_foreign_key(migrated_db):
+def test_referenced_rows_are_restricted_and_usage_project_id_is_a_restrictive_foreign_key(migrated_db):
     connection = connect_raw(migrated_db)
     try:
         insert_provider(connection)
@@ -267,6 +274,7 @@ def test_referenced_rows_are_restricted_and_usage_project_id_is_not_a_foreign_ke
             "INSERT INTO jobs (id, type, status, retry_policy, created_at) "
             "VALUES ('job-ref', 'demo.no_retry', 'queued', 'fail', ?)", (NOW,),
         )
+        insert_project(connection, "future-project")
         connection.commit()
         insert_usage(connection, usage_id="attempt-ref", idempotency_key="idem-ref", job_id="job-ref",
                      project_id="future-project")
@@ -277,6 +285,11 @@ def test_referenced_rows_are_restricted_and_usage_project_id_is_not_a_foreign_ke
             connection.execute("DELETE FROM ai_models WHERE id='gemini-fast'")
         with pytest.raises(sqlite3.IntegrityError):
             connection.execute("DELETE FROM ai_providers WHERE id='gemini'")
+        with pytest.raises(sqlite3.IntegrityError):
+            connection.execute("DELETE FROM projects WHERE id='future-project'")
+        with pytest.raises(sqlite3.IntegrityError, match="FOREIGN KEY"):
+            insert_usage(connection, usage_id="attempt-orphan", idempotency_key="idem-orphan",
+                         project_id="no-such-project")
         assert connection.execute("PRAGMA foreign_key_check").fetchall() == []
         assert connection.execute("SELECT project_id FROM ai_usage WHERE id='attempt-ref'").fetchone() == (
             "future-project",

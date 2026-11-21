@@ -69,6 +69,48 @@ class Setting(Base):
     __table_args__ = (CheckConstraint("json_valid(value_json)", name="value_json_valid"),)
 
 
+def _sql_values(values: tuple[str, ...]) -> str:
+    return ", ".join("'" + value.replace("'", "''") + "'" for value in values)
+
+
+#: Project lifecycle (M3.0). Archive is explicit and reversible; projects are never deleted.
+PROJECT_STATUSES = ("active", "archived")
+#: ``legacy_unresolved`` marks a placeholder created by migration 0005 for a ``project_id`` value that
+#: existed before the projects table; its ID is that exact legacy value. The origin never changes.
+PROJECT_ORIGINS = ("user", "legacy_unresolved")
+PROJECT_FORMATS = ("short", "long_form")
+
+
+class Project(Base):
+    """A content workspace that owns jobs and AI usage attribution. Never deleted (no delete path, RESTRICT FKs)."""
+
+    __tablename__ = "projects"
+    #: A UUID for new projects; the exact pre-existing value for ``legacy_unresolved`` placeholders.
+    id: Mapped[str] = mapped_column(String(40), primary_key=True)
+    name: Mapped[str] = mapped_column(String(200))
+    status: Mapped[str] = mapped_column(String(16))
+    origin: Mapped[str] = mapped_column(String(24))
+    default_format: Mapped[str | None] = mapped_column(String(16))
+    default_language: Mapped[str | None] = mapped_column(String(35))
+    #: Optimistic-concurrency counter; every change increments it.
+    version: Mapped[int] = mapped_column(Integer, server_default=text("1"))
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime)
+    updated_at: Mapped[datetime] = mapped_column(UTCDateTime)
+    archived_at: Mapped[datetime | None] = mapped_column(UTCDateTime)
+    __table_args__ = (
+        CheckConstraint("length(name) BETWEEN 1 AND 200", name="name_length"),
+        CheckConstraint(f"status IN ({_sql_values(PROJECT_STATUSES)})", name="status"),
+        CheckConstraint(f"origin IN ({_sql_values(PROJECT_ORIGINS)})", name="origin"),
+        CheckConstraint(
+            f"default_format IS NULL OR default_format IN ({_sql_values(PROJECT_FORMATS)})",
+            name="default_format",
+        ),
+        CheckConstraint("version >= 1", name="version_positive"),
+        CheckConstraint("(status = 'archived') = (archived_at IS NOT NULL)", name="archived_at_consistency"),
+        Index(None, "status", "created_at"),
+    )
+
+
 WORKER_STATUSES = ("running", "stopped")
 
 
@@ -95,8 +137,8 @@ class Job(Base):
     #: Compare-and-set counter; every status change increments it.
     version: Mapped[int] = mapped_column(Integer, server_default=text("0"))
     priority: Mapped[int] = mapped_column(Integer, server_default=text("100"))
-    #: Owning project (foreign key added with the projects table in M3).
-    project_id: Mapped[str | None] = mapped_column(String(40))
+    #: Owning project; NULL is unassigned/system work. RESTRICT: a referenced project cannot be deleted.
+    project_id: Mapped[str | None] = mapped_column(ForeignKey("projects.id", ondelete="RESTRICT"))
     payload_json: Mapped[str] = mapped_column(Text, server_default=text("'{}'"))
     result_json: Mapped[str | None] = mapped_column(Text)
     retry_policy: Mapped[str] = mapped_column(String(16))
@@ -126,6 +168,7 @@ class Job(Base):
                         name="running_has_lease"),
         Index(None, "status", "priority", "created_at"),
         Index(None, "created_at"),
+        Index(None, "project_id", "created_at"),
     )
 
 
@@ -174,10 +217,6 @@ AI_COST_SOURCES = ("configured_price", "provider_reported", "unavailable")
 #: The only purpose whose ledger rows may omit a model: a provider connectivity probe that
 #: authenticates without generation (M2 Batch 6).
 AI_MODEL_LESS_PURPOSE = "provider_test"
-
-
-def _sql_values(values: tuple[str, ...]) -> str:
-    return ", ".join("'" + value.replace("'", "''") + "'" for value in values)
 
 
 _CURRENCY_CHECK = "{column} IS NULL OR {column} GLOB '[A-Z][A-Z][A-Z]'"
@@ -315,7 +354,7 @@ class AIUsage(Base):
     price_effective_at: Mapped[datetime | None] = mapped_column(UTCDateTime)
     price_source: Mapped[str | None] = mapped_column(String(128))
     job_id: Mapped[str | None] = mapped_column(ForeignKey("jobs.id"))
-    project_id: Mapped[str | None] = mapped_column(String(40))
+    project_id: Mapped[str | None] = mapped_column(ForeignKey("projects.id", ondelete="RESTRICT"))
     purpose: Mapped[str] = mapped_column(String(64))
     gateway_request_id: Mapped[str] = mapped_column(String(64))
 

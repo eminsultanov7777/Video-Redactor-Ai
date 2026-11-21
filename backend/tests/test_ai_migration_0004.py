@@ -10,7 +10,7 @@ from alembic import command
 from app import cli
 from app.db.backup import verify_backup
 from app.db.engine import connect_raw
-from app.db.schema import alembic_config, current_revision, ensure_database
+from app.db.schema import alembic_config, current_revision, ensure_database, head_revision
 from tests.test_ai_schema import NOW, insert_usage, seed_registry
 
 
@@ -40,7 +40,7 @@ def test_upgrade_from_0003_preserves_usage_rows_indexes_and_writes_a_backup(layo
     connection.close()
 
     assert cli.main(["db", "upgrade"]) == 0
-    assert current_revision(path) == "0004"
+    assert current_revision(path) == head_revision()
     (backup,) = layout.folder("backups").glob("*.sqlite")
     assert verify_backup(backup).revision == "0003"
 
@@ -95,7 +95,7 @@ def test_downgrade_refuses_while_model_less_rows_exist_and_succeeds_without_them
 
     with pytest.raises(RuntimeError, match="model-less provider_test"):
         command.downgrade(alembic_config(path), "0003")
-    assert current_revision(path) == "0004"
+    assert current_revision(path) == head_revision()
 
     connection = connect_raw(path)
     assert len(_usage_rows(connection)) == 2  # nothing was deleted
@@ -110,4 +110,4 @@ def test_downgrade_refuses_while_model_less_rows_exist_and_succeeds_without_them
     assert [row[0] for row in connection.execute("SELECT id FROM ai_usage")] == ["gen-1"]
     connection.close()
     command.upgrade(alembic_config(path), "head")
-    assert current_revision(path) == "0004"
+    assert current_revision(path) == head_revision()

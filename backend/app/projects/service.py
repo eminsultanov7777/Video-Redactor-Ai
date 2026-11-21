@@ -1,0 +1,206 @@
+"""Project lifecycle: create, list, detail, edit (rename and defaults), archive and unarchive.
+
+There is deliberately no delete operation. Jobs and AI usage reference projects
+with ``ON DELETE RESTRICT`` foreign keys, and archive is the only way to retire a
+project; it is explicit, reversible and removes nothing.
+
+Every change is a compare-and-set on ``version`` inside one short ``BEGIN
+IMMEDIATE`` transaction, so a stale edit is refused instead of overwriting a
+newer one. Archived projects are read-only until they are unarchived.
+"""
+
+from __future__ import annotations
+
+import uuid
+from collections.abc import Callable
+from dataclasses import dataclass
+from datetime import datetime
+from enum import Enum
+
+from sqlalchemy import and_, func, or_, select, update
+
+from app.db.engine import Database
+from app.db.models import AIUsage, Job, Project, utc_now
+
+
+class ProjectStatus(str, Enum):
+    ACTIVE = "active"
+    ARCHIVED = "archived"
+
+
+class ProjectOrigin(str, Enum):
+    USER = "user"
+    LEGACY_UNRESOLVED = "legacy_unresolved"
+
+
+class ProjectFormat(str, Enum):
+    SHORT = "short"
+    LONG_FORM = "long_form"
+
+
+class ProjectNotFoundError(LookupError):
+    """No project has this ID."""
+
+
+class ProjectConflictError(RuntimeError):
+    """The change is not allowed in the project's current state (stale version, archived, ...)."""
+
+
+#: ``None`` means "leave unchanged"; :data:`CLEAR` sets an optional field to NULL.
+class _Clear:
+    def __repr__(self) -> str:
+        return "CLEAR"
+
+
+CLEAR = _Clear()
+
+
+@dataclass(frozen=True)
+class ProjectView:
+    id: str
+    name: str
+    status: ProjectStatus
+    origin: ProjectOrigin
+    default_format: ProjectFormat | None
+    default_language: str | None
+    version: int
+    created_at: datetime
+    updated_at: datetime
+    archived_at: datetime | None
+
+
+@dataclass(frozen=True)
+class ProjectDetail(ProjectView):
+    job_count: int
+    ai_usage_count: int
+
+
+@dataclass(frozen=True)
+class ProjectPage:
+    projects: list[ProjectView]
+    #: ``(created_at, id)`` of the last project when more remain, else ``None``.
+    next_after: tuple[datetime, str] | None
+
+
+def _view(row: Project) -> ProjectView:
+    return ProjectView(
+        id=row.id, name=row.name, status=ProjectStatus(row.status), origin=ProjectOrigin(row.origin),
+        default_format=ProjectFormat(row.default_format) if row.default_format else None,
+        default_language=row.default_language, version=row.version, created_at=row.created_at,
+        updated_at=row.updated_at, archived_at=row.archived_at,
+    )
+
+
+def new_project_id() -> str:
+    return str(uuid.uuid4())
+
+
+class ProjectService:
+    def __init__(self, database: Database, *, clock: Callable[[], datetime] = utc_now,
+                 id_factory: Callable[[], str] = new_project_id) -> None:
+        self.database = database
+        self.clock = clock
+        self.id_factory = id_factory
+
+    # ------------------------------------------------------------------ reads
+
+    def list(self, *, status: ProjectStatus | None = None, limit: int = 50,
+             after: tuple[datetime, str] | None = None) -> ProjectPage:
+        """Newest first, paged by the composite ``(created_at, id)`` key so no project is skipped or repeated."""
+        if not 1 <= limit <= 200:
+            raise ValueError("limit must be between 1 and 200")
+        query = select(Project).order_by(Project.created_at.desc(), Project.id.desc()).limit(limit + 1)
+        if status is not None:
+            query = query.where(Project.status == status.value)
+        if after is not None:
+            created_at, project_id = after
+            query = query.where(or_(Project.created_at < created_at,
+                                    and_(Project.created_at == created_at, Project.id < project_id)))
+        with self.database.read() as session:
+            rows = list(session.scalars(query))
+        more = len(rows) > limit
+        rows = rows[:limit]
+        return ProjectPage(
+            projects=[_view(row) for row in rows],
+            next_after=(rows[-1].created_at, rows[-1].id) if more else None,
+        )
+
+    def get(self, project_id: str) -> ProjectDetail:
+        with self.database.read() as session:
+            row = session.get(Project, project_id)
+            if row is None:
+                raise ProjectNotFoundError(project_id)
+            jobs = session.scalar(select(func.count()).select_from(Job).where(Job.project_id == project_id))
+            usage = session.scalar(
+                select(func.count()).select_from(AIUsage).where(AIUsage.project_id == project_id))
+        return ProjectDetail(**vars(_view(row)), job_count=jobs or 0, ai_usage_count=usage or 0)
+
+    # ------------------------------------------------------------------ writes
+
+    def create(self, *, name: str, default_format: ProjectFormat | None = None,
+               default_language: str | None = None) -> ProjectView:
+        now = self.clock()
+        row = Project(
+            id=self.id_factory(), name=name, status=ProjectStatus.ACTIVE.value, origin=ProjectOrigin.USER.value,
+            default_format=default_format.value if default_format else None, default_language=default_language,
+            version=1, created_at=now, updated_at=now, archived_at=None,
+        )
+        with self.database.write() as session:
+            session.add(row)
+        return _view(row)
+
+    def update(self, project_id: str, *, expected_version: int, name: str | None = None,
+               default_format: ProjectFormat | _Clear | None = None,
+               default_language: str | _Clear | None = None) -> ProjectView:
+        """Rename or change defaults. Refused for archived projects and stale versions."""
+        values: dict[str, object] = {}
+        if name is not None:
+            values["name"] = name
+        if default_format is not None:
+            values["default_format"] = None if default_format is CLEAR else default_format.value  # type: ignore[union-attr]
+        if default_language is not None:
+            values["default_language"] = None if default_language is CLEAR else default_language
+        if not values:
+            raise ValueError("nothing to change")
+        return self._compare_and_set(project_id, expected_version, values,
+                                     require=ProjectStatus.ACTIVE, verb="edited")
+
+    def archive(self, project_id: str, *, expected_version: int) -> ProjectView:
+        """Retire a project. Nothing is deleted; jobs, usage and files keep their attribution."""
+        return self._compare_and_set(
+            project_id, expected_version, {"status": ProjectStatus.ARCHIVED.value, "archived_at": self.clock()},
+            require=ProjectStatus.ACTIVE, verb="archived")
+
+    def unarchive(self, project_id: str, *, expected_version: int) -> ProjectView:
+        return self._compare_and_set(
+            project_id, expected_version, {"status": ProjectStatus.ACTIVE.value, "archived_at": None},
+            require=ProjectStatus.ARCHIVED, verb="unarchived")
+
+    def _compare_and_set(self, project_id: str, expected_version: int, values: dict[str, object], *,
+                         require: ProjectStatus, verb: str) -> ProjectView:
+        with self.database.write() as session:
+            row = session.get(Project, project_id)
+            if row is None:
+                raise ProjectNotFoundError(project_id)
+            if row.version != expected_version:
+                raise ProjectConflictError(
+                    f"project changed since it was read (version {row.version}, expected {expected_version})")
+            if row.status != require.value:
+                raise ProjectConflictError(f"a project that is {row.status} cannot be {verb}")
+            result = session.execute(
+                update(Project)
+                .where(Project.id == project_id, Project.version == expected_version,
+                       Project.status == require.value)
+                .values(**values, version=Project.version + 1, updated_at=self.clock())
+                .execution_options(synchronize_session=False)
+            )
+            if result.rowcount != 1:  # pragma: no cover - BEGIN IMMEDIATE makes this unreachable
+                raise ProjectConflictError("project changed concurrently")
+            session.expire(row)
+            return _view(session.get(Project, project_id))  # type: ignore[arg-type]
+
+
+__all__ = [
+    "CLEAR", "ProjectConflictError", "ProjectDetail", "ProjectFormat", "ProjectNotFoundError", "ProjectOrigin",
+    "ProjectPage", "ProjectService", "ProjectStatus", "ProjectView", "new_project_id",
+]

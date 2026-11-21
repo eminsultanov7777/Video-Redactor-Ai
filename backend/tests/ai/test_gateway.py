@@ -22,12 +22,13 @@ from app.ai.contracts import (
     UsageSource,
 )
 from app.ai.errors import ProviderError, ProviderErrorCategory
+from app.ai.gateway import GatewayAccountingError
 from app.ai.pricing import CostOverflowError, calculate_cost_nano_units
 from app.ai.secrets import SecretReference
 from app.ai.service import create_ai_runtime
 from app.config import Settings
 from app.db.engine import Database
-from app.db.models import AIModel, AIProvider, AIUsage, Job
+from app.db.models import AIModel, AIProvider, AIUsage, Job, Project
 from app.db.schema import ensure_database
 from app.jobs.catalog import HandlerRegistry, JobType
 from app.jobs.queue import JobQueue
@@ -155,6 +156,9 @@ async def test_success_calls_one_adapter_and_records_fixed_point_cost_without_co
     adapter = FakeAdapter()
     gateway = build_gateway(database, adapter, secret_store)
     with database.write() as session:
+        # Usage attribution references a real project (restrictive foreign key since M3.0-A).
+        session.add(Project(id="future-project", name="Attributed", status="active", origin="user", version=1,
+                            created_at=NOW, updated_at=NOW))
         session.add(Job(
             id="job-existing-reference", type="test.ai", status="queued", retry_policy="fail", created_at=NOW,
         ))
@@ -451,3 +455,18 @@ async def test_worker_job_context_receives_the_shared_gateway(database, layout):
     finally:
         stop.set()
         await asyncio.wait_for(task, timeout=5)
+
+
+@pytest.mark.asyncio
+async def test_attribution_to_an_unknown_project_fails_closed_before_any_provider_call(database, secret_store):
+    reference = seed_provider_model(database)
+    assert reference is not None
+    secret_store.put(reference, SecretStr(API_KEY_CANARY))
+    adapter = FakeAdapter()
+    gateway = build_gateway(database, adapter, secret_store)
+    request_attribution = attribution().model_copy(update={"project_id": "no-such-project"})
+    with pytest.raises(GatewayAccountingError) as caught:
+        await gateway.generate(generation_request(), attribution=request_attribution, timeout_seconds=15)
+    assert adapter.calls == []  # the ledger refused the attempt, so no request was sent
+    assert usage_rows(database) == []
+    assert "no-such-project" not in str(caught.value)
