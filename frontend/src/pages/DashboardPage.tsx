@@ -8,7 +8,7 @@ export function DashboardPage() {
   const dashboard = useDashboard();
   const data = dashboard.data;
 
-  const apiLabel = health.isError ? "API unreachable" : health.data ? `API online · v${health.data.version}` : "Checking API…";
+  const apiLabel = health.isError ? "API unreachable" : health.data ? `API ok · v${health.data.version}` : "Checking API…";
   const apiOk = health.isError ? false : health.data ? health.data.status === "ok" : undefined;
   const workerLabel = dashboard.isError
     ? "Worker status unavailable"
