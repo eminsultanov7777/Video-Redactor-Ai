@@ -22,6 +22,13 @@ export type AiUsage = components["schemas"]["UsageOut"];
 export type AiUsageList = components["schemas"]["UsageListOut"];
 export type AiUsageSummary = components["schemas"]["UsageSummaryOut"];
 export type AiUsageGroup = components["schemas"]["UsageGroupOut"];
+export type Project = components["schemas"]["ProjectOut"];
+export type ProjectDetail = components["schemas"]["ProjectDetailOut"];
+export type ProjectList = components["schemas"]["ProjectListOut"];
+export type ProjectStatus = Project["status"];
+export type ProjectCreateInput = components["schemas"]["ProjectCreateIn"];
+export type ProjectUpdateInput = components["schemas"]["ProjectUpdateIn"];
+export type ProjectVersionInput = components["schemas"]["ProjectVersionIn"];
 export type AiUsageQuery = NonNullable<operations["list_usage_api_v1_ai_usage_get"]["parameters"]["query"]>;
 export type AiUsageOutcome = NonNullable<AiUsageQuery["outcome"]>;
 
@@ -92,6 +99,11 @@ export function apiPost<T>(path: string, body: unknown = {}): Promise<T> {
 /** PUT JSON with the studio token. */
 export function apiPut<T>(path: string, body: unknown): Promise<T> {
   return request<T>(path, { method: "PUT", body: JSON.stringify(body) }, true);
+}
+
+/** PATCH JSON with the studio token. */
+export function apiPatch<T>(path: string, body: unknown): Promise<T> {
+  return request<T>(path, { method: "PATCH", body: JSON.stringify(body) }, true);
 }
 
 /** DELETE with the studio token; sends an empty JSON body because every write must be application/json. */

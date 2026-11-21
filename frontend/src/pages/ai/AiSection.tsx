@@ -9,8 +9,14 @@ const TABS = [
 /** AI Provider Manager: providers and keys, the curated model catalog, and the usage ledger. */
 export function AiSection() {
   return (
-    <section>
-      <h1>AI Provider Manager</h1>
+    <section className="ai-section">
+      <div className="page-heading ai-page-heading">
+        <div>
+          <p className="eyebrow">Model operations</p>
+          <h1>AI Provider Manager</h1>
+          <p className="page-subtitle">Manage provider access, model readiness and the recorded usage ledger for this local studio.</p>
+        </div>
+      </div>
       <nav className="tabs" aria-label="AI Provider Manager sections">
         {TABS.map((tab) => (
           <NavLink key={tab.to} to={tab.to} end={tab.end}>

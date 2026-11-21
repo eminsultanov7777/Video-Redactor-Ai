@@ -160,10 +160,10 @@ export function ModelsPage() {
   const byId = new Map(providers.data.map((provider) => [provider.id, provider]));
 
   return (
-    <div>
+    <div className="ai-page">
       <DefaultModelCard models={models.data} />
-      <h2>Curated models</h2>
-      <p className="muted">
+      <div className="section-heading"><h2>Curated models</h2><span className="section-caption">Maintained catalog · no automatic refresh</span></div>
+      <p className="muted ai-explanation">
         A maintained list of verified models. Models are registered with unknown availability when their provider
         is enabled. &quot;Check availability&quot; asks the provider&apos;s model metadata once, without generating
         text, and never runs on its own. &quot;Listed by provider metadata&quot; means the metadata lists the model
