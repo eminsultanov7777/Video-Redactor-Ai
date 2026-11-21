@@ -171,6 +171,12 @@ def expect_locked(callable_, *args):
 NS = "aaaaaaaabbbbbbbbccccccccdddddddd"
 
 
+
+@pytest.fixture(autouse=True)
+def credential_cleanup_enabled(monkeypatch):
+    """These tests exercise cleanup, which is disabled by default until its release gate passes."""
+    monkeypatch.setenv("STUDIO_ENABLE_CREDENTIAL_CLEANUP", "1")
+
 # --------------------------------------------------------------------------- 1. standard upgrade
 
 def test_existing_standard_installation_keeps_namespace_and_keys_after_upgrade(

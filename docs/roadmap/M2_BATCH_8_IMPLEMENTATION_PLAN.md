@@ -1,6 +1,6 @@
 # M2 Batch 8 — Hardening and Release Gate: Implementation Plan
 
-**Status:** Plan only. Nothing in this document is implemented.
+**Status:** Implemented except 8.3 (evidence-gated) and the optional 8.7–8.9; see `M2_BATCH_8_IMPLEMENTATION_REPORT.md` and `M2_RELEASE_CHECKLIST.md`. The text below is the original plan.
 **Branch inspected:** `feature/m2-ai-provider-gateway` at `6ae8fb5f589f7dfa5091e446fff0ffa012b47580`
 (Batch 7 `b543e5e` plus the M3 blueprint docs commit). `origin/main` is `48d503a`.
 **Inputs read:** M2 specification; Batch 4, 5 (Gemini, OpenRouter), 6 and 7 reports; the M3 Architecture and

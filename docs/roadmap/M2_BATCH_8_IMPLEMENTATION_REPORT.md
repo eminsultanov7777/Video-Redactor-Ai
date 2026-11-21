@@ -1,7 +1,7 @@
 # M2 Batch 8 — Implementation Report
 
 Batch 8 is implemented in sub-batches (see `M2_BATCH_8_IMPLEMENTATION_PLAN.md`). This report gains one
-section per sub-batch. **M2 is not released:** 8.6 is still open, and 8.3 is evidence-gated.
+section per sub-batch. **M2 is not released:** release gates G1 (cross-session lock evidence) and G2 (independent audit) are open, and 8.3 is evidence-gated.
 
 | Sub-batch | Status | Commit |
 |---|---|---|
@@ -10,7 +10,7 @@ section per sub-batch. **M2 is not released:** 8.6 is still open, and 8.3 is evi
 | 8.3 OpenRouter availability | Resolved as a documented limitation; no check implemented | `57a11b95fe4c70d5641bfeb1e13b910a84c6b1ec` |
 | 8.4 Credential cleanup | Done; namespace hardening and canonical installation ownership added; awaiting independent audit | `2ff07c2`, `2b0f57b`, ownership in the commit that adds that section |
 | 8.5 Frontend | Done; awaiting independent audit | the commit that adds the 8.5 section |
-| 8.6 Release gate | Not started | — |
+| 8.6 Release hardening | Done except release gates G1 (cross-session evidence) and G2 (audit) — see `M2_RELEASE_CHECKLIST.md` | the commit that adds the 8.6 section |
 
 ## 8.1 — Provider-test cancellation race
 
@@ -1052,3 +1052,64 @@ ownership code is unchanged):
 
 Cross-session verification is still pending the manual run in two real logon sessions (instructions in the
 harness docstring).
+
+## 8.6 — Release hardening
+
+**Starting commit:** `880253d446dd845990646985c34447375aa70728`. No migration. **M2 is not released.** See
+`M2_RELEASE_CHECKLIST.md`: gate G1 (two-session evidence for the ownership lock) and gate G2 (independent
+audit) are open.
+
+### Safe release option
+
+* `Settings.enable_credential_cleanup` (`STUDIO_ENABLE_CREDENTIAL_CLEANUP`) defaults to `false`.
+* When it is false:
+  * `ai.credential_cleanup` is not registered, so the worker cannot run it.
+  * `POST /api/v1/ai/credentials/cleanup` answers `409 credential cleanup is disabled in this release`.
+  * `CredentialReportOut.cleanup_enabled` tells the UI, which shows "Cleanup is disabled in this release"
+    and offers no control.
+* Ownership protections and every non-destructive AI function are unchanged.
+* The cleanup test modules enable the flag explicitly.
+
+### Verification added
+
+* **`backend/tests/test_m2_release.py`** (8 tests):
+  * Cleanup is disabled by default and can be enabled.
+  * An M1-era (0002) database upgrades to head through `db upgrade`, with a verified backup, its data kept,
+    exact model parity, and an ownership namespace created afterwards.
+  * head → 0002 → head keeps M1 data and the namespace row.
+  * **End-to-end mocked workflow** in the real JobRunner, with production-shaped ownership and a fake
+    Credential Manager: provider test, model check, default model, then a generation through the gateway.
+    It produces 3 ledger rows with NULL usage and cost where unknown, and the usage summary keeps unknown
+    costs out of the totals.
+  * **Leak scans** of all API responses, OpenAPI, log records, log files, the SQLite file and WAL/SHM, and a
+    verified backup, in UTF-8 and UTF-16LE. They look for the key, prompt and answer canaries, the
+    credential target prefix and the namespace (the namespace is checked outside SQLite, where it is
+    stored by design).
+  * **API contract:** every `/api/v1/ai` operation in OpenAPI (18) requires the token and a loopback
+    Host/Origin. AI validation errors omit input and are `no-store`. No generation route exists, and no
+    output schema has a secret field.
+* **`frontend/src/test/noBrowserStorage.test.ts`:** application sources use no `localStorage`,
+  `sessionStorage`, `indexedDB`, cookies or console output.
+* **Frontend:** a test for the disabled-cleanup panel.
+* **Opt-in Windows** (re-run): Credential Manager 2 passed; ownership registry and global mutex 5 passed;
+  1 skipped (the G1 evidence test).
+* **Production build:** `npm run build` succeeded, and the bundle contains none of the scanned patterns.
+
+### Documentation
+
+* `docs/ARCHITECTURE.md`: new §5 on the AI gateway and credentials. The milestone status says M2 is
+  implemented with its release blocked. The deferred list is now §7, and `AGENTS.md` and ADR-001 references
+  are updated to match.
+* `README.md`: M2 status and the cleanup setting.
+* `docs/DECISIONS.md`: ADR-004 (per-installation credential ownership).
+* The spec and plan status lines are updated.
+* `M2_RELEASE_CHECKLIST.md` is new.
+
+### Remaining release blockers
+
+* **G1:** no evidence from two real logon sessions. The harness and instructions are ready.
+* **G2:** independent audit of the work from `5be1dc1` onward.
+* **Browser check:** the UI has not been opened in a real browser against a running API and worker. This is
+  recommended before release.
+* **Accepted limitations** for the release notes: OpenRouter is not verifiable (8.3), and costs are unknown
+  without configured prices.

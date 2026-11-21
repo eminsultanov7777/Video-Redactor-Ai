@@ -10,7 +10,15 @@ Decisions: [docs/DECISIONS.md](docs/DECISIONS.md).
 Implemented so far: **M0** (API, worker, web shell, database, local security,
 verified backups) and **M1** (background job queue, worker lifecycle with
 restart handling and cancellation, job logs, Dashboard, job detail page).
-Research, AI, production and publishing features are not implemented yet.
+**M2** (AI Provider Manager: Gemini and OpenRouter adapters, keys in Windows
+Credential Manager with per-installation ownership, connection tests, model
+availability checks, usage and cost ledger) is implemented on the
+`feature/m2-ai-provider-gateway` branch and is not released yet; see
+`docs/roadmap/M2_RELEASE_CHECKLIST.md`. Research, production and publishing
+features are not implemented yet.
+
+Optional setting: `STUDIO_ENABLE_CREDENTIAL_CLEANUP=1` enables removing unused
+AI credentials (off by default until its release gate passes).
 
 ## Requirements
 

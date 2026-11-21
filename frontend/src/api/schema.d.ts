@@ -591,6 +591,11 @@ export interface components {
              * Format: date-time
              */
             checked_at: string;
+            /**
+             * Cleanup Enabled
+             * @description Whether explicit credential cleanup is enabled in this installation (STUDIO_ENABLE_CREDENTIAL_CLEANUP). Disabled by default until the cross-session ownership-lock verification has passed.
+             */
+            cleanup_enabled: boolean;
         };
         /** DashboardOut */
         DashboardOut: {

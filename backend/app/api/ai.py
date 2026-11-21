@@ -157,6 +157,9 @@ class CredentialReportOut(_Strict):
     unrecognized: int = Field(description=(
         "Credentials under this application's prefixes in an unexpected format. Reported, never deleted."))
     checked_at: datetime
+    cleanup_enabled: bool = Field(description=(
+        "Whether explicit credential cleanup is enabled in this installation (STUDIO_ENABLE_CREDENTIAL_CLEANUP). "
+        "Disabled by default until the cross-session ownership-lock verification has passed."))
 
 
 class CredentialCleanupIn(_Strict):
@@ -348,7 +351,12 @@ def credential_report(request: Request, response: Response) -> CredentialReportO
         providers=[ProviderCredentialsOut(**vars(item)) for item in report.providers],
         unregistered_provider=report.unregistered_provider, legacy_uncertain=report.legacy_uncertain,
         unrecognized=report.unrecognized, checked_at=report.checked_at,
+        cleanup_enabled=_cleanup_enabled(request),
     )
+
+
+def _cleanup_enabled(request: Request) -> bool:
+    return bool(getattr(request.app.state.settings, "enable_credential_cleanup", False))
 
 
 @router.post("/credentials/cleanup", response_model=ProviderTestOut, status_code=status.HTTP_202_ACCEPTED)
@@ -360,6 +368,8 @@ def cleanup_credentials(request: Request, response: Response, body: CredentialCl
     credentials are never deleted. Requires ``confirm: true``.
     """
     _no_store(response)
+    if not _cleanup_enabled(request):
+        raise HTTPException(status.HTTP_409_CONFLICT, "credential cleanup is disabled in this release")
     _call(_admin(request).ensure_cleanable, body.provider_id)
     registry: HandlerRegistry = request.app.state.registry
     queue: JobQueue = request.app.state.queue

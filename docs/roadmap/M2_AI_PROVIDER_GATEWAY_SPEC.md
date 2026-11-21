@@ -1,6 +1,6 @@
 # M2 — AI Provider Gateway: Implementation Specification
 
-**Status:** Proposed implementation plan (planning only)
+**Status:** Implemented (Batches 1–8, except the evidence-gated 8.3) on `feature/m2-ai-provider-gateway`; release pending the gates in `M2_RELEASE_CHECKLIST.md`. The text below is the original plan.
 **Baseline inspected:** `main` at `48d503a0c1c63ccdcc40ad2eb3ecdba047e32ec9`
 **Scope:** Local provider configuration, secret storage, model selection, gateway contracts and usage/cost ledger. No M2 runtime implementation is included in this document change.
 

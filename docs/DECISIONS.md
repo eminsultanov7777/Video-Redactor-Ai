@@ -5,6 +5,7 @@
 | ADR-001 | Pivot to GTA VI Media Studio | Accepted | 2026-11-20 |
 | ADR-002 | Interchangeable AI provider adapters | Accepted | 2026-11-20 |
 | ADR-003 | Synchronous database access and the database as job queue | Accepted | 2026-11-20 |
+| ADR-004 | Per-installation credential ownership outside the data root | Accepted | 2026-11-21 |
 
 ## ADR-001: Pivot to GTA VI Media Studio
 
@@ -26,7 +27,7 @@
     the Telegram review gate.
 * **Consequences:** The Phase 0 documents are archived under
   `docs/archive/phase0/`. The old branches remain unchanged as reference.
-  Deferred features are listed in ARCHITECTURE §6.
+  Deferred features are listed in ARCHITECTURE §7.
 
 ## ADR-002: Interchangeable AI provider adapters
 
@@ -51,3 +52,22 @@
   are never held during media or AI work. The `jobs` table is the queue (M1).
 * **Consequences:** FastAPI runs database-bound routes in its thread pool.
   No Celery or Redis.
+
+## ADR-004: Per-installation credential ownership outside the data root
+
+* **Context:** API keys live in Windows Credential Manager, keyed by a credential namespace stored in the
+  installation's SQLite database. A copied data folder therefore carried the same namespace, and two
+  installations could replace, remove or clean up each other's keys. The earlier shared v1 key format had
+  no owner at all.
+* **Decision:** A per-user ownership registry in `HKCU\Software\GTA6MediaStudio\CredentialOwnership`,
+  outside the copyable data folder, maps each namespace (and the legacy v1 format) to one canonical data
+  root.
+  * Claims run under a per-user `Global\` mutex, verified as owned by the user, and are confirmed by
+    reading them back.
+  * The standard location claims its existing namespace automatically. Every other ambiguity is resolved
+    only by explicit, confirmed user actions, never by start order.
+  * Credentials are usable only by the owner.
+* **Consequences:** A copy must register independently and re-enter its keys. A moved installation needs an
+  explicit transfer. Missing or damaged metadata fails closed. No credential is ever deleted
+  automatically. Destructive cleanup stays disabled by default until cross-session verification of the lock
+  has passed.

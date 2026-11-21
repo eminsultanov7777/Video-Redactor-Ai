@@ -101,6 +101,12 @@ def assert_no_identifiers(text: str, store) -> None:
     assert "GTA6MediaStudio:ai:" not in text
 
 
+
+@pytest.fixture(autouse=True)
+def credential_cleanup_enabled(monkeypatch):
+    """These tests exercise cleanup, which is disabled by default until its release gate passes."""
+    monkeypatch.setenv("STUDIO_ENABLE_CREDENTIAL_CLEANUP", "1")
+
 # --------------------------------------------------------------------------- report (read-only)
 
 def test_report_without_keys_is_empty_and_reveals_nothing(client, store):

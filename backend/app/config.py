@@ -43,6 +43,11 @@ class Settings(BaseSettings):
     job_heartbeat_seconds: float = Field(default=15.0, gt=0, le=600)
     #: Enables the demo.steps job type (development and tests only).
     enable_demo_jobs: bool = False
+    #: Enables the destructive ``ai.credential_cleanup`` job (``STUDIO_ENABLE_CREDENTIAL_CLEANUP=1``).
+    #: Off by default until the cross-session ownership-lock verification (a release gate) has passed.
+    #: Ownership protection, the read-only credential inventory and every other AI function stay
+    #: enabled either way.
+    enable_credential_cleanup: bool = False
 
     @field_validator("data_root")
     @classmethod

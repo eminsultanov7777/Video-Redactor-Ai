@@ -134,7 +134,7 @@ running ──lease expired──► interrupted ──► queued              (
   cannot overlap it.
 * **Restart rule.** On start and every 30 s, a running job whose lease expired
   is marked interrupted and then follows its retry policy (diagram above).
-  This is the simple lease rule; a full recovery sweep is deferred (§6).
+  This is the simple lease rule; a full recovery sweep is deferred (§7).
 * **Steps.** Handlers split work into named steps. A step's output is written
   to a staged file, flushed, hashed and atomically promoted under
   `projects/<project or _jobs>/<job id>/steps/`. A resumed job skips a step
@@ -157,24 +157,71 @@ running ──lease expired──► interrupted ──► queued              (
 * **Listing.** `GET /api/v1/jobs` returns newest first and pages with a
   composite `(created_at, id)` cursor (`next_cursor`), so jobs created in the
   same instant are never skipped or repeated.
-* **Job types in M1:** `system.backup` (user-startable). With
+* **Job types:** `system.backup` (user-startable); `ai.provider_test`, `ai.model_check` and, only with
+  `STUDIO_ENABLE_CREDENTIAL_CLEANUP=1`, `ai.credential_cleanup` (M2, started by their own AI endpoints). With
   `STUDIO_ENABLE_DEMO_JOBS=1`: `demo.steps`, `demo.no_retry`, `demo.verify`.
 * **Retry** by the user creates a new job linked by `retry_of`; history is
   never rewritten. `needs_verification` jobs cannot be retried.
 
-## 5. Milestones
+## 5. AI gateway and credentials (M2)
+
+Code: `backend/app/ai/`. Status: implemented and release-verified with mocked providers. The release is
+blocked by the gates in `docs/roadmap/M2_RELEASE_CHECKLIST.md`.
+
+* **Gateway.** Services and jobs call one `ModelGateway` (`gateway.py`). Each call is one ledgered attempt,
+  with no retries, no failover and no model substitution.
+  * Adapters: Google Gemini and OpenRouter, using direct `httpx` to fixed hosts, no redirects and
+    `trust_env=False`.
+  * OpenRouter always sends `{"allow_fallbacks": false, "require_parameters": true, "data_collection": "deny",
+    "zdr": true}`. Router models are refused, and a response naming another model is rejected.
+* **Models.** Curated catalog, registered with `availability = unknown`.
+  * The explicit `ai.model_check` job (one metadata request, no generation) sets `available` or
+    `unavailable` for Gemini models.
+  * `available` means "listed by provider metadata": it is not proof of generation access, quota or tier.
+  * OpenRouter availability cannot be verified without generation (Batch 8.3, evidence-gated), so OpenRouter
+    models stay `unknown` and cannot generate.
+* **Connection test.** The `ai.provider_test` job makes one metadata request per provider.
+* **Ledger.** One `ai_usage` row per outbound attempt. Unknown tokens or cost are NULL, never zero. Costs
+  use fixed-point integers and are summed per currency only.
+* **API keys.** Keys are stored only in Windows Credential Manager, as Generic credentials named
+  `GTA6MediaStudio:ai:v2:{namespace}:{provider}:{opaque}`.
+  * SQLite stores only the opaque reference. There is no plaintext or other fallback.
+  * Keys are write-only in the API, and replacement is staged (create → compare-and-set → delete old).
+* **Credential ownership** (`ownership.py`, ADR-004). A credential store is built only when the per-user
+  registry `HKCU\Software\GTA6MediaStudio\CredentialOwnership` maps this installation's namespace to this
+  canonical data root.
+  * Claims run under a per-user `Global\` mutex with a restrictive DACL and an owner check, and are verified
+    by reading them back.
+  * A copied data folder is `foreign` and locked. A custom folder with an unregistered namespace is
+    `unconfirmed`. Damaged metadata is `invalid`.
+  * Explicit, confirmed actions resolve each state: confirm original, register independent, transfer. No
+    action deletes a credential.
+  * Legacy v1 credentials are readable and removable only by the recorded legacy owner.
+* **Credential inventory and cleanup.**
+  * `GET /api/v1/ai/credentials` is read-only and returns counts only.
+  * The destructive `ai.credential_cleanup` job is registered only when `STUDIO_ENABLE_CREDENTIAL_CLEANUP=1`
+    is set. It is off by default until the cross-session lock verification passes. When enabled, it needs
+    owned credentials and an explicit confirmation, and it deletes only old, unused credentials in this
+    namespace.
+* **UI.** The AI Provider Manager (`/providers`) has three tabs: providers and keys, models and default, usage
+  and costs. It shows ownership notices, the stored-credentials panel, and the model-check and cleanup jobs
+  through the shared jobs API.
+* **Backups.** Backups and restores do not include Credential Manager keys. After restoring onto another
+  computer or Windows account, enter the keys again. A restore into a different folder is treated as a copy.
+
+## 6. Milestones
 
 | # | Milestone | Status |
 |---|---|---|
 | M0 | Skeleton: layout, API + worker + SPA, SQLite baseline, local security, backup | done |
 | M1 | Job queue, worker lifecycle, job logs, Dashboard v0 | done |
-| M2 | AI Provider Manager, secrets, cost ledger | planned |
+| M2 | AI Provider Manager, secrets, cost ledger | implemented on `feature/m2-ai-provider-gateway`; release blocked by open gates (see the M2 release checklist) |
 | M3 | Research Hub, Script Studio | planned |
 | M4 | Asset library, Production Studio (FFmpeg, subtitles, handoff) | planned |
 | M5 | Review & Publishing (YouTube) | planned |
 | M6 | Analytics | planned |
 
-## 6. Deferred / out of MVP
+## 7. Deferred / out of MVP
 
 These are **not implemented** and must not be described as available:
 

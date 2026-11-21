@@ -59,7 +59,10 @@ DEMO_TYPES = tuple(
 
 def default_registry(settings: Settings) -> HandlerRegistry:
     """Job types available to the worker and, where marked user-startable, to the API."""
-    registry = HandlerRegistry([SYSTEM_BACKUP, AI_PROVIDER_TEST, AI_MODEL_CHECK, AI_CREDENTIAL_CLEANUP])
+    registry = HandlerRegistry([SYSTEM_BACKUP, AI_PROVIDER_TEST, AI_MODEL_CHECK])
+    if settings.enable_credential_cleanup:
+        # Destructive: not even registered (so the worker cannot run it) unless explicitly enabled.
+        registry.register(AI_CREDENTIAL_CLEANUP)
     if settings.enable_demo_jobs:
         for job_type in DEMO_TYPES:
             registry.register(job_type)

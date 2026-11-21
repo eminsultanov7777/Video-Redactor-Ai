@@ -46,7 +46,7 @@ export function cleanupOutcome(job: JobDetail) {
 }
 
 function ProviderRow({
-  item, name, onStarted, running, locked,
+  item, name, onStarted, running, locked, disabled,
 }: {
   item: AiProviderCredentials;
   name: string;
@@ -54,6 +54,8 @@ function ProviderRow({
   running: boolean;
   /** Ownership unresolved: no destructive action is offered. */
   locked: boolean;
+  /** Cleanup is disabled in this release (STUDIO_ENABLE_CREDENTIAL_CLEANUP not set). */
+  disabled: boolean;
 }) {
   const [confirming, setConfirming] = useState(false);
   const start = useStartCredentialCleanup();
@@ -77,6 +79,8 @@ function ProviderRow({
       <td>
         {locked ? (
           <span className="muted">Locked until ownership is resolved</span>
+        ) : disabled ? (
+          <span className="muted">Cleanup is disabled in this release</span>
         ) : item.unused_cleanable > 0 ? (
           <button type="button" className="danger" disabled={running || start.isPending}
                   onClick={() => setConfirming(true)}>
@@ -181,6 +185,7 @@ export function CredentialsPanel({ providers }: { providers: AiProvider[] }) {
                     name={names.get(item.provider_id) ?? item.provider_id}
                     running={running}
                     locked={!owned}
+                    disabled={!data.cleanup_enabled}
                     onStarted={(providerId, jobId) => {
                       setRunning(true);
                       setCleanup({ providerId, jobId });
@@ -206,6 +211,12 @@ export function CredentialsPanel({ providers }: { providers: AiProvider[] }) {
           <p className="muted">
             These are never deleted by the studio. If you are sure no other installation uses them, remove them in
             Windows Credential Manager yourself.
+          </p>
+        )}
+        {!data.cleanup_enabled && (
+          <p className="muted">
+            Removing unused credentials is disabled in this release. The inventory above is read-only; nothing is
+            deleted. Unused credentials can stay where they are safely.
           </p>
         )}
         <p className="muted">Checked {formatTime(data.checked_at)}.</p>

@@ -50,6 +50,7 @@ function report(overrides: Record<string, unknown> = {}) {
   return {
     providers: [providerCredentials(), providerCredentials({ provider_id: "openrouter", active: "none" })],
     unregistered_provider: 0, legacy_uncertain: 0, unrecognized: 0, checked_at: "2026-11-21T12:00:00Z",
+    cleanup_enabled: true,
     ...overrides,
   };
 }
@@ -436,5 +437,20 @@ describe("credential ownership", () => {
     renderAt("/providers");
     expect(await screen.findByText(/Credential ownership could not be checked/)).toBeTruthy();
     expect(screen.queryByRole("button", { name: /Clean up/ })).toBeNull();
+  });
+});
+
+// --------------------------------------------------------------------------- release option
+
+describe("credential cleanup disabled in this release", () => {
+  it("shows the read-only inventory without any cleanup control", async () => {
+    api.route("GET", "/api/v1/ai/credentials", () => report({
+      providers: [providerCredentials({ unused: 3, unused_cleanable: 3 })], cleanup_enabled: false,
+    }));
+    renderAt("/providers");
+    expect(await screen.findAllByText("Cleanup is disabled in this release")).toHaveLength(1);
+    expect(screen.getByText(/Removing unused credentials is disabled in this release/)).toBeTruthy();
+    expect(screen.queryByRole("button", { name: /Clean up/ })).toBeNull();
+    expect(api.calls.filter((c) => c.method !== "GET")).toHaveLength(0);
   });
 });

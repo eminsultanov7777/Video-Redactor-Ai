@@ -8,7 +8,7 @@ Read [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) and
 
 * One application, one backend (`backend/app`), one SQLite database. Do not add
   a second backend, database, queue broker or orchestration service.
-* Do not implement anything listed in ARCHITECTURE §6 (deferred) without an
+* Do not implement anything listed in ARCHITECTURE §7 (deferred) without an
   accepted ADR.
 * Secrets never go to the frontend, the database, logs, job payloads or test
   fixtures. Redact free-form text before it is stored.
