@@ -310,6 +310,37 @@ Not accepted yet: this change awaits Codex's independent review.
   * The opt-in Windows tests were not run. G1 remains OPEN / NOT VERIFIED, and credential cleanup stays
     disabled by default.
 
+## Integration status: M1 shutdown lease fix
+
+* **Migration remediation:** the latest migration commit is `19959215` (partial indexes refused in 0005). It
+  awaits Codex's independent audit and is not accepted yet. Migrations 0005 and 0006 are unchanged by this
+  integration.
+* **M1 shutdown race:** fixed by `5cb5db3` on `fix/m1-worker-shutdown-lease-order`, which was cut from
+  `19959215`.
+  * `JobRunner._execute` now hands the shutdown lease back only after the heartbeat keeper, including any
+    heartbeat still in its thread, has stopped.
+  * A barrier-controlled regression test holds one heartbeat inside its thread during shutdown. It fails on
+    the previous code (`release_lease` ran while the heartbeat was blocked, and the late heartbeat
+    re-extended the lease by about 2 s).
+* **How it was integrated:** fast-forward of `feature/m3-foundation` from `19959215` to `5cb5db3`, pushed
+  without force.
+  * No GitHub pull request exists for it: the GitHub CLI was unavailable and no browser session could reach
+    GitHub, and the PR the owner reported merging is not in this repository (only `refs/pull/1` exists).
+  * The older branch `fix/job-runner-lease-race` (`d996a36`, based on `main`) was not merged.
+* **Changed by the integration:** `backend/app/jobs/runtime.py`, `backend/tests/test_job_cancellation.py`
+  and `docs/ARCHITECTURE.md` §4. No migration, M2 security, ownership, SecretStore, provider or cleanup
+  code changed.
+* **Post-merge results on `5cb5db3`:**
+  * The in-flight heartbeat regression test: 1 passed.
+  * `test_job_cancellation.py`: 5 passed.
+  * Queue, recovery and worker lifecycle tests (`test_job_queue`, `test_job_runtime`, `test_job_handlers`,
+    `test_worker_restart`, `test_worker_heartbeat`, `test_jobs_api`): 76 passed.
+  * M3.0-A migration and public-ID tests: 77 passed.
+  * `scripts/check.ps1`, one run: all checks passed. Backend 917 passed, 21 skipped; API contract current;
+    frontend typecheck and lint passed; frontend 58 passed.
+* **M2:** G1 remains OPEN / NOT VERIFIED, and credential cleanup remains disabled by default. The opt-in
+  Windows tests were not run.
+
 ## Not in M3.0-A
 
 * There is no project UI. The generated frontend types include the new endpoints.
