@@ -185,3 +185,81 @@ async def test_cancelling_a_real_backup_never_reports_cancelled_before_the_backu
 def test_settings_still_reject_a_heartbeat_longer_than_half_the_lease(tmp_path):
     with pytest.raises(ValueError):
         Settings(data_root=tmp_path, job_lease_seconds=2, job_heartbeat_seconds=1.5)
+
+
+async def test_shutdown_releases_the_lease_only_after_an_in_flight_heartbeat_has_returned(queue, layout):
+    """Barrier-controlled regression for the shutdown lease race.
+
+    The lease keeper's heartbeat is held inside its thread while the worker shuts down. ``release_lease``
+    must not run until that heartbeat has returned; otherwise the heartbeat commits afterwards and
+    re-extends the lease that was just handed back, delaying recovery by a full lease period.
+    """
+    started = asyncio.Event()
+    executions: list[str] = []
+    active = 0
+    max_active = 0
+
+    async def idle_until_stopped(ctx: JobContext) -> None:
+        nonlocal active, max_active
+        executions.append(ctx.job.id)
+        active += 1
+        max_active = max(max_active, active)
+        try:
+            started.set()
+            await asyncio.Event().wait()  # stays active until the worker cancels it
+        finally:
+            active -= 1
+
+    registry = HandlerRegistry([JobType("t.idle", idle_until_stopped, RetryPolicy.RESUME)])
+    job = registry.enqueue(queue, "t.idle")
+
+    order: list[str] = []
+    arm, inside, unblock, released = threading.Event(), threading.Event(), threading.Event(), threading.Event()
+    real_heartbeat, real_release = queue.heartbeat, queue.release_lease
+
+    def held_heartbeat(job_id, worker_id, **kwargs):
+        if arm.is_set() and not inside.is_set():  # hold exactly one keeper heartbeat inside its thread
+            inside.set()
+            assert unblock.wait(30), "test never released the heartbeat"
+            result = real_heartbeat(job_id, worker_id, **kwargs)
+            order.append("heartbeat returned")
+            return result
+        return real_heartbeat(job_id, worker_id, **kwargs)
+
+    def recorded_release(job_id, worker_id):
+        order.append("release_lease")
+        released.set()
+        return real_release(job_id, worker_id)
+
+    queue.heartbeat = held_heartbeat
+    queue.release_lease = recorded_release
+    work = JobRunner(queue, registry, layout, worker_id="w1", heartbeat_seconds=0.05, poll_seconds=0.05,
+                     recover_seconds=60)
+    stop = asyncio.Event()
+    task = asyncio.create_task(work.run(stop))
+
+    try:
+        await asyncio.wait_for(started.wait(), 20)
+        arm.set()
+        assert await asyncio.to_thread(inside.wait, 20), "the keeper heartbeat never entered its thread"
+        stop.set()  # shutdown while the heartbeat is definitely inside its thread
+
+        # Event-driven check: the old code releases at once, without waiting for the heartbeat.
+        released_early = await asyncio.to_thread(released.wait, 2.0)
+        assert not released_early, f"release_lease ran while a heartbeat was still in flight: {order}"
+        assert not task.done(), "shutdown finished while the heartbeat thread was still blocked"
+        assert work.active_job_ids() == [job.id], "the job left _running before its lease was handed back"
+    finally:
+        unblock.set()  # always let the held thread finish, even when an assertion above failed
+        stop.set()
+        await asyncio.wait_for(task, timeout=30)
+
+    assert order == ["heartbeat returned", "release_lease"]
+    handed_back = queue.get(job.id)
+    assert handed_back.status == "running" and handed_back.lease_owner == "w1"
+    assert handed_back.lease_expires_at <= utc_now(), "the in-flight heartbeat re-extended the handed-back lease"
+
+    outcomes = queue.recover_expired()  # the restart rule takes the job at once, under its RESUME policy
+    assert [(outcome.job_id, outcome.status.value) for outcome in outcomes] == [(job.id, "queued")]
+    assert queue.get(job.id).status == "queued"
+    assert executions == [job.id] and max_active == 1  # one execution, never overlapping

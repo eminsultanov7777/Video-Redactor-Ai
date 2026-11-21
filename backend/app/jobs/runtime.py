@@ -439,6 +439,10 @@ class JobRunner:
             )
             handler = asyncio.create_task(spec.handler(context))
             keeper = asyncio.create_task(self._keep_lease(job, handler, state))
+            # A shutdown hands the lease back only after the keeper has fully stopped: a heartbeat
+            # already running in its thread cannot be interrupted and would otherwise commit after
+            # ``release_lease`` and extend the lease that was just handed back.
+            release_after_keeper = False
             try:
                 result = await handler
             except JobCancelled:
@@ -447,7 +451,7 @@ class JobRunner:
                 if state.lease_lost:
                     log.warning("job %s: lease lost; stopped without recording an outcome", job.id)
                 elif state.shutting_down:
-                    await run_owned_thread(self.queue.release_lease, job.id, self.worker_id)
+                    release_after_keeper = True
                 elif state.cancel_requested:
                     await self._finish(job, JobStatus.CANCELLED, error="cancelled by the user")
                 else:
@@ -459,12 +463,15 @@ class JobRunner:
                 if state.stop_reason == "cancelled":  # the handler finished its last step after a deferred cancel
                     await self._finish(job, JobStatus.CANCELLED, error="cancelled by the user")
                 elif state.stop_reason == "shutdown":
-                    await run_owned_thread(self.queue.release_lease, job.id, self.worker_id)
+                    release_after_keeper = True
                 elif state.stop_reason is None:
                     await self._finish_success(job, spec, result)
             finally:
                 keeper.cancel()
+                # Waits for the keeper task, which waits for any in-flight heartbeat thread.
                 await asyncio.gather(keeper, return_exceptions=True)
+                if release_after_keeper:
+                    await run_owned_thread(self.queue.release_lease, job.id, self.worker_id)
         finally:
             self._running.pop(job.id, None)
 

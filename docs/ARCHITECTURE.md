@@ -129,7 +129,8 @@ running ──lease expired──► interrupted ──► queued              (
   interrupted, so it is never abandoned: the job keeps its slot and lease,
   the operation runs to completion, its step is recorded truthfully, and only
   then does the job become `cancelled`. Worker shutdown likewise waits for such
-  work, then hands the lease back so the restart rule picks the job up. No
+  work and for the lease keeper, including a heartbeat already in flight, to
+  stop, then hands the lease back so the restart rule picks the job up. No
   side effect of a job can happen after it is reported cancelled, and a retry
   cannot overlap it.
 * **Restart rule.** On start and every 30 s, a running job whose lease expired
