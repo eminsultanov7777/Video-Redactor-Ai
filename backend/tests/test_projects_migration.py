@@ -409,3 +409,65 @@ def test_a_custom_trigger_on_a_rebuilt_table_stops_the_migration_before_any_chan
         connection.close()
     (backup,) = layout.folder("backups").glob("*.sqlite")
     assert verify_backup(backup).revision == "0004"
+
+
+# --------------------------------------------------------------------------- custom index definitions
+
+def _sqlite_master(path: Path) -> list[tuple]:
+    connection = sqlite3.connect(path)
+    try:
+        return connection.execute("SELECT type, name, tbl_name, sql FROM sqlite_master ORDER BY type, name").fetchall()
+    finally:
+        connection.close()
+
+
+@pytest.mark.parametrize(("table", "ddl"), [
+    ("jobs", "CREATE UNIQUE INDEX custom_nocase ON jobs(type COLLATE NOCASE)"),
+    ("jobs", "CREATE INDEX custom_desc ON jobs(type DESC)"),
+    ("ai_usage", "CREATE UNIQUE INDEX custom_nocase ON ai_usage(gateway_request_id COLLATE NOCASE)"),
+    ("ai_usage", "CREATE INDEX custom_desc ON ai_usage(purpose COLLATE NOCASE DESC)"),
+], ids=["jobs-unique-nocase", "jobs-desc", "usage-unique-nocase", "usage-nocase-desc"])
+def test_a_custom_index_the_rebuild_would_weaken_stops_the_migration(layout, settings, table, ddl):
+    connection = _at_0004(layout.database_path)
+    _job(connection, "job-1", "legacy")
+    insert_usage(connection, usage_id="u1", idempotency_key="u1", project_id="legacy", job_id="job-1")
+    connection.execute(ddl)
+    connection.commit()
+    connection.close()
+    schema_before, before = _sqlite_master(layout.database_path), _state(layout.database_path)
+
+    with pytest.raises(RuntimeError, match=rf"{table}: index definition\(s\) \['custom_\w+'\] would not survive"):
+        cli.main(["db", "upgrade"])
+
+    assert current_revision(layout.database_path) == "0004"
+    assert _sqlite_master(layout.database_path) == schema_before  # COLLATE/DESC kept, nothing half-migrated
+    assert _state(layout.database_path) == before
+    (backup,) = layout.folder("backups").glob("*.sqlite")
+    assert verify_backup(backup).revision == "0004"
+
+
+def test_custom_indexes_the_rebuild_reproduces_exactly_are_kept_and_still_enforced(layout, settings):
+    connection = _at_0004(layout.database_path)
+    _job(connection, "job-1", "legacy")
+    connection.execute("CREATE UNIQUE INDEX custom_unique ON jobs(type, id)")
+    connection.execute("CREATE UNIQUE INDEX custom_partial ON jobs(type) WHERE status = 'running'")
+    connection.commit()
+    connection.close()
+
+    _upgrade(layout)
+
+    connection = connect_raw(layout.database_path)
+    try:
+        flags = {row[1]: (row[2], row[4]) for row in connection.execute("PRAGMA index_list('jobs')")}
+        assert flags["custom_unique"] == (1, 0) and flags["custom_partial"] == (1, 1)
+        partial_sql = connection.execute("SELECT sql FROM sqlite_master WHERE name='custom_partial'").fetchone()[0]
+        assert "WHERE status = 'running'" in partial_sql
+        connection.execute("UPDATE jobs SET status='running', lease_owner='w', lease_expires_at=? WHERE id='job-1'",
+                           (NOW,))
+        with pytest.raises(sqlite3.IntegrityError, match="UNIQUE"):
+            connection.execute(
+                "INSERT INTO jobs (id, type, status, retry_policy, created_at, lease_owner, lease_expires_at) "
+                "VALUES ('job-2', 'demo.no_retry', 'running', 'fail', ?, 'w', ?)", (NOW, NOW))
+        connection.rollback()
+    finally:
+        connection.close()

@@ -411,3 +411,21 @@ def test_new_projects_get_a_derived_public_id_and_a_separate_internal_key(client
     internal = ids[created["id"]]
     assert internal != created["id"] and created["id"] == public_id_for(internal)
     assert str(uuid.UUID(internal)) == internal  # new internal keys are UUIDs too
+
+
+def test_0006_refuses_an_application_index_name_with_a_changed_definition(layout, settings):
+    _seed_legacy_m2_database(layout)
+    command.upgrade(alembic_config(layout.database_path), "0005")
+    connection = sqlite3.connect(layout.database_path)
+    connection.execute("DROP INDEX ix_projects_status_created_at")
+    connection.execute(
+        "CREATE INDEX ix_projects_status_created_at ON projects(status COLLATE NOCASE, created_at DESC)")
+    connection.commit()
+    connection.close()
+    before_schema, before_projects = _schema_and_project_rows(layout.database_path)
+
+    with pytest.raises(RuntimeError, match="index 'ix_projects_status_created_at'.*No change was made"):
+        command.upgrade(alembic_config(layout.database_path), "head")
+
+    assert current_revision(layout.database_path) == "0005"
+    assert _schema_and_project_rows(layout.database_path) == (before_schema, before_projects)

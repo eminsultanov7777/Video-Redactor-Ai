@@ -22,7 +22,8 @@ projects table. This revision:
 5. **Verifies** inside the same transaction that both tables hold exactly the
    same rows as before (every column, compared with ``EXCEPT`` both ways), that
    dependent tables kept their row counts, that every previous index still
-   exists on the same columns, and that every legacy value maps to exactly one
+   exists with the same definition (UNIQUE, partial clause, columns or
+   expressions, sort order and collation), and that every legacy value maps to exactly one
    placeholder. Any mismatch raises, which rolls the whole revision back.
 
 The migration environment turns foreign keys off for the rebuild and runs a
@@ -36,6 +37,7 @@ Create Date: 2026-11-21
 
 from __future__ import annotations
 
+import re
 from datetime import datetime, timezone
 
 import sqlalchemy as sa
@@ -62,18 +64,37 @@ def _scalar(sql: str, **params: object) -> int:
     return op.get_bind().execute(sa.text(sql), params).scalar_one()
 
 
-def _indexes(table: str) -> set[tuple[str, tuple[str, ...]]]:
+IndexSignature = tuple[str, int, int, str | None, tuple[tuple[str, int, str], ...]]
+
+
+def _where_clause(sql: str | None) -> str | None:
+    if not sql:
+        return None
+    match = re.search(r"WHERE(.*)$", sql, flags=re.IGNORECASE | re.DOTALL)
+    return " ".join(match.group(1).split()) if match else None
+
+
+def _indexes(table: str) -> set[IndexSignature]:
+    """Full definition of every index on ``table``, so a rebuild cannot silently change one.
+
+    Compared: name (automatic indexes by their columns), UNIQUE, partial flag and WHERE clause, and for each
+    key column its name (``<expr>`` for an expression), sort order and collation (``PRAGMA index_xinfo``).
+    Batch mode drops COLLATE/DESC and expression indexes when it recreates custom indexes; such a change
+    makes verification fail and the whole revision roll back.
+    """
     bind = op.get_bind()
-    result = set()
+    result: set[IndexSignature] = set()
     for row in bind.exec_driver_sql(f"PRAGMA index_list('{table}')").fetchall():
-        name = row[1]
-        if name.startswith("sqlite_autoindex_"):
-            columns = ("<auto>",)  # automatic PK/UNIQUE indexes are renamed freely by a rebuild
-            name = "<auto:" + ",".join(
-                info[2] for info in bind.exec_driver_sql(f"PRAGMA index_info('{name}')").fetchall()) + ">"
-        else:
-            columns = tuple(info[2] for info in bind.exec_driver_sql(f"PRAGMA index_info('{name}')").fetchall())
-        result.add((name, columns))
+        name, unique, partial = row[1], int(row[2]), int(row[4])
+        quoted = name.replace("'", "''")
+        parts = tuple(
+            ("<expr>" if part[1] == -2 else str(part[2]), int(part[3]), str(part[4]).upper())
+            for part in bind.exec_driver_sql(f"PRAGMA index_xinfo('{quoted}')").fetchall() if part[5] == 1)
+        sql = bind.execute(sa.text("SELECT sql FROM sqlite_master WHERE type='index' AND name=:n"),
+                           {"n": name}).scalar()
+        if name.startswith("sqlite_autoindex_"):  # automatic PK/UNIQUE indexes are renamed freely by a rebuild
+            name = "<auto:" + ",".join(part[0] for part in parts) + ">"
+        result.add((name, unique, partial, _where_clause(sql), parts))
     return result
 
 
@@ -142,9 +163,14 @@ def _verify(snapshot: dict[str, object], legacy: list[str]) -> None:
         if missing or added:
             problems.append(f"{table}: {missing} row(s) lost or changed, {added} unexpected")
         expected = snapshot["indexes"][table] | {
-            (name, ("project_id", "created_at")) for t, name in NEW_INDEXES if t == table}
-        if _indexes(table) != expected:
-            problems.append(f"{table}: indexes differ from before the rebuild")
+            (name, 0, 0, None, (("project_id", 0, "BINARY"), ("created_at", 0, "BINARY")))
+            for t, name in NEW_INDEXES if t == table}
+        actual = _indexes(table)
+        if actual != expected:
+            changed = sorted({signature[0] for signature in actual ^ expected})
+            problems.append(
+                f"{table}: index definition(s) {changed} would not survive the rebuild exactly (custom indexes "
+                "with COLLATE, DESC, expressions or partial clauses cannot be guaranteed)")
     for table, count in snapshot["counts"].items():
         if _scalar(f"SELECT count(*) FROM main.{table}") != count:
             problems.append(f"{table}: row count changed")

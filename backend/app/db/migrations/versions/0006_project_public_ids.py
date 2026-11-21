@@ -84,12 +84,14 @@ def _preflight_unsupported_objects(bind) -> None:
                 f"PRAGMA main.index_xinfo('{name.replace(chr(39), chr(39) * 2)}')").fetchall()
                          if len(part) < 6 or part[5] == 1]
             has_expression = any(len(part) > 1 and part[1] == -2 for part in key_parts)
+            # Batch mode recreates an index from column names only, so COLLATE and DESC would be lost.
+            plain_key = all(int(part[3]) == 0 and str(part[4]).upper() == "BINARY" for part in key_parts)
 
             is_primary_key = origin == "pk" and bool(unique) and not partial and columns == ("id",)
             expected_columns = APPLICATION_INDEXES.get(name)
             is_application_index = (
                 expected_columns is not None and origin == "c" and not unique and not partial
-                and not has_expression and columns == expected_columns
+                and not has_expression and plain_key and columns == expected_columns
             )
             if not (is_primary_key or is_application_index):
                 kind = "expression or unsupported" if has_expression or partial or origin != "c" else "custom"

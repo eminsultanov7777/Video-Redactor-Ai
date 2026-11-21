@@ -159,6 +159,35 @@ silently dropping or leaving a dependent view invalid.
   `npm run gen:api`; the generated frontend types passed the contract check.
 * Not accepted yet: the remediation awaits Codex's independent review.
 
+## Index-definition remediation (audit of `e105d13`)
+
+Not accepted yet: this change awaits Codex's independent review.
+
+* **Finding (P2):** migration 0005 verified only index names and column names after rebuilding `jobs` and
+  `ai_usage`. Batch mode recreates custom indexes without COLLATE or DESC, so a custom
+  `UNIQUE (type COLLATE NOCASE)` index on `jobs` came back as `UNIQUE (type)`, accepting case-insensitive
+  duplicates without any error.
+* **Fix:** `_indexes` in `0005_projects.py` now records each index's full definition: name (automatic indexes
+  by their columns), UNIQUE, partial flag and normalised WHERE clause, and per key column its name
+  (`<expr>` for expressions), sort order and collation from `PRAGMA index_xinfo`. Any difference after the
+  rebuild fails verification and rolls back the whole revision, naming the index.
+* **0006 (P3):** the application index `ix_projects_status_created_at` is accepted only with plain key columns
+  (ascending, BINARY collation). A same-named index with COLLATE or DESC is refused before any change.
+* **Still supported:** custom indexes the rebuild reproduces exactly (plain UNIQUE, partial UNIQUE) are kept
+  and remain enforced.
+* **Tests:** `test_projects_migration.py` adds 5 tests:
+  * A unique NOCASE index and a DESC index, each on `jobs` and on `ai_usage`, stop the upgrade at `0004` with
+    `sqlite_master` and data byte-identical and a verified backup (4 tests).
+  * Plain and partial UNIQUE custom indexes are kept and still enforced (1 test).
+* `test_project_public_ids.py` adds a test that a modified application index stops 0006 at `0005`.
+* **Results:** focused tests 42 passed. `scripts/check.ps1`: all checks passed. Backend 895 passed,
+  21 skipped; API contract current; frontend typecheck and lint passed; frontend 58 passed. The opt-in
+  Windows tests were not run. G1 remains OPEN / NOT VERIFIED.
+* **P3 items from that audit not changed here:** no test exercises the missing-mapping branch of
+  `public_ids_for_internal_ids` or the index-inspection error branch of 0006; and the raw-text leak
+  assertion is ineffective for the JSON-escaped `quote'and"double` ID (the field-equality checks still
+  cover it).
+
 ## Not in M3.0-A
 
 * There is no project UI. The generated frontend types include the new endpoints.
