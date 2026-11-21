@@ -797,7 +797,10 @@ export interface components {
             } | null;
             /** Retry Of */
             retry_of: string | null;
-            /** Project Id */
+            /**
+             * Project Id
+             * @description Public project UUID; null for unassigned/system work
+             */
             project_id: string | null;
             /**
              * Created At
@@ -849,7 +852,10 @@ export interface components {
             } | null;
             /** Retry Of */
             retry_of: string | null;
-            /** Project Id */
+            /**
+             * Project Id
+             * @description Public project UUID; null for unassigned/system work
+             */
             project_id: string | null;
             /**
              * Created At
@@ -1234,7 +1240,10 @@ export interface components {
             cost_source: string;
             /** Job Id */
             job_id: string | null;
-            /** Project Id */
+            /**
+             * Project Id
+             * @description Public project UUID; null for unassigned/system work
+             */
             project_id: string | null;
         };
         /** UsageSummaryOut */

@@ -69,10 +69,32 @@ def _attribution(path: Path) -> dict[str, list[tuple]]:
         connection.close()
 
 
+def _project_attribution(path: Path) -> dict[str, dict[str, str | None]]:
+    connection = sqlite3.connect(path)
+    try:
+        return {
+            "jobs": dict(connection.execute("SELECT id, project_id FROM jobs")),
+            "ai_usage": dict(connection.execute("SELECT id, project_id FROM ai_usage")),
+        }
+    finally:
+        connection.close()
+
+
 def _public_ids(path: Path) -> dict[str, str]:
     connection = sqlite3.connect(path)
     try:
         return dict(connection.execute("SELECT id, public_id FROM projects"))
+    finally:
+        connection.close()
+
+
+def _schema_and_project_rows(path: Path) -> tuple[list[tuple], list[tuple]]:
+    connection = sqlite3.connect(path)
+    try:
+        schema = connection.execute(
+            "SELECT type, name, tbl_name, sql FROM sqlite_master ORDER BY type, name").fetchall()
+        projects = connection.execute("SELECT * FROM projects ORDER BY id").fetchall()
+        return schema, projects
     finally:
         connection.close()
 
@@ -197,6 +219,65 @@ def test_a_custom_trigger_on_projects_stops_0006_before_any_change(layout, setti
         connection.close()
 
 
+@pytest.mark.parametrize(("unique", "expression"), [(False, "lower(name)"), (True, "lower(hex(id))")])
+def test_0006_refuses_expression_indexes_before_any_change(layout, settings, unique, expression):
+    _seed_legacy_m2_database(layout)
+    command.upgrade(alembic_config(layout.database_path), "0005")
+    connection = sqlite3.connect(layout.database_path)
+    connection.execute(f"CREATE {'UNIQUE ' if unique else ''}INDEX custom_expr ON projects({expression})")
+    connection.commit()
+    connection.close()
+    before_schema, before_projects = _schema_and_project_rows(layout.database_path)
+    before_attribution = _attribution(layout.database_path)
+
+    with pytest.raises(RuntimeError, match="index 'custom_expr'.*No change was made"):
+        command.upgrade(alembic_config(layout.database_path), "head")
+
+    assert current_revision(layout.database_path) == "0005"
+    assert _schema_and_project_rows(layout.database_path) == (before_schema, before_projects)
+    assert _attribution(layout.database_path) == before_attribution
+
+
+@pytest.mark.parametrize("reference", ['"projects"', "main.[projects]"])
+def test_0006_refuses_dependent_views_before_any_change(layout, settings, reference):
+    _seed_legacy_m2_database(layout)
+    command.upgrade(alembic_config(layout.database_path), "0005")
+    connection = sqlite3.connect(layout.database_path)
+    connection.execute(f"CREATE VIEW custom_projects_view AS SELECT name FROM {reference}")
+    connection.commit()
+    connection.close()
+    before_schema, before_projects = _schema_and_project_rows(layout.database_path)
+    before_attribution = _attribution(layout.database_path)
+
+    with pytest.raises(RuntimeError, match="view 'custom_projects_view'.*No change was made"):
+        command.upgrade(alembic_config(layout.database_path), "head")
+
+    assert current_revision(layout.database_path) == "0005"
+    assert _schema_and_project_rows(layout.database_path) == (before_schema, before_projects)
+    assert _attribution(layout.database_path) == before_attribution
+
+
+def test_0006_preserves_the_supported_application_index(layout, settings):
+    _seed_legacy_m2_database(layout)
+    command.upgrade(alembic_config(layout.database_path), "0005")
+    connection = sqlite3.connect(layout.database_path)
+    before = connection.execute(
+        "SELECT sql FROM sqlite_master WHERE type='index' AND name='ix_projects_status_created_at'").fetchone()
+    connection.close()
+
+    command.upgrade(alembic_config(layout.database_path), "head")
+
+    connection = sqlite3.connect(layout.database_path)
+    try:
+        after = connection.execute(
+            "SELECT sql FROM sqlite_master WHERE type='index' AND name='ix_projects_status_created_at'").fetchone()
+        assert before is not None and after is not None
+        assert "status, created_at" in after[0]
+        assert connection.execute("PRAGMA index_list('projects')").fetchall()
+    finally:
+        connection.close()
+
+
 # --------------------------------------------------------------------------- API with legacy internal IDs
 
 def _all_projects(client: TestClient, **params) -> list[dict]:
@@ -251,6 +332,77 @@ def test_raw_legacy_ids_are_never_accepted_in_paths_or_cursors(client):
         assert client.get("/api/v1/projects", params={"cursor": cursor}).status_code == 422
     params = client.app.openapi()["paths"]["/api/v1/projects/{project_id}"]["get"]["parameters"]
     assert params[0]["schema"]["format"] == "uuid"
+
+
+def test_job_and_usage_responses_expose_public_ids_not_legacy_keys(client):
+    from app.db.engine import connect_raw
+
+    queue = client.app.state.queue
+    cancelled_source = queue.enqueue("system.backup", retry_policy="resume", project_id=LEGACY_IDS[1])
+    retry_source = queue.enqueue("system.backup", retry_policy="resume", project_id=LEGACY_IDS[2])
+    connection = connect_raw(client.app.state.database.path)
+    connection.execute("UPDATE jobs SET status='failed', finished_at=? WHERE id=?", (NOW, retry_source.id))
+    insert_usage(connection, usage_id="usage-unassigned", idempotency_key="usage-unassigned", project_id=None)
+    connection.commit()
+    connection.close()
+
+    before_attribution = _project_attribution(client.app.state.database.path)
+    public_by_internal = _public_ids(client.app.state.database.path)
+    expected = {f"job-{index}": public_by_internal[internal] for index, internal in enumerate(LEGACY_IDS)}
+    expected.update({f"u-{index}": public_by_internal[internal] for index, internal in enumerate(LEGACY_IDS)})
+    expected[cancelled_source.id] = public_by_internal[LEGACY_IDS[1]]
+    expected[retry_source.id] = public_by_internal[LEGACY_IDS[2]]
+
+    def check_job(job: dict, response_text: str) -> None:
+        internal_public = expected.get(job["id"])
+        assert job["project_id"] == internal_public
+        for raw in LEGACY_IDS[1:]:  # the empty legacy ID is represented as a valid public UUID, not a string token
+            assert raw not in response_text
+
+    listed_jobs = client.get("/api/v1/jobs", params={"limit": 100})
+    assert listed_jobs.status_code == 200
+    jobs = listed_jobs.json()["jobs"]
+    for row in jobs:
+        check_job(row, listed_jobs.text)
+
+    for job_id in ("job-0", cancelled_source.id):
+        response = client.get(f"/api/v1/jobs/{job_id}")
+        assert response.status_code == 200
+        check_job(response.json(), response.text)
+
+    cancelled = client.post(f"/api/v1/jobs/{cancelled_source.id}/cancel", json={})
+    assert cancelled.status_code == 200
+    check_job(cancelled.json(), cancelled.text)
+
+    retried = client.post(f"/api/v1/jobs/{retry_source.id}/retry", json={})
+    assert retried.status_code == 201
+    expected[retried.json()["id"]] = public_by_internal[LEGACY_IDS[2]]
+    check_job(retried.json(), retried.text)
+
+    created = client.post("/api/v1/jobs", json={"type": "system.backup"})
+    assert created.status_code == 201 and created.json()["project_id"] is None
+    assert client.get("/api/v1/dashboard").status_code == 200
+    dashboard = client.get("/api/v1/dashboard")
+    assert dashboard.status_code == 200
+    for row in dashboard.json()["recent_jobs"]:
+        check_job(row, dashboard.text)
+
+    usage_response = client.get("/api/v1/ai/usage", params={"limit": 100})
+    assert usage_response.status_code == 200
+    usage_rows = usage_response.json()["usage"]
+    for row in usage_rows:
+        check_job(row, usage_response.text)
+    assert usage_response.json()["next_cursor"] is None
+    assert len(usage_rows) == len(before_attribution["ai_usage"])
+    assert {row["project_id"] for row in usage_rows if row["project_id"] is not None} == set(
+        public_by_internal.values())
+    assert next(row for row in usage_rows if row["id"] == "usage-unassigned")["project_id"] is None
+
+    assert {row["project_id"] for row in jobs if row["project_id"]} == set(public_by_internal.values())
+    after_attribution = _project_attribution(client.app.state.database.path)
+    for table in ("jobs", "ai_usage"):
+        for row_id, project_id in before_attribution[table].items():
+            assert after_attribution[table][row_id] == project_id
 
 
 def test_new_projects_get_a_derived_public_id_and_a_separate_internal_key(client, layout):

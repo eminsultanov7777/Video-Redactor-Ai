@@ -13,6 +13,7 @@ from app.db.models import Job, JobLog, JobStep, from_utc_text, to_utc_text, utc_
 from app.jobs.queue import JobNotFoundError, JobQueue, JobStateError, UnsafePayloadError
 from app.jobs.runtime import HandlerRegistry, InvalidJobInputError
 from app.jobs.states import JobStatus
+from app.projects.service import public_ids_for_internal_ids
 from app.runtime.logging_setup import SecretRedactor
 from app.services import system
 
@@ -33,7 +34,7 @@ class JobOut(BaseModel):
     payload: dict[str, Any]
     result: dict[str, Any] | None
     retry_of: str | None
-    project_id: str | None
+    project_id: str | None = Field(description="Public project UUID; null for unassigned/system work")
     created_at: datetime
     started_at: datetime | None
     finished_at: datetime | None
@@ -125,7 +126,7 @@ def _safe(value: Any) -> Any:
     return _OUTPUT_REDACTOR.redact_value(value)
 
 
-def job_out(job: Job) -> JobOut:
+def job_out(job: Job, *, public_project_id: str | None) -> JobOut:
     return JobOut(
         id=job.id, type=job.type, status=JobStatus(job.status), progress=job.progress,
         progress_note=job.progress_note, attempts=job.attempts, max_attempts=job.max_attempts,
@@ -133,9 +134,18 @@ def job_out(job: Job) -> JobOut:
         error=_safe(job.error_redacted) if job.error_redacted else None,
         payload=_safe(json.loads(job.payload_json)),
         result=_safe(json.loads(job.result_json)) if job.result_json else None,
-        retry_of=job.retry_of, project_id=job.project_id, created_at=job.created_at, started_at=job.started_at,
+        retry_of=job.retry_of, project_id=public_project_id, created_at=job.created_at, started_at=job.started_at,
         finished_at=job.finished_at,
     )
+
+
+def _job_outs(request: Request, jobs: list[Job]) -> list[JobOut]:
+    project_ids = public_ids_for_internal_ids(request.app.state.database, [job.project_id for job in jobs])
+    return [job_out(job, public_project_id=project_ids.get(job.project_id)) for job in jobs]
+
+
+def _job_out(request: Request, job: Job) -> JobOut:
+    return _job_outs(request, [job])[0]
 
 
 def step_out(step: JobStep) -> StepOut:
@@ -179,7 +189,7 @@ def list_jobs(
     after = decode_cursor(cursor) if cursor is not None else None
     jobs = _queue(request).list_jobs(status=status_filter, job_type=job_type, limit=limit + 1, after=after)
     page, more = jobs[:limit], len(jobs) > limit
-    return JobListOut(jobs=[job_out(job) for job in page], next_cursor=encode_cursor(page[-1]) if more else None)
+    return JobListOut(jobs=_job_outs(request, page), next_cursor=encode_cursor(page[-1]) if more else None)
 
 
 @router.post("/jobs", response_model=JobOut, status_code=status.HTTP_201_CREATED)
@@ -191,14 +201,14 @@ def create_job(request: Request, body: JobCreateIn) -> JobOut:
         job = _registry(request).enqueue(_queue(request), body.type, body.payload)
     except (UnsafePayloadError, InvalidJobInputError) as exc:
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, str(exc)) from None
-    return job_out(job)
+    return _job_out(request, job)
 
 
 @router.get("/jobs/{job_id}", response_model=JobDetailOut)
 def get_job(request: Request, job_id: str) -> JobDetailOut:
     queue = _queue(request)
     job = _get(queue, job_id)
-    return JobDetailOut(**job_out(job).model_dump(), steps=[step_out(step) for step in queue.steps(job_id)])
+    return JobDetailOut(**_job_out(request, job).model_dump(), steps=[step_out(step) for step in queue.steps(job_id)])
 
 
 @router.get("/jobs/{job_id}/logs", response_model=LogPageOut)
@@ -215,7 +225,7 @@ def job_logs(
 def cancel_job(request: Request, job_id: str) -> JobOut:
     queue = _queue(request)
     _get(queue, job_id)
-    return job_out(queue.request_cancel(job_id))
+    return _job_out(request, queue.request_cancel(job_id))
 
 
 @router.post("/jobs/{job_id}/retry", response_model=JobOut, status_code=status.HTTP_201_CREATED)
@@ -226,7 +236,7 @@ def retry_job(request: Request, job_id: str) -> JobOut:
     if spec is None or not spec.user_startable:
         raise HTTPException(status.HTTP_409_CONFLICT, f"job type {old.type!r} cannot be retried here")
     try:
-        return job_out(queue.retry(job_id))
+        return _job_out(request, queue.retry(job_id))
     except JobStateError as exc:
         raise HTTPException(status.HTTP_409_CONFLICT, str(exc)) from None
 
@@ -238,6 +248,6 @@ def dashboard(request: Request) -> DashboardOut:
     worker = system.worker_status(state.database, offline_after_seconds=state.settings.worker_offline_after_seconds)
     return DashboardOut(
         counts=JobCountsOut(**queue.counts(failed_since=utc_now() - timedelta(hours=24))),
-        recent_jobs=[job_out(job) for job in queue.list_jobs(limit=10)],
+        recent_jobs=_job_outs(request, queue.list_jobs(limit=10)),
         worker=WorkerSummaryOut(online=worker.online, last_seen_at=worker.last_seen_at),
     )

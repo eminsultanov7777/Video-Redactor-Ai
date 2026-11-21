@@ -69,6 +69,22 @@ def public_id_for(internal_id: str) -> str:
     return str(uuid.uuid5(PUBLIC_ID_NAMESPACE, internal_id))
 
 
+def public_ids_for_internal_ids(database: Database, internal_ids: list[str | None]) -> dict[str, str]:
+    """Resolve stored attribution keys to public IDs for API output; never return raw legacy keys."""
+    requested = {value for value in internal_ids if value is not None}
+    if not requested:
+        return {}
+    with database.read() as session:
+        rows = session.execute(
+            select(Project.id, Project.public_id).where(Project.id.in_(requested))
+        ).all()
+    resolved = {internal_id: public_id for internal_id, public_id in rows}
+    if resolved.keys() != requested:
+        # A missing mapping means the DB invariants were violated. Fail closed instead of leaking the key.
+        raise RuntimeError("project attribution could not be resolved")
+    return resolved
+
+
 @dataclass(frozen=True)
 class ProjectView:
     #: Public ID (canonical UUID): the API resource ``id``. Not the foreign key.
@@ -225,5 +241,5 @@ class ProjectService:
 __all__ = [
     "CLEAR", "ProjectConflictError", "ProjectDetail", "ProjectFormat", "ProjectNotFoundError", "ProjectOrigin",
     "PUBLIC_ID_NAMESPACE", "ProjectPage", "ProjectService", "ProjectStatus", "ProjectView", "new_project_id",
-    "public_id_for",
+    "public_id_for", "public_ids_for_internal_ids",
 ]

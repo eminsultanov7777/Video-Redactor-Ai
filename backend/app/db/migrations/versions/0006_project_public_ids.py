@@ -30,6 +30,7 @@ Create Date: 2026-11-21
 
 from __future__ import annotations
 
+import re
 import uuid
 
 import sqlalchemy as sa
@@ -46,6 +47,10 @@ _HEX = "[0-9a-f]"
 PUBLIC_ID_GLOB = "-".join(_HEX * n for n in (8, 4, 4, 4, 12))
 PROJECT_COLUMNS = ("id", "name", "status", "origin", "default_format", "default_language", "version",
                    "created_at", "updated_at", "archived_at")
+APPLICATION_INDEXES = {"ix_projects_status_created_at": ("status", "created_at")}
+_PROJECT_IDENTIFIER = re.compile(
+    r'''(?i)(?<![\w])(?:(?:main|"main"|`main`|\[main\])\s*\.\s*)?'''
+    r'''(?:"projects"|`projects`|\[projects\]|projects)(?![\w])''')
 
 
 class PublicIdMigrationError(RuntimeError):
@@ -60,12 +65,56 @@ def _scalar(sql: str) -> int:
     return op.get_bind().exec_driver_sql(sql).scalar_one()
 
 
-def upgrade() -> None:
-    bind = op.get_bind()
-    if bind.exec_driver_sql("SELECT 1 FROM sqlite_master WHERE type='trigger' AND tbl_name='projects'").first():
+def _preflight_unsupported_objects(bind) -> None:
+    """Refuse schema objects batch mode cannot safely preserve, before changing the database."""
+    triggers = bind.exec_driver_sql(
+        "SELECT name FROM main.sqlite_master WHERE type='trigger' AND tbl_name='projects' ORDER BY name"
+    ).fetchall()
+    if triggers:
         raise PublicIdMigrationError(
             "custom trigger(s) are attached to projects; rebuilding the table would drop them. Custom SQLite "
             "triggers on application tables are unsupported. No change was made.")
+
+    try:
+        for row in bind.exec_driver_sql("PRAGMA main.index_list('projects')").fetchall():
+            _seq, name, unique, origin, partial = row[:5]
+            columns = tuple(info[2] for info in bind.exec_driver_sql(
+                f"PRAGMA main.index_info('{name.replace(chr(39), chr(39) * 2)}')").fetchall())
+            key_parts = [part for part in bind.exec_driver_sql(
+                f"PRAGMA main.index_xinfo('{name.replace(chr(39), chr(39) * 2)}')").fetchall()
+                         if len(part) < 6 or part[5] == 1]
+            has_expression = any(len(part) > 1 and part[1] == -2 for part in key_parts)
+
+            is_primary_key = origin == "pk" and bool(unique) and not partial and columns == ("id",)
+            expected_columns = APPLICATION_INDEXES.get(name)
+            is_application_index = (
+                expected_columns is not None and origin == "c" and not unique and not partial
+                and not has_expression and columns == expected_columns
+            )
+            if not (is_primary_key or is_application_index):
+                kind = "expression or unsupported" if has_expression or partial or origin != "c" else "custom"
+                raise PublicIdMigrationError(
+                    f"{kind} index '{name}' is attached to projects and cannot be guaranteed across the 0006 "
+                    "table rebuild. No change was made; preserve or remove the index after a verified backup.")
+    except PublicIdMigrationError:
+        raise
+    except Exception as exc:
+        raise PublicIdMigrationError(
+            "could not inspect indexes on projects; refusing the 0006 table rebuild. No change was made.") from exc
+
+    views = bind.exec_driver_sql(
+        "SELECT name, sql FROM main.sqlite_master WHERE type='view' AND sql IS NOT NULL ORDER BY name"
+    ).fetchall()
+    for name, sql in views:
+        if _PROJECT_IDENTIFIER.search(sql):
+            raise PublicIdMigrationError(
+                f"view '{name}' references projects; the 0006 table rebuild cannot guarantee that dependent "
+                "views remain valid. No change was made.")
+
+
+def upgrade() -> None:
+    bind = op.get_bind()
+    _preflight_unsupported_objects(bind)
     if any(row[1] == "public_id" for row in bind.exec_driver_sql("PRAGMA table_info('projects')")):
         raise PublicIdMigrationError("projects.public_id already exists; refusing to overwrite it")
 

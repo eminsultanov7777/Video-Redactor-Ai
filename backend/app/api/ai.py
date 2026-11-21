@@ -26,6 +26,7 @@ from app.ai.contracts import ModelId, ProviderId
 from app.db.models import AI_USAGE_OUTCOMES, from_utc_text, to_utc_text
 from app.jobs.queue import JobQueue, UnsafePayloadError
 from app.jobs.runtime import HandlerRegistry, InvalidJobInputError
+from app.projects.service import public_ids_for_internal_ids
 
 PREFIX = "/api/v1/ai"
 router = APIRouter(prefix=PREFIX, tags=["ai"])
@@ -210,7 +211,7 @@ class UsageOut(_Strict):
     currency: str | None
     cost_source: str
     job_id: str | None
-    project_id: str | None
+    project_id: str | None = Field(description="Public project UUID; null for unassigned/system work")
 
 
 class UsageListOut(_Strict):
@@ -447,7 +448,9 @@ def list_usage(
                  outcome=outcome, limit=limit + 1, before=before)
     page, more = rows[:limit], len(rows) > limit
     next_cursor = f"{to_utc_text(page[-1].requested_at)}{CURSOR_SEPARATOR}{page[-1].id}" if more else None
-    return UsageListOut(usage=[UsageOut(**vars(row)) for row in page], next_cursor=next_cursor)
+    project_ids = public_ids_for_internal_ids(request.app.state.database, [row.project_id for row in page])
+    return UsageListOut(usage=[UsageOut(**{**vars(row), "project_id": project_ids.get(row.project_id)})
+                               for row in page], next_cursor=next_cursor)
 
 
 @router.get("/usage/summary", response_model=UsageSummaryOut)

@@ -33,8 +33,8 @@ checked into this repository.
   * `PATCH /api/v1/projects/{public_id}` needs `expected_version`; `null` clears an optional default.
   * `POST /api/v1/projects/{public_id}/archive` and `/unarchive` need `expected_version`.
   * The response field `id` and composite pagination cursor contain the public UUID. Raw internal legacy IDs
-    are never accepted as path or cursor identifiers and are not returned by the Projects API. The jobs and AI
-    usage APIs still report the internal `project_id` (see "Not in M3.0-A").
+    are never accepted as path or cursor identifiers. Project attribution fields in job and AI usage responses
+    are also mapped to public UUIDs; the internal legacy IDs remain only in database relationships and storage.
   * Errors: `404` unknown project, `409` stale or archived, `422` invalid input.
   * Bodies are strict (`extra="forbid"`). `DELETE` is `405`.
 
@@ -74,14 +74,22 @@ Migration `0006` adds a deterministic public UUID for every project while leavin
 columns, all derived public IDs, and job/usage row counts in the same transaction. The database requires a
 unique canonical lowercase UUID public ID. Downgrade refuses if any public ID can no longer be recomputed.
 
-The Projects API uses only public UUIDs in resource paths and pagination cursors. This makes legacy internal
-IDs such as empty text, slash-containing values, non-ASCII text, and strings longer than the former path limit
-addressable without changing legacy attribution or exposing those internal values. Tests cover listing,
-pagination, detail, rename, archive, unarchive, and rejection of raw legacy IDs in paths/cursors.
+The Projects API uses only public UUIDs in resource paths and pagination cursors. Job and AI usage API
+`project_id` attribution fields resolve to the corresponding public UUID, while database foreign keys, legacy
+attribution and job folders keep their original internal IDs. This makes legacy internal IDs such as empty text,
+slash-containing values, non-ASCII text, and strings longer than the former path limit addressable without
+changing stored attribution or exposing those values as API identifiers. Tests cover listing, pagination, detail,
+rename, archive, unarchive, raw-ID rejection in paths/cursors, and mapping in job list/detail/cancel/retry,
+dashboard, create (NULL attribution), and usage-list responses. Mapping is batched per returned page and does
+not change JobQueue, ledger, foreign-key, or folder semantics.
 
 Migrations `0005` and `0006` perform read-only preflight checks for custom triggers on every table they rebuild
 (`jobs`, `ai_usage`, and `projects`, respectively). The application defines no such triggers; custom triggers
 on these application-managed tables are unsupported. If found, the migration refuses before table changes.
+Migration 0006 also permits the known application index on `(status, created_at)` and the primary-key index, but
+refuses any other index before changes because SQLite/Alembic batch reflection cannot guarantee its preservation.
+It refuses views whose SQL references `projects`, including quoted and `main`-qualified identifiers, rather than
+silently dropping or leaving a dependent view invalid.
 
 **Migration environment change** (`app/db/migrations/env.py`):
 
@@ -114,7 +122,10 @@ on these application-managed tables are unsupported. If found, the migration ref
     unchanged job folders, deterministic backup restore/replay, downgrade protection, and custom-trigger
     preflight on `projects`.
   * All legacy ID edge cases are reachable through the public-ID API, and raw IDs never appear in API results
-    or cursors.
+    or cursors. Job and usage API assertions include empty, slash/Unicode, 300-character, and NULL attribution
+    plus list/detail/cancel/retry/dashboard and usage listing.
+  * 0006 refusal for non-unique and unique expression indexes and quoted/schema-qualified dependent views, with
+    schema, project rows, job/usage attribution, and Alembic revision unchanged. The application index survives.
 * `tests/test_projects_api.py` (updated API coverage):
   * UUID creation, name trimming and limits, strict bodies, `404` and the auth guard.
   * Paging without gaps, including projects created in the same instant, and status filters.
@@ -132,15 +143,20 @@ on these application-managed tables are unsupported. If found, the migration ref
 
 * The original M3.0-A full check at schema `0005` is historical and is superseded by the remediation verification
   recorded below.
-* The opt-in Windows credential tests were rerun after the remediation: 14 passed, 1 skipped (the G1 evidence
-  test). G1 remains open and unverified.
+* The opt-in Windows credential tests were not rerun as part of this remediation. The prior report recorded
+  14 passed and 1 skipped (the G1 evidence test); G1 remains open and unverified.
 
 **Public-ID / trigger-remediation verification:**
 
-* Focused tests: 44 passed (`test_project_public_ids.py` 16, `test_projects_api.py` 14,
-  `test_projects_migration.py` 14).
-* Full `scripts/check.ps1`: all checks passed. Backend 883 passed, 21 skipped; API contract current; type
-  check and lint clean; frontend 58 passed.
+* Focused command: `uv run --frozen --extra dev pytest tests/test_projects_api.py tests/test_projects_migration.py
+  tests/test_project_public_ids.py tests/test_jobs_api.py tests/ai/test_ai_management.py -q -p no:cacheprovider`:
+  115 passed, 1 Starlette deprecation warning.
+* `scripts/check.ps1`: all checks passed. Backend 889 passed, 21 skipped, 1 warning; OpenAPI contract current;
+  frontend typecheck and lint passed; frontend 58 passed.
+* The opt-in Windows Credential Manager/ownership and Job Object tests were skipped under default settings;
+  the symlink test was skipped because WinError 1314 denied the required privilege. No real credentials were used.
+* OpenAPI was regenerated with `uv run --frozen python -m app openapi --output openapi.json` and
+  `npm run gen:api`; the generated frontend types passed the contract check.
 * Not accepted yet: the remediation awaits Codex's independent review.
 
 ## Not in M3.0-A
@@ -149,12 +165,11 @@ on these application-managed tables are unsupported. If found, the migration ref
 * Archive does not yet block new jobs, because no project-scoped job type exists. Enforce it in the batch that
   first enqueues project work.
 * Internal legacy IDs remain unchanged for database relationships and job-folder attribution. Each project has
-  a separate deterministic public UUID used in API paths and pagination; legacy IDs are not exposed as path
-  identifiers or in API responses/cursors.
+  a separate deterministic public UUID used in API paths, pagination, and job/usage `project_id` response
+  fields. Legacy IDs are not exposed as API project attribution identifiers or cursors.
 * Migration preflight refuses to rebuild tables when unsupported custom triggers are attached to `jobs`,
-  `ai_usage`, or `projects`; the application itself defines none.
-* Job and AI usage responses still report the internal `project_id`, which is not the public project `id`.
-  Mapping them in the API is left for the batch that adds project-scoped jobs or the project UI.
+  `ai_usage`, or `projects`; migration 0006 also refuses unsupported project indexes and dependent views before
+  changing the database. The application itself defines none of these custom objects.
 * Legacy IDs containing characters Windows forbids in folder names (such as `"`) or longer than 255
   characters cannot become job folders on Windows. This was already true before 0005/0006; `job_directory`
   is unchanged.

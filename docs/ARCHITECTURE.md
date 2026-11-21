@@ -224,12 +224,14 @@ Code: `backend/app/projects/`, `backend/app/api/projects.py`, migrations `0005` 
   `expected_version`, `409` when stale or archived), `archive`, `unarchive`. There is no delete route.
 * Migration 0005 gives every pre-existing non-NULL `project_id` a `legacy_unresolved` placeholder whose internal
   ID is that exact value. Migration 0006 adds a deterministic path-safe public UUID. Legacy job/usage attribution
-  and job folders stay unchanged. Project responses and cursors expose only public UUIDs; the jobs and AI usage
-  APIs still report the internal `project_id` (not the public `id`).
+  and job folders stay unchanged. Project routes, cursors, and job/AI usage `project_id` response fields expose
+  only public UUIDs; stored foreign keys and folder attribution continue to use internal IDs.
 * **Custom SQLite triggers on application tables are unsupported.** Both migrations refuse, before any change,
   when a trigger is attached to a table they rebuild.
   They refuse non-text attribution or pre-existing foreign key violations, verify data preservation, and run in
   one transaction with foreign keys off for table rebuilds and a full `foreign_key_check` before commit.
+* Migration 0006 preserves the application-defined project index and refuses before changes if it finds any
+  other project index or a dependent view, since those objects cannot be guaranteed through the SQLite rebuild.
 * Not yet: archive does not block new jobs (no project-scoped job types exist yet), and there is no project UI.
 
 ## 6. Milestones
