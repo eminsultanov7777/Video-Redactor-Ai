@@ -227,7 +227,8 @@ Code: `backend/app/projects/`, `backend/app/api/projects.py`, migrations `0005` 
   ID is that exact value. Migration 0006 adds a deterministic path-safe public UUID. Legacy job/usage attribution
   and job folders stay unchanged. Project routes, cursors, and job/AI usage `project_id` response fields expose
   only public UUIDs; stored foreign keys and folder attribution continue to use internal IDs.
-* **Custom SQLite triggers on application tables are unsupported.** Both migrations refuse, before any change,
+* **Custom SQLite triggers on application tables are unsupported** (the application's own research
+  triggers from migration 0007 are part of the schema). Both migrations refuse, before any change,
   when a trigger is attached to a table they rebuild.
 * **Custom indexes on application tables are not guaranteed.**
   * Migration 0005 supports only plain, full indexes on `jobs` and `ai_usage`.
@@ -245,6 +246,38 @@ Code: `backend/app/projects/`, `backend/app/api/projects.py`, migrations `0005` 
   other project index or a dependent view, since those objects cannot be guaranteed through the SQLite rebuild.
 * Not yet: archive does not block new jobs (no project-scoped job types exist yet), and there is no project UI.
 
+## 5c. Research foundation (M3.0-B backend)
+
+Code: `backend/app/research/` (`sources.py`, `packages.py`, `plans.py`, `common.py`), `backend/app/api/research.py`,
+migration `0007`. Branch `feature/m3-0-b-backend`. Contract: `docs/roadmap/M3_0_B_API_CONTRACT.md`. No AI provider
+is called.
+
+* **Sources:** manual admission of URL, text or file sources with provenance, a category, a rights status and a
+  terms note. Nothing is fetched (the feed allowlist is empty). Provenance is immutable; archive and unarchive
+  are the only changes.
+* **Snapshots:** append-only versions whose bytes are private create-only files under
+  `DATA_ROOT/projects/<project>/research/sources/<source>/snapshots/`, with paths built from public UUIDs.
+  * SHA-256 and size are computed by the backend. Every content read re-verifies them, and a mismatch or missing
+    file is reported or refused, never repaired.
+  * Rows and the file are written in one transaction, and the file is removed if the transaction fails.
+  * Text types and PDF/PNG/JPEG are accepted, with magic-byte checks and size limits.
+* **Research packages:** immutable versions with ordered claims (criticality and a human-set disposition) and
+  evidence.
+  * Evidence cites a same-project snapshot by its hash through a locator (`text_quote`, `char_range`, `page`,
+    `section`) that is checked against the verified content.
+  * Each version has a canonical `content_sha256`.
+* **Content plans:** immutable versions built on one effectively approved package version.
+* **Approvals:** append-only human decisions bound to `content_sha256`.
+  * Review state (`draft`, `approved`, `rejected`, `stale`) is computed on read.
+  * A newer snapshot of a cited source, or a newer package version, makes the package version stale. That
+    makes dependent plan versions stale, which blocks approval and new plan versions.
+  * Unresolved critical claims block package approval.
+* **Immutability:** application-defined triggers from `0007` make snapshots, versions, claims, evidence,
+  approvals, packages and plans immutable, forbid deleting sources, and freeze source provenance. Every
+  foreign key is `RESTRICT`.
+* **Not yet:** URL or feed fetching, extraction, AI agents, scripts, and the Research Hub UI (Codex owns the
+  frontend).
+
 ## 6. Milestones
 
 | # | Milestone | Status |
@@ -252,7 +285,7 @@ Code: `backend/app/projects/`, `backend/app/api/projects.py`, migrations `0005` 
 | M0 | Skeleton: layout, API + worker + SPA, SQLite baseline, local security, backup | done |
 | M1 | Job queue, worker lifecycle, job logs, Dashboard v0 | done |
 | M2 | AI Provider Manager, secrets, cost ledger | implemented on `feature/m2-ai-provider-gateway`; release blocked by open gates (see the M2 release checklist) |
-| M3 | Research Hub, Script Studio | in progress on `feature/m3-foundation` (M3.0-A projects) |
+| M3 | Research Hub, Script Studio | in progress: M3.0-A projects on `feature/m3-foundation`; M3.0-B research backend on `feature/m3-0-b-backend` |
 | M4 | Asset library, Production Studio (FFmpeg, subtitles, handoff) | planned |
 | M5 | Review & Publishing (YouTube) | planned |
 | M6 | Analytics | planned |

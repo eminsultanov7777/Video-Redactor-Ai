@@ -79,7 +79,7 @@ def _projects(path: Path) -> dict[str, tuple]:
 
 def _upgrade(layout) -> None:
     assert cli.main(["db", "upgrade"]) == 0
-    assert current_revision(layout.database_path) == head_revision() == "0006"
+    assert current_revision(layout.database_path) == head_revision()
 
 
 def _assert_schema_and_integrity(path: Path) -> None:

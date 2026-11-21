@@ -113,6 +113,30 @@ def atomic_write_bytes(
         raise
 
 
+def atomic_create_bytes(target: Path, data: bytes) -> Path:
+    """Write ``data`` to a new file at ``target``, never replacing an existing file.
+
+    The bytes go to a flushed, fsynced same-directory stage that is then hard-linked to ``target``. The link
+    fails with :class:`FileExistsError` if ``target`` already exists, on every platform, so an existing
+    artifact can never be overwritten. The stage is always removed.
+    """
+    target.parent.mkdir(parents=True, exist_ok=True)
+    temporary = staged_path(target)
+    fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    try:
+        with os.fdopen(fd, "wb", closefd=True) as handle:
+            handle.write(data)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.link(temporary, target)
+        return target
+    finally:
+        try:
+            temporary.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
 def atomic_write_text(target: Path, text: str, **kwargs: object) -> Path:
     return atomic_write_bytes(target, text.encode("utf-8"), **kwargs)
 

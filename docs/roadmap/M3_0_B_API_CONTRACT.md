@@ -224,12 +224,14 @@ research package version.
 * **`ReviewOut`:** `{state, is_latest, decided_at, stale_reasons: string[]}`, computed on every read, so it never
   silently stays approved.
 
+The state is resolved in this order of precedence: `rejected`, then `stale`, then `approved`, then `draft`.
+
 | `state` | When |
 |---|---|
-| `draft` | No human decision yet, and not stale |
-| `approved` | The latest decision is `approved`, the version is the package's or plan's latest version, and it is not stale |
-| `rejected` | The latest decision is `rejected` |
-| `stale` | Upstream changed after the version was created, whatever the decision |
+| `rejected` | The latest human decision is `rejected`. This takes precedence over staleness. |
+| `stale` | `stale_reasons` is not empty: upstream content changed, or the version was superseded, so any earlier approval no longer counts |
+| `approved` | The latest decision is `approved` and there are no stale reasons |
+| `draft` | No decision yet and no stale reasons |
 
 * **Stale rules:**
   * A package version is **stale** if any cited snapshot is no longer the latest snapshot of its source.

@@ -119,6 +119,287 @@ class Project(Base):
     )
 
 
+# --------------------------------------------------------------------------- research (M3.0-B)
+# Blueprint §9: source_records, source_snapshots, claims, claim_evidence, research_packages, content_plans.
+# Every table has an internal INTEGER key and a public UUID; only the public UUID leaves the backend. Snapshots,
+# versions, claims, evidence and approvals are immutable (triggers in migration 0007), and nothing is deleted.
+
+SOURCE_KINDS = ("url", "text", "file")
+SOURCE_CATEGORIES = ("official", "licensed", "user_provided", "secondary", "unknown")
+SOURCE_RIGHTS_STATUSES = ("unknown", "public_reference", "licensed", "user_owned", "restricted")
+SOURCE_STATUSES = ("active", "archived")
+SOURCE_ORIGIN_POLICIES = ("manual",)
+SNAPSHOT_TEXT_TYPES = ("text/plain", "text/markdown", "text/html", "application/json")
+SNAPSHOT_FILE_TYPES = ("application/pdf", "image/png", "image/jpeg")
+SNAPSHOT_CONTENT_TYPES = SNAPSHOT_TEXT_TYPES + SNAPSHOT_FILE_TYPES
+SNAPSHOT_CAPTURE_METHODS = ("manual_text", "manual_file")
+SNAPSHOT_TEXT_MAX_BYTES = 1_000_000
+SNAPSHOT_FILE_MAX_BYTES = 10_000_000
+CLAIM_CRITICALITIES = ("low", "medium", "high", "critical")
+CLAIM_DISPOSITIONS = ("unresolved", "supported", "contradicted", "opinion")
+EVIDENCE_RELATIONS = ("supports", "contradicts", "context")
+EVIDENCE_LOCATOR_TYPES = ("text_quote", "char_range", "page", "section")
+APPROVAL_DECISIONS = ("approved", "rejected")
+APPROVAL_REVIEWERS = ("local_user",)
+_SHA256_GLOB = "[0-9a-f]" * 64
+
+
+def _uuid_check() -> CheckConstraint:
+    return CheckConstraint(f"length(public_id) = 36 AND public_id GLOB '{PUBLIC_ID_GLOB}'", name="public_id_format")
+
+
+def _sha_check(column: str, *, nullable: bool = False) -> CheckConstraint:
+    rule = f"length({column}) = 64 AND {column} GLOB '{_SHA256_GLOB}'"
+    return CheckConstraint(f"{column} IS NULL OR ({rule})" if nullable else rule, name=f"{column}_format")
+
+
+def _length(column: str, low: int, high: int, *, nullable: bool = True) -> CheckConstraint:
+    rule = f"length({column}) BETWEEN {low} AND {high}"
+    return CheckConstraint(f"{column} IS NULL OR {rule}" if nullable else rule, name=f"{column}_length")
+
+
+class Source(Base):
+    """A research source admitted to a project. Provenance columns are immutable; never deleted."""
+
+    __tablename__ = "sources"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    public_id: Mapped[str] = mapped_column(String(36), unique=True)
+    project_id: Mapped[str] = mapped_column(ForeignKey("projects.id", ondelete="RESTRICT"))
+    kind: Mapped[str] = mapped_column(String(8))
+    title: Mapped[str] = mapped_column(String(300))
+    url: Mapped[str | None] = mapped_column(String(2048))
+    source_category: Mapped[str] = mapped_column(String(24))
+    rights_status: Mapped[str] = mapped_column(String(24))
+    terms_note: Mapped[str | None] = mapped_column(String(1000))
+    publisher: Mapped[str | None] = mapped_column(String(300))
+    author: Mapped[str | None] = mapped_column(String(300))
+    #: ``YYYY-MM-DD`` when known; NULL otherwise (never invented).
+    published_on: Mapped[str | None] = mapped_column(String(10))
+    origin_policy: Mapped[str] = mapped_column(String(16))
+    status: Mapped[str] = mapped_column(String(16))
+    version: Mapped[int] = mapped_column(Integer, server_default=text("1"))
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime)
+    updated_at: Mapped[datetime] = mapped_column(UTCDateTime)
+    archived_at: Mapped[datetime | None] = mapped_column(UTCDateTime)
+    admission_idempotency_key: Mapped[str | None] = mapped_column(String(128), unique=True)
+    admission_request_sha256: Mapped[str | None] = mapped_column(String(64))
+    __table_args__ = (
+        _uuid_check(),
+        CheckConstraint(f"kind IN ({_sql_values(SOURCE_KINDS)})", name="kind"),
+        CheckConstraint("kind <> 'url' OR url IS NOT NULL", name="url_kind_has_url"),
+        _length("title", 1, 300, nullable=False),
+        CheckConstraint("url IS NULL OR (length(url) BETWEEN 1 AND 2048 AND "
+                        "(url GLOB 'http://?*' OR url GLOB 'https://?*'))", name="url_scheme"),
+        CheckConstraint(f"source_category IN ({_sql_values(SOURCE_CATEGORIES)})", name="source_category"),
+        CheckConstraint(f"rights_status IN ({_sql_values(SOURCE_RIGHTS_STATUSES)})", name="rights_status"),
+        _length("terms_note", 1, 1000),
+        _length("publisher", 1, 300),
+        _length("author", 1, 300),
+        CheckConstraint("published_on IS NULL OR published_on GLOB "
+                        "'[0-9][0-9][0-9][0-9]-[0-1][0-9]-[0-3][0-9]'", name="published_on_format"),
+        CheckConstraint(f"origin_policy IN ({_sql_values(SOURCE_ORIGIN_POLICIES)})", name="origin_policy"),
+        CheckConstraint(f"status IN ({_sql_values(SOURCE_STATUSES)})", name="status"),
+        CheckConstraint("version >= 1", name="version_positive"),
+        CheckConstraint("(status = 'archived') = (archived_at IS NOT NULL)", name="archived_at_consistency"),
+        CheckConstraint("(admission_idempotency_key IS NULL) = (admission_request_sha256 IS NULL)",
+                        name="admission_idempotency_pair"),
+        _sha_check("admission_request_sha256", nullable=True),
+        Index(None, "project_id", "created_at"),
+    )
+
+
+class SourceSnapshot(Base):
+    """An immutable captured version of a source. The bytes live in a private file under DATA_ROOT."""
+
+    __tablename__ = "source_snapshots"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    public_id: Mapped[str] = mapped_column(String(36), unique=True)
+    source_id: Mapped[int] = mapped_column(ForeignKey("sources.id", ondelete="RESTRICT"))
+    version: Mapped[int] = mapped_column(Integer)
+    captured_at: Mapped[datetime] = mapped_column(UTCDateTime)
+    capture_method: Mapped[str] = mapped_column(String(16))
+    content_type: Mapped[str] = mapped_column(String(32))
+    #: Relative to DATA_ROOT, generated by the backend (never from user input).
+    artifact_path: Mapped[str] = mapped_column(String(512), unique=True)
+    size_bytes: Mapped[int] = mapped_column(Integer)
+    sha256: Mapped[str] = mapped_column(String(64))
+    original_filename: Mapped[str | None] = mapped_column(String(255))
+    retrieved_at: Mapped[datetime | None] = mapped_column(UTCDateTime)
+    capture_note: Mapped[str | None] = mapped_column(String(1000))
+    idempotency_key: Mapped[str | None] = mapped_column(String(128), unique=True)
+    request_sha256: Mapped[str | None] = mapped_column(String(64))
+    __table_args__ = (
+        _uuid_check(),
+        CheckConstraint("version >= 1", name="version_positive"),
+        CheckConstraint(f"content_type IN ({_sql_values(SNAPSHOT_CONTENT_TYPES)})", name="content_type"),
+        CheckConstraint(
+            f"(capture_method = 'manual_text' AND content_type IN ({_sql_values(SNAPSHOT_TEXT_TYPES)}) "
+            f"AND size_bytes BETWEEN 1 AND {SNAPSHOT_TEXT_MAX_BYTES}) OR "
+            f"(capture_method = 'manual_file' AND content_type IN ({_sql_values(SNAPSHOT_FILE_TYPES)}) "
+            f"AND size_bytes BETWEEN 1 AND {SNAPSHOT_FILE_MAX_BYTES})",
+            name="capture_type_size"),
+        CheckConstraint("artifact_path GLOB 'projects/*' AND artifact_path NOT GLOB '*..*' AND "
+                        "artifact_path NOT GLOB '*\\*' AND length(artifact_path) <= 512", name="artifact_path_safe"),
+        _sha_check("sha256"),
+        _length("original_filename", 1, 255),
+        _length("capture_note", 1, 1000),
+        CheckConstraint("(idempotency_key IS NULL) = (request_sha256 IS NULL)", name="idempotency_pair"),
+        _sha_check("request_sha256", nullable=True),
+        UniqueConstraint("source_id", "version"),
+    )
+
+
+class ResearchPackage(Base):
+    """A project's research package identity; its content lives in immutable versions."""
+
+    __tablename__ = "research_packages"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    public_id: Mapped[str] = mapped_column(String(36), unique=True)
+    project_id: Mapped[str] = mapped_column(ForeignKey("projects.id", ondelete="RESTRICT"))
+    title: Mapped[str] = mapped_column(String(300))
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime)
+    __table_args__ = (_uuid_check(), _length("title", 1, 300, nullable=False), Index(None, "project_id", "created_at"))
+
+
+class ResearchPackageVersion(Base):
+    """An immutable, complete research statement; ``content_sha256`` covers its claims and cited snapshot hashes."""
+
+    __tablename__ = "research_package_versions"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    public_id: Mapped[str] = mapped_column(String(36), unique=True)
+    package_id: Mapped[int] = mapped_column(ForeignKey("research_packages.id", ondelete="RESTRICT"))
+    version: Mapped[int] = mapped_column(Integer)
+    topic: Mapped[str] = mapped_column(String(500))
+    summary: Mapped[str | None] = mapped_column(Text)
+    content_sha256: Mapped[str] = mapped_column(String(64))
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime)
+    __table_args__ = (
+        _uuid_check(),
+        CheckConstraint("version >= 1", name="version_positive"),
+        _length("topic", 1, 500, nullable=False),
+        _length("summary", 1, 20000),
+        _sha_check("content_sha256"),
+        UniqueConstraint("package_id", "version"),
+    )
+
+
+class Claim(Base):
+    """An atomic statement in one package version. The disposition is set by a human, never by a model."""
+
+    __tablename__ = "claims"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    public_id: Mapped[str] = mapped_column(String(36), unique=True)
+    package_version_id: Mapped[int] = mapped_column(ForeignKey("research_package_versions.id", ondelete="RESTRICT"))
+    ordinal: Mapped[int] = mapped_column(Integer)
+    statement: Mapped[str] = mapped_column(String(1000))
+    criticality: Mapped[str] = mapped_column(String(16))
+    disposition: Mapped[str] = mapped_column(String(16))
+    __table_args__ = (
+        _uuid_check(),
+        CheckConstraint("ordinal >= 1", name="ordinal_positive"),
+        _length("statement", 1, 1000, nullable=False),
+        CheckConstraint(f"criticality IN ({_sql_values(CLAIM_CRITICALITIES)})", name="criticality"),
+        CheckConstraint(f"disposition IN ({_sql_values(CLAIM_DISPOSITIONS)})", name="disposition"),
+        UniqueConstraint("package_version_id", "ordinal"),
+    )
+
+
+class ClaimEvidence(Base):
+    """A claim's citation of one exact snapshot (by hash) with a validated locator."""
+
+    __tablename__ = "claim_evidence"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    public_id: Mapped[str] = mapped_column(String(36), unique=True)
+    claim_id: Mapped[int] = mapped_column(ForeignKey("claims.id", ondelete="RESTRICT"))
+    snapshot_id: Mapped[int] = mapped_column(ForeignKey("source_snapshots.id", ondelete="RESTRICT"))
+    ordinal: Mapped[int] = mapped_column(Integer)
+    relation: Mapped[str] = mapped_column(String(16))
+    locator_type: Mapped[str] = mapped_column(String(16))
+    locator: Mapped[str] = mapped_column(String(2000))
+    excerpt_sha256: Mapped[str | None] = mapped_column(String(64))
+    #: The snapshot hash at citation time; the version's content hash includes it.
+    snapshot_sha256: Mapped[str] = mapped_column(String(64))
+    __table_args__ = (
+        _uuid_check(),
+        CheckConstraint("ordinal >= 1", name="ordinal_positive"),
+        CheckConstraint(f"relation IN ({_sql_values(EVIDENCE_RELATIONS)})", name="relation"),
+        CheckConstraint(f"locator_type IN ({_sql_values(EVIDENCE_LOCATOR_TYPES)})", name="locator_type"),
+        _length("locator", 1, 2000, nullable=False),
+        _sha_check("excerpt_sha256", nullable=True),
+        _sha_check("snapshot_sha256"),
+        UniqueConstraint("claim_id", "ordinal"),
+        Index(None, "snapshot_id"),
+    )
+
+
+class ContentPlan(Base):
+    """A project's content plan identity; its content lives in immutable versions."""
+
+    __tablename__ = "content_plans"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    public_id: Mapped[str] = mapped_column(String(36), unique=True)
+    project_id: Mapped[str] = mapped_column(ForeignKey("projects.id", ondelete="RESTRICT"))
+    title: Mapped[str] = mapped_column(String(300))
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime)
+    __table_args__ = (_uuid_check(), _length("title", 1, 300, nullable=False), Index(None, "project_id", "created_at"))
+
+
+class ContentPlanVersion(Base):
+    """An immutable plan built on one exact research package version."""
+
+    __tablename__ = "content_plan_versions"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    public_id: Mapped[str] = mapped_column(String(36), unique=True)
+    plan_id: Mapped[int] = mapped_column(ForeignKey("content_plans.id", ondelete="RESTRICT"))
+    version: Mapped[int] = mapped_column(Integer)
+    package_version_id: Mapped[int] = mapped_column(ForeignKey("research_package_versions.id", ondelete="RESTRICT"))
+    format: Mapped[str] = mapped_column(String(16))
+    angle: Mapped[str] = mapped_column(String(500))
+    hook: Mapped[str | None] = mapped_column(String(500))
+    audience_promise: Mapped[str | None] = mapped_column(String(500))
+    outline: Mapped[str] = mapped_column(Text)
+    content_sha256: Mapped[str] = mapped_column(String(64))
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime)
+    __table_args__ = (
+        _uuid_check(),
+        CheckConstraint("version >= 1", name="version_positive"),
+        CheckConstraint(f"format IN ({_sql_values(PROJECT_FORMATS)})", name="format"),
+        _length("angle", 1, 500, nullable=False),
+        _length("hook", 1, 500),
+        _length("audience_promise", 1, 500),
+        _length("outline", 1, 20000, nullable=False),
+        _sha_check("content_sha256"),
+        UniqueConstraint("plan_id", "version"),
+        Index(None, "package_version_id"),
+    )
+
+
+class Approval(Base):
+    """An append-only human decision on exactly one package or plan version, bound to its content hash."""
+
+    __tablename__ = "approvals"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    public_id: Mapped[str] = mapped_column(String(36), unique=True)
+    package_version_id: Mapped[int | None] = mapped_column(
+        ForeignKey("research_package_versions.id", ondelete="RESTRICT"))
+    plan_version_id: Mapped[int | None] = mapped_column(ForeignKey("content_plan_versions.id", ondelete="RESTRICT"))
+    decision: Mapped[str] = mapped_column(String(16))
+    target_sha256: Mapped[str] = mapped_column(String(64))
+    reviewer: Mapped[str] = mapped_column(String(32))
+    note: Mapped[str | None] = mapped_column(String(1000))
+    decided_at: Mapped[datetime] = mapped_column(UTCDateTime)
+    __table_args__ = (
+        _uuid_check(),
+        CheckConstraint("(package_version_id IS NULL) <> (plan_version_id IS NULL)", name="exactly_one_target"),
+        CheckConstraint(f"decision IN ({_sql_values(APPROVAL_DECISIONS)})", name="decision"),
+        CheckConstraint(f"reviewer IN ({_sql_values(APPROVAL_REVIEWERS)})", name="reviewer"),
+        _sha_check("target_sha256"),
+        _length("note", 1, 1000),
+        Index(None, "package_version_id", "decided_at"),
+        Index(None, "plan_version_id", "decided_at"),
+    )
+
+
 WORKER_STATUSES = ("running", "stopped")
 
 
