@@ -23,7 +23,7 @@ AI credentials (off by default until its release gate passes).
 ## Requirements
 
 * Windows 10/11
-* Python 3.13 and [uv](https://docs.astral.sh/uv/)
+* CPython 3.13.14 and [uv](https://docs.astral.sh/uv/)
 * Node.js 20+ and npm
 * FFmpeg/FFprobe on `PATH` (needed from milestone M4; reported on the
   Diagnostics page)

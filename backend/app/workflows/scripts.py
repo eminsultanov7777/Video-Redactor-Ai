@@ -22,15 +22,18 @@ from sqlalchemy import func, select
 from app.db.engine import Database
 from app.db.models import (
     FINDING_ASSESSMENTS, Claim, ContentPlan, ContentPlanVersion, FactCheckFinding, FactCheckReport, Project, Script,
-    ScriptClaimRef, ScriptVersion, SnapshotExtraction, SourceSnapshot, WorkflowStageOutput, WorkflowStageRun, utc_now,
+    ScriptClaimRef, ScriptVersion, SnapshotExtraction, Source, SourceSnapshot, WorkflowStageOutput,
+    WorkflowStageRun, utc_now,
 )
 from app.research.common import (
     ResearchConflictError, ResearchNotFoundError, ResearchValidationError, SnapshotIntegrityError, canonical_sha256,
     clean_text, new_public_id, reject_credentials,
 )
 from app.research.plans import plan_version_review
+from app.research.sources import read_artifact
 from app.runtime.atomic import atomic_create_bytes
 from app.storage.paths import DataLayout
+from app.workflows.extractions import verify_extraction
 from app.workflows.state import script_version_review
 
 NARRATION_WORDS_PER_MINUTE = 150
@@ -235,8 +238,8 @@ def persist_script_version(session, layout: DataLayout, written: list[Path], *, 
     return row
 
 
-def persist_fact_check_report(session, *, script_version: ScriptVersion, kind: str, stage_run: WorkflowStageRun,
-                              findings: list[FindingInput], now: datetime,
+def persist_fact_check_report(session, layout: DataLayout, *, script_version: ScriptVersion, kind: str,
+                              stage_run: WorkflowStageRun, findings: list[FindingInput], now: datetime,
                               id_factory: Callable[[], str] = new_public_id) -> FactCheckReport:
     """Insert one report, its findings and its output row in the caller's transaction (spec §3.5). Idempotent per
     ``(stage run, kind)``: an existing report is returned, never duplicated or updated."""
@@ -255,6 +258,9 @@ def persist_fact_check_report(session, *, script_version: ScriptVersion, kind: s
     claims = {claim.public_id: claim.id for claim in session.scalars(select(Claim).join(
         ContentPlanVersion, ContentPlanVersion.package_version_id == Claim.package_version_id)
         .where(ContentPlanVersion.id == script_version.plan_version_id))}
+    script = session.get(Script, script_version.script_id)
+    if script is None:  # pragma: no cover - protected by the version's foreign key
+        raise ResearchConflictError("the script version has no script")
     prepared = []
     for ordinal, finding in enumerate(findings, start=1):
         where = f"findings[{ordinal}]"
@@ -266,15 +272,38 @@ def persist_fact_check_report(session, *, script_version: ScriptVersion, kind: s
         if unknown:
             raise ResearchValidationError(f"{where} cites a claim outside the script's package version")
         snapshot_id = extraction_id = None
+        snapshot = extraction = None
         if finding.snapshot_id is not None:
-            snapshot_id = session.scalar(select(SourceSnapshot.id).where(SourceSnapshot.public_id == finding.snapshot_id))
-            if snapshot_id is None:
+            snapshot = session.scalars(select(SourceSnapshot).where(
+                SourceSnapshot.public_id == finding.snapshot_id)).first()
+            if snapshot is None:
                 raise ResearchValidationError(f"{where} cites an unknown snapshot")
+            snapshot_id = snapshot.id
         if finding.extraction_id is not None:
-            extraction_id = session.scalar(select(SnapshotExtraction.id)
-                                           .where(SnapshotExtraction.public_id == finding.extraction_id))
-            if extraction_id is None:
+            if snapshot is None:
+                raise ResearchValidationError(f"{where}: extraction_id requires snapshot_id")
+            extraction = session.scalars(select(SnapshotExtraction).where(
+                SnapshotExtraction.public_id == finding.extraction_id)).first()
+            if extraction is None:
                 raise ResearchValidationError(f"{where} cites an unknown extraction")
+            extraction_id = extraction.id
+            if extraction.snapshot_id != snapshot.id:
+                raise ResearchValidationError(f"{where}: the extraction belongs to a different snapshot")
+            source = session.get(Source, snapshot.source_id)
+            if source is None or source.project_id != script.project_id:
+                raise ResearchValidationError(f"{where}: the cited snapshot and extraction must belong to the script project")
+            try:
+                integrity, data, _raw = verify_extraction(layout, extraction, snapshot)
+            except Exception:
+                raise ResearchConflictError(f"{where}: the cited extraction failed its integrity check") from None
+            if not integrity.valid or data is None:
+                raise ResearchConflictError(f"{where}: the cited extraction failed its integrity check")
+            if finding.quote is not None:
+                if not isinstance(finding.quote, str) or not 1 <= len(finding.quote) <= 2000:
+                    raise ResearchValidationError(f"{where}.quote must be 1 to 2000 characters")
+                reject_credentials({f"{where}.quote": finding.quote})
+                if finding.quote not in data.decode("utf-8"):
+                    raise ResearchValidationError(f"{where}.quote does not occur exactly in the verified extraction")
         prepared.append((finding, snapshot_id, extraction_id))
     canonical = {"kind": f"fact_check_report.{kind}", "script_version_id": script_version.public_id,
                  "script_sha256": script_version.content_sha256, "stage_run_id": stage_run.public_id,
@@ -409,6 +438,7 @@ def report_view(session, report: FactCheckReport, version: ScriptVersion, stage_
         reasons.append("the report is not bound to the script's content hash")
     rows = list(session.scalars(select(FactCheckFinding).where(FactCheckFinding.report_id == report.id)
                                 .order_by(FactCheckFinding.ordinal)))
+    script = session.get(Script, version.script_id)
     claim_ids = set()
     findings = []
     for row in rows:
@@ -416,8 +446,47 @@ def report_view(session, report: FactCheckReport, version: ScriptVersion, stage_
         claim_ids.update(ids)
         snapshot = session.get(SourceSnapshot, row.snapshot_id) if row.snapshot_id else None
         extraction = session.get(SnapshotExtraction, row.extraction_id) if row.extraction_id else None
+        if row.snapshot_id is not None:
+            prefix = f"finding {row.public_id}"
+            if snapshot is None:
+                reasons.append(f"{prefix} snapshot is missing")
+            else:
+                try:
+                    raw = read_artifact(layout, snapshot)
+                    raw_valid = (raw is not None and len(raw) == snapshot.size_bytes
+                                 and hashlib.sha256(raw).hexdigest() == snapshot.sha256)
+                except Exception:
+                    raw_valid = False
+                if not raw_valid:
+                    reasons.append(f"{prefix} snapshot failed integrity")
         if snapshot is not None and latest_snapshot_version(session, snapshot.source_id) > snapshot.version:
             reasons.append(f"cited snapshot {snapshot.public_id} is no longer the latest capture of its source")
+        if row.extraction_id is not None:
+            prefix = f"finding {row.public_id}"
+            if snapshot is None:
+                reasons.append(f"{prefix} extraction has no cited snapshot")
+            elif extraction is None:
+                reasons.append(f"{prefix} extraction is missing")
+            elif extraction.snapshot_id != snapshot.id:
+                reasons.append(f"{prefix} extraction does not belong to its cited snapshot")
+            else:
+                source = session.get(Source, snapshot.source_id)
+                if script is None or source is None or source.project_id != script.project_id:
+                    reasons.append(f"{prefix} extraction is outside the script project")
+                try:
+                    integrity, data, _raw = verify_extraction(layout, extraction, snapshot)
+                except Exception:
+                    integrity, data = None, None
+                if integrity is None or not integrity.valid or data is None:
+                    reasons.append(f"{prefix} extraction failed integrity")
+                elif row.quote is not None:
+                    try:
+                        reject_credentials({f"{prefix}.quote": row.quote})
+                        quote_valid = 1 <= len(row.quote) <= 2000 and row.quote in data.decode("utf-8")
+                    except (ResearchValidationError, UnicodeDecodeError):
+                        quote_valid = False
+                    if not quote_valid:
+                        reasons.append(f"{prefix} quote does not match its verified extraction")
         findings.append(FindingView(row.public_id, row.ordinal, row.origin, row.code, row.scene, row.sentence,
                                     row.assessment, ids, row.quote, snapshot.public_id if snapshot else None,
                                     extraction.public_id if extraction else None, row.note, bool(row.blocking)))

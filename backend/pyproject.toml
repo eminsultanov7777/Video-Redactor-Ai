@@ -6,7 +6,7 @@ build-backend = "hatchling.build"
 name = "gta6-media-studio"
 version = "0.1.0"
 description = "Local-first backend for GTA VI Media Studio"
-requires-python = ">=3.13,<3.14"
+requires-python = "==3.13.14"
 dependencies = [
     "fastapi==0.121.0",
     "uvicorn[standard]==0.38.0",

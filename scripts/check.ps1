@@ -21,6 +21,9 @@ function Invoke-Step([string]$Name, [string]$Directory, [scriptblock]$Command) {
     }
 }
 
+Invoke-Step 'pinned Python runtime' $backend {
+    uv run --frozen python -c "import sys; print(sys.version); raise SystemExit(sys.version_info[:3] != (3, 13, 14))"
+}
 Invoke-Step 'backend tests' $backend { uv run --frozen pytest -q -p no:cacheprovider }
 
 Invoke-Step 'API contract is current' $frontend {

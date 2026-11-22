@@ -22,6 +22,8 @@ import re
 from dataclasses import dataclass
 from html.parser import HTMLParser
 
+from app.runtime.interpreter import unsupported_python_message
+
 EXTRACTOR_ID = "html-text/1"
 MAX_CHARACTERS = 200_000
 TRUNCATION_MARKER = f"\n\n[TRUNCATED at {MAX_CHARACTERS} characters]"
@@ -117,6 +119,9 @@ class _Extractor(HTMLParser):
 
 def extract_html_text(raw: bytes) -> ExtractionResult:
     """Extract ``html-text/1`` text from the raw (UTF-8) snapshot bytes."""
+    runtime_problem = unsupported_python_message()
+    if runtime_problem:
+        raise ExtractionError(f"HTML extraction is disabled: {runtime_problem}")
     try:
         source = raw.decode("utf-8")
     except UnicodeDecodeError:

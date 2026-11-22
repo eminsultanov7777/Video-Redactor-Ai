@@ -31,7 +31,7 @@ system.
 
 * **Frontend** — React + TypeScript + Vite, React Router, TanStack Query.
   Types are generated from the backend OpenAPI schema.
-* **Backend** — Python 3.13, FastAPI, synchronous SQLAlchemy 2.0, Alembic.
+* **Backend** — CPython 3.13.14, FastAPI, synchronous SQLAlchemy 2.0, Alembic.
 * **Database** — one SQLite file. Startup refuses a schema that is not at the
   Alembic head.
 * **Storage** — local filesystem under `DATA_ROOT`
