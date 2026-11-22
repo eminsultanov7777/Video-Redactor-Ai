@@ -100,6 +100,11 @@ class ProjectView:
     created_at: datetime
     updated_at: datetime
     archived_at: datetime | None
+    #: M3.1 cloud opt-in (migration 0008): confidential unless explicitly opted in. Changed only by the
+    #: cloud-processing enable/disable actions (``app.workflows.cloud``), never by :meth:`ProjectService.update`.
+    confidential: bool
+    cloud_opt_in_version: str | None
+    cloud_opt_in_at: datetime | None
 
 
 @dataclass(frozen=True)
@@ -121,6 +126,10 @@ def _view(row: Project) -> ProjectView:
         default_format=ProjectFormat(row.default_format) if row.default_format else None,
         default_language=row.default_language, version=row.version, created_at=row.created_at,
         updated_at=row.updated_at, archived_at=row.archived_at,
+        # Fail closed: anything other than an explicit, consistent opt-in is reported as confidential.
+        confidential=not (row.confidential == 0 and row.cloud_opt_in_version is not None
+                          and row.cloud_opt_in_at is not None),
+        cloud_opt_in_version=row.cloud_opt_in_version, cloud_opt_in_at=row.cloud_opt_in_at,
     )
 
 
@@ -183,6 +192,7 @@ class ProjectService:
             id=internal_id, public_id=public_id_for(internal_id), name=name, status=ProjectStatus.ACTIVE.value, origin=ProjectOrigin.USER.value,
             default_format=default_format.value if default_format else None, default_language=default_language,
             version=1, created_at=now, updated_at=now, archived_at=None,
+            confidential=1, cloud_opt_in_version=None, cloud_opt_in_at=None,  # every new project is confidential
         )
         with self.database.write() as session:
             session.add(row)

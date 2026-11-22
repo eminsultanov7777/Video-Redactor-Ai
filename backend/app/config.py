@@ -48,6 +48,13 @@ class Settings(BaseSettings):
     #: Ownership protection, the read-only credential inventory and every other AI function stay
     #: enabled either way.
     enable_credential_cleanup: bool = False
+    #: M3.1 AI workflows (``STUDIO_ENABLE_AI_WORKFLOWS``). Off by default: while off, the workflow job types are not
+    #: registered and the authorization and stage-start routes return 409. Turning it on is a recorded owner decision
+    #: (M3.1 spec §2); M3.1-A has no stage handlers at all, so stage starts stay refused either way.
+    enable_ai_workflows: bool = False
+    #: Largest accepted HTTP request body, counted over the bytes actually received (chunked bodies included), before
+    #: any JSON parsing. The largest legitimate body is a 10 MB file snapshot in base64 (about 13.4 MB).
+    max_request_body_bytes: int = Field(default=16 * 1024 * 1024, ge=64 * 1024, le=64 * 1024 * 1024)
 
     @field_validator("data_root")
     @classmethod

@@ -16,6 +16,10 @@ from app.db.schema import alembic_config, current_revision, ensure_database, hea
 from tests.test_db_baseline import check_constraint_names, model_check_constraint_names, schema_differences
 
 NOW = "2026-11-22T00:00:00.000000Z"
+M0007_TRIGGERS = tuple(
+    f"trg_{table}_no_{event}" for table in ("source_snapshots", "research_package_versions", "claims", "claim_evidence",
+                                           "content_plan_versions", "approvals", "research_packages", "content_plans")
+    for event in ("update", "delete")) + ("trg_sources_no_delete", "trg_sources_provenance_immutable")
 TABLES = {"sources", "source_snapshots", "research_packages", "research_package_versions", "claims", "claim_evidence",
           "content_plans", "content_plan_versions", "approvals"}
 
@@ -46,10 +50,11 @@ def _project(connection, internal_id: str = "p1") -> str:
 def test_fresh_database_has_tables_triggers_and_restrictive_foreign_keys(layout):
     ensure_database(layout.database_path)
     path = layout.database_path
-    assert current_revision(path) == head_revision() == "0007"
+    assert current_revision(path) == head_revision()
     assert TABLES <= _names(path, "table")
     triggers = _names(path, "trigger")
-    assert len({name for name in triggers if name.startswith("trg_")}) == 18
+    assert len({name for name in triggers if name.startswith("trg_")}) >= 18
+    assert set(M0007_TRIGGERS) <= triggers  # every 0007 trigger survives later migrations (0008 rebuilds)
     assert schema_differences(path) == [] and check_constraint_names(path) == model_check_constraint_names()
     connection = connect_raw(path)
     try:
@@ -74,8 +79,13 @@ def test_upgrade_from_0006_keeps_existing_data(layout, settings):
     before = {table: _rows(path, table) for table in ("projects", "jobs", "job_steps", "job_logs", "ai_usage")}
 
     assert cli.main(["db", "upgrade"]) == 0
-    assert current_revision(path) == "0007"
-    assert {table: _rows(path, table) for table in before} == before
+    assert current_revision(path) == head_revision()
+    after = {table: _rows(path, table) for table in before}
+    # 0008 appends cloud_opt_in_version, cloud_opt_in_at and confidential (= 1) to every existing project.
+    width = len(before["projects"][0])
+    assert [row[width:] for row in after["projects"]] == [(None, None, 1)]
+    after["projects"] = [row[:width] for row in after["projects"]]
+    assert after == before
     (backup,) = layout.folder("backups").glob("*.sqlite")
     assert verify_backup(backup).revision == "0006"
 
@@ -121,4 +131,4 @@ def test_downgrade_is_clean_when_empty_and_refused_with_research_rows(layout):
     connection.close()
     with pytest.raises(RuntimeError, match="cannot downgrade below 0007"):
         command.downgrade(alembic_config(path), "0006")
-    assert current_revision(path) == "0007" and len(_rows(path, "research_packages")) == 1
+    assert current_revision(path) == head_revision() and len(_rows(path, "research_packages")) == 1

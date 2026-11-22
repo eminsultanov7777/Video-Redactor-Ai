@@ -38,6 +38,9 @@ def test_backup_passes_every_check_and_writes_a_manifest(db_path, layout):
         "projects": 0, "research_package_versions": 0, "research_packages": 0, "settings": 25,
         "source_snapshots": 0, "sources": 0,
         "worker_heartbeats": 0,
+        "ai_run_authorizations": 0, "fact_check_findings": 0, "fact_check_reports": 0, "script_claim_refs": 0,
+        "script_versions": 0, "scripts": 0, "snapshot_extractions": 0, "workflow_runs": 0,
+        "workflow_stage_outputs": 0, "workflow_stage_runs": 0,
     }
     manifest = json.loads(open(report.path[:-len(".sqlite")] + ".json", encoding="utf-8").read())
     assert manifest["sha256"] == report.sha256

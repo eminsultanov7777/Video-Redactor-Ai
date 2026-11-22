@@ -20,7 +20,7 @@ from typing import Any  # noqa: E402
 from fastapi import FastAPI, HTTPException  # noqa: E402
 from fastapi.responses import FileResponse  # noqa: E402
 
-from app.api import ai, jobs, projects, research, system  # noqa: E402
+from app.api import ai, jobs, projects, research, system, workflows  # noqa: E402
 from app.ai.service import create_ai_runtime, default_adapters  # noqa: E402
 from app.config import APP_NAME, APP_VERSION, Settings  # noqa: E402
 from app.db.engine import Database  # noqa: E402
@@ -29,6 +29,7 @@ from app.jobs.catalog import default_registry  # noqa: E402
 from app.jobs.queue import JobQueue  # noqa: E402
 from app.runtime.instance import SingleInstance  # noqa: E402
 from app.runtime.logging_setup import configure_logging  # noqa: E402
+from app.security.body_limit import BodySizeLimitMiddleware  # noqa: E402
 from app.security.local_auth import LocalAccessMiddleware, load_or_create_token  # noqa: E402
 from app.storage.paths import REPOSITORY_ROOT, DataLayout  # noqa: E402
 
@@ -70,8 +71,10 @@ def create_app(settings: Settings | None = None, *, frontend_dist: Path | None =
     app.include_router(ai.router)
     app.include_router(projects.router)
     app.include_router(research.router)
+    app.include_router(workflows.router)
     ai.install_validation_handler(app)
     research.install_validation_handler(app)
+    workflows.install_validation_handler(app)
 
     @app.get("/{path:path}", include_in_schema=False)
     def spa(path: str) -> FileResponse:
@@ -86,6 +89,9 @@ def create_app(settings: Settings | None = None, *, frontend_dist: Path | None =
             return FileResponse(candidate)
         return FileResponse(index, headers={"Cache-Control": "no-cache"})
 
+    # Order: LocalAccessMiddleware runs first (outermost) and refuses unauthenticated requests without reading the
+    # body; the body limit then counts the bytes actually received before anything parses them.
+    app.add_middleware(BodySizeLimitMiddleware, max_body_bytes=settings.max_request_body_bytes)
     app.add_middleware(
         LocalAccessMiddleware, port=settings.api_port, token=lambda: app.state.token,
         extra_origins=settings.dev_origins,

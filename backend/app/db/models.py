@@ -82,6 +82,9 @@ PROJECT_FORMATS = ("short", "long_form")
 #: Canonical lowercase UUID text (8-4-4-4-12 hex), enforced in SQL for ``projects.public_id``.
 _HEX = "[0-9a-f]"
 PUBLIC_ID_GLOB = "-".join(_HEX * n for n in (8, 4, 4, 4, 12))
+CLOUD_OPT_IN_CONSISTENCY = (
+    "(confidential = 1 AND cloud_opt_in_version IS NULL AND cloud_opt_in_at IS NULL) OR "
+    "(confidential = 0 AND cloud_opt_in_version IS NOT NULL AND cloud_opt_in_at IS NOT NULL)")
 
 
 class Project(Base):
@@ -104,6 +107,12 @@ class Project(Base):
     created_at: Mapped[datetime] = mapped_column(UTCDateTime)
     updated_at: Mapped[datetime] = mapped_column(UTCDateTime)
     archived_at: Mapped[datetime | None] = mapped_column(UTCDateTime)
+    #: M3.1 cloud opt-in (spec §5.3.1). Added by migration 0008 with ``ALTER TABLE ADD COLUMN``, in this order.
+    #: Every project is confidential until the user explicitly opts it in; only the two explicit
+    #: cloud-processing actions change these columns.
+    cloud_opt_in_version: Mapped[str | None] = mapped_column(String(64))
+    cloud_opt_in_at: Mapped[datetime | None] = mapped_column(UTCDateTime)
+    confidential: Mapped[int] = mapped_column(Integer, server_default=text("1"))
     __table_args__ = (
         CheckConstraint("length(name) BETWEEN 1 AND 200", name="name_length"),
         CheckConstraint(f"status IN ({_sql_values(PROJECT_STATUSES)})", name="status"),
@@ -115,6 +124,8 @@ class Project(Base):
         CheckConstraint("version >= 1", name="version_positive"),
         CheckConstraint("(status = 'archived') = (archived_at IS NOT NULL)", name="archived_at_consistency"),
         CheckConstraint(f"length(public_id) = 36 AND public_id GLOB '{PUBLIC_ID_GLOB}'", name="public_id_format"),
+        CheckConstraint("confidential IN (0, 1)", name="confidential_bool"),
+        CheckConstraint(CLOUD_OPT_IN_CONSISTENCY, name="cloud_opt_in_consistency"),
         Index(None, "status", "created_at"),
     )
 
@@ -138,9 +149,21 @@ SNAPSHOT_FILE_MAX_BYTES = 10_000_000
 CLAIM_CRITICALITIES = ("low", "medium", "high", "critical")
 CLAIM_DISPOSITIONS = ("unresolved", "supported", "contradicted", "opinion")
 EVIDENCE_RELATIONS = ("supports", "contradicts", "context")
-EVIDENCE_LOCATOR_TYPES = ("text_quote", "char_range", "page", "section")
+#: Raw locators (validated against the raw snapshot bytes) and, since migration 0008, ``extract_quote``
+#: (validated against a verified, re-derivable extraction of the raw snapshot; M3.1 spec §10.3).
+RAW_LOCATOR_TYPES = ("text_quote", "char_range", "page", "section")
+EVIDENCE_LOCATOR_TYPES = RAW_LOCATOR_TYPES + ("extract_quote",)
+#: Who produced a package, plan or script version (migration 0008).
+VERSION_ORIGINS = ("human", "agent")
 APPROVAL_DECISIONS = ("approved", "rejected")
 APPROVAL_REVIEWERS = ("local_user",)
+APPROVAL_EXACTLY_ONE_TARGET = ("(package_version_id IS NOT NULL) + (plan_version_id IS NOT NULL) + "
+                               "(script_version_id IS NOT NULL) = 1")
+APPROVAL_SCRIPT_FIELDS = (
+    "(script_version_id IS NULL AND fact_check_stage_run_id IS NULL AND deterministic_report_sha256 IS NULL "
+    "AND agent_report_sha256 IS NULL AND acknowledged_findings_json IS NULL) OR "
+    "(script_version_id IS NOT NULL AND fact_check_stage_run_id IS NOT NULL AND "
+    "deterministic_report_sha256 IS NOT NULL AND agent_report_sha256 IS NOT NULL)")
 _SHA256_GLOB = "[0-9a-f]" * 64
 
 
@@ -156,6 +179,21 @@ def _sha_check(column: str, *, nullable: bool = False) -> CheckConstraint:
 def _length(column: str, low: int, high: int, *, nullable: bool = True) -> CheckConstraint:
     rule = f"length({column}) BETWEEN {low} AND {high}"
     return CheckConstraint(f"{column} IS NULL OR {rule}" if nullable else rule, name=f"{column}_length")
+
+
+def _origin_checks() -> tuple[CheckConstraint, CheckConstraint]:
+    """``origin`` and its stage run: an agent version always names the stage run that produced it."""
+    return (CheckConstraint(f"origin IN ({_sql_values(VERSION_ORIGINS)})", name="origin"),
+            CheckConstraint("(origin = 'agent') = (created_by_stage_run_id IS NOT NULL)", name="origin_stage_run"))
+
+
+def _bool(column: str) -> CheckConstraint:
+    return CheckConstraint(f"{column} IN (0, 1)", name=f"{column}_bool")
+
+
+def _safe_path(column: str = "artifact_path") -> CheckConstraint:
+    return CheckConstraint(f"{column} GLOB 'projects/*' AND {column} NOT GLOB '*..*' AND "
+                           f"{column} NOT GLOB '*\\*' AND length({column}) <= 512", name=f"{column}_safe")
 
 
 class Source(Base):
@@ -273,6 +311,9 @@ class ResearchPackageVersion(Base):
     summary: Mapped[str | None] = mapped_column(Text)
     content_sha256: Mapped[str] = mapped_column(String(64))
     created_at: Mapped[datetime] = mapped_column(UTCDateTime)
+    origin: Mapped[str] = mapped_column(String(8), server_default=text("'human'"))
+    created_by_stage_run_id: Mapped[int | None] = mapped_column(
+        ForeignKey("workflow_stage_runs.id", ondelete="RESTRICT"))
     __table_args__ = (
         _uuid_check(),
         CheckConstraint("version >= 1", name="version_positive"),
@@ -280,6 +321,8 @@ class ResearchPackageVersion(Base):
         _length("summary", 1, 20000),
         _sha_check("content_sha256"),
         UniqueConstraint("package_id", "version"),
+        *_origin_checks(),
+        Index(None, "created_by_stage_run_id", unique=True),
     )
 
 
@@ -319,6 +362,10 @@ class ClaimEvidence(Base):
     excerpt_sha256: Mapped[str | None] = mapped_column(String(64))
     #: The snapshot hash at citation time; the version's content hash includes it.
     snapshot_sha256: Mapped[str] = mapped_column(String(64))
+    #: ``extract_quote`` only (migration 0008): the verified extraction of the raw snapshot the quote occurs in.
+    #: ``snapshot_id``/``snapshot_sha256`` still name the raw snapshot, so provenance and staleness are unchanged.
+    extraction_id: Mapped[int | None] = mapped_column(ForeignKey("snapshot_extractions.id", ondelete="RESTRICT"))
+    extraction_sha256: Mapped[str | None] = mapped_column(String(64))
     __table_args__ = (
         _uuid_check(),
         CheckConstraint("ordinal >= 1", name="ordinal_positive"),
@@ -327,8 +374,13 @@ class ClaimEvidence(Base):
         _length("locator", 1, 2000, nullable=False),
         _sha_check("excerpt_sha256", nullable=True),
         _sha_check("snapshot_sha256"),
+        _sha_check("extraction_sha256", nullable=True),
+        CheckConstraint("(locator_type = 'extract_quote') = "
+                        "(extraction_id IS NOT NULL AND extraction_sha256 IS NOT NULL)", name="extract_quote_fields"),
+        CheckConstraint("(extraction_id IS NULL) = (extraction_sha256 IS NULL)", name="extraction_pair"),
         UniqueConstraint("claim_id", "ordinal"),
         Index(None, "snapshot_id"),
+        Index(None, "extraction_id"),
     )
 
 
@@ -360,6 +412,9 @@ class ContentPlanVersion(Base):
     outline: Mapped[str] = mapped_column(Text)
     content_sha256: Mapped[str] = mapped_column(String(64))
     created_at: Mapped[datetime] = mapped_column(UTCDateTime)
+    origin: Mapped[str] = mapped_column(String(8), server_default=text("'human'"))
+    created_by_stage_run_id: Mapped[int | None] = mapped_column(
+        ForeignKey("workflow_stage_runs.id", ondelete="RESTRICT"))
     __table_args__ = (
         _uuid_check(),
         CheckConstraint("version >= 1", name="version_positive"),
@@ -371,6 +426,8 @@ class ContentPlanVersion(Base):
         _sha_check("content_sha256"),
         UniqueConstraint("plan_id", "version"),
         Index(None, "package_version_id"),
+        *_origin_checks(),
+        Index(None, "created_by_stage_run_id", unique=True),
     )
 
 
@@ -388,17 +445,350 @@ class Approval(Base):
     reviewer: Mapped[str] = mapped_column(String(32))
     note: Mapped[str | None] = mapped_column(String(1000))
     decided_at: Mapped[datetime] = mapped_column(UTCDateTime)
+    #: The third target (migration 0008): a script version, decided together with one fact-check stage run's
+    #: deterministic and agent reports (spec §3.5, gate G-S).
+    script_version_id: Mapped[int | None] = mapped_column(ForeignKey("script_versions.id", ondelete="RESTRICT"))
+    fact_check_stage_run_id: Mapped[int | None] = mapped_column(
+        ForeignKey("workflow_stage_runs.id", ondelete="RESTRICT"))
+    deterministic_report_sha256: Mapped[str | None] = mapped_column(String(64))
+    agent_report_sha256: Mapped[str | None] = mapped_column(String(64))
+    #: JSON list of acknowledged agent finding public IDs.
+    acknowledged_findings_json: Mapped[str | None] = mapped_column(Text)
     __table_args__ = (
         _uuid_check(),
-        CheckConstraint("(package_version_id IS NULL) <> (plan_version_id IS NULL)", name="exactly_one_target"),
+        CheckConstraint(APPROVAL_EXACTLY_ONE_TARGET, name="exactly_one_target"),
         CheckConstraint(f"decision IN ({_sql_values(APPROVAL_DECISIONS)})", name="decision"),
         CheckConstraint(f"reviewer IN ({_sql_values(APPROVAL_REVIEWERS)})", name="reviewer"),
         _sha_check("target_sha256"),
         _length("note", 1, 1000),
+        CheckConstraint(APPROVAL_SCRIPT_FIELDS, name="script_fields"),
+        _sha_check("deterministic_report_sha256", nullable=True),
+        _sha_check("agent_report_sha256", nullable=True),
+        CheckConstraint("acknowledged_findings_json IS NULL OR json_valid(acknowledged_findings_json)",
+                        name="acknowledged_findings_json_valid"),
         Index(None, "package_version_id", "decided_at"),
         Index(None, "plan_version_id", "decided_at"),
+        Index(None, "script_version_id", "decided_at"),
     )
 
+
+# --------------------------------------------------------------------------- AI workflows (M3.1, migration 0008)
+# Spec docs/roadmap/M3_1_IMPLEMENTATION_SPEC.md §12. Facts only: no table stores a derived state (a run's state and
+# a stage run's status are computed on read, §1.1). Every foreign key is RESTRICT; immutability and the allowed
+# transitions are enforced by triggers created in migration 0008 (``WORKFLOW_TRIGGERS`` there).
+
+WORKFLOW_STAGES = ("research", "strategy", "script", "factcheck")
+#: The ledger purpose of each stage (spec §3); an authorization's purpose must match its stage.
+STAGE_PURPOSES = {"research": "research_package", "strategy": "content_plan", "script": "script_draft",
+                  "factcheck": "fact_check"}
+WORKFLOW_OUTPUT_KINDS = ("research_package_version", "content_plan_version", "script_version",
+                         "fact_check_report.deterministic", "fact_check_report.agent")
+AUTHORIZATION_STATUSES = ("granted", "consumed", "dispatched", "revoked")
+PRIVACY_CLASSES = ("cloud_acknowledged",)
+COST_STATUSES = ("unknown", "price_snapshot")
+FACT_CHECK_KINDS = ("deterministic", "agent")
+FINDING_ASSESSMENTS = ("supported", "contradicted", "unsupported", "speculation")
+_EXTRACTOR_GLOB = "[a-z0-9]*/[1-9]*"
+
+
+class WorkflowRun(Base):
+    """One topic worked through the four stages. Only ``version`` and ``abandoned_at`` ever change (trigger)."""
+
+    __tablename__ = "workflow_runs"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    public_id: Mapped[str] = mapped_column(String(36), unique=True)
+    project_id: Mapped[str] = mapped_column(ForeignKey("projects.id", ondelete="RESTRICT"))
+    topic: Mapped[str] = mapped_column(String(500))
+    format: Mapped[str] = mapped_column(String(16))
+    #: Created together with the run (title = topic); one package per run.
+    research_package_id: Mapped[int] = mapped_column(
+        ForeignKey("research_packages.id", ondelete="RESTRICT"), unique=True)
+    version: Mapped[int] = mapped_column(Integer, server_default=text("1"))
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime)
+    abandoned_at: Mapped[datetime | None] = mapped_column(UTCDateTime)
+    idempotency_key: Mapped[str | None] = mapped_column(String(128), unique=True)
+    request_sha256: Mapped[str | None] = mapped_column(String(64))
+    __table_args__ = (
+        _uuid_check(),
+        _length("topic", 1, 500, nullable=False),
+        CheckConstraint(f"format IN ({_sql_values(PROJECT_FORMATS)})", name="format"),
+        CheckConstraint("version >= 1", name="version_positive"),
+        CheckConstraint("(idempotency_key IS NULL) = (request_sha256 IS NULL)", name="idempotency_pair"),
+        _sha_check("request_sha256", nullable=True),
+        Index(None, "project_id", "created_at"),
+    )
+
+
+class AIRunAuthorization(Base):
+    """A single-use paid-use authorization for one stage start (spec §5.2, §5.4).
+
+    ``granted → consumed → dispatched`` (terminal) or ``granted/consumed → revoked`` (terminal); the trigger refuses
+    every other transition and every change of the authorized facts. Expiry is evaluated at use time; nothing
+    writes it on read.
+    """
+
+    __tablename__ = "ai_run_authorizations"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    public_id: Mapped[str] = mapped_column(String(36), unique=True)
+    project_id: Mapped[str] = mapped_column(ForeignKey("projects.id", ondelete="RESTRICT"))
+    run_id: Mapped[int] = mapped_column(ForeignKey("workflow_runs.id", ondelete="RESTRICT"))
+    stage: Mapped[str] = mapped_column(String(16))
+    model_provider_id: Mapped[str] = mapped_column(String(64))
+    model_id: Mapped[str] = mapped_column(String(128))
+    purpose: Mapped[str] = mapped_column(String(32))
+    privacy_class: Mapped[str] = mapped_column(String(32))
+    acknowledgement_version: Mapped[str] = mapped_column(String(64))
+    max_attempts: Mapped[int] = mapped_column(Integer)
+    cost_status: Mapped[str] = mapped_column(String(16))
+    price_snapshot_json: Mapped[str | None] = mapped_column(Text)
+    status: Mapped[str] = mapped_column(String(16))
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime)
+    expires_at: Mapped[datetime] = mapped_column(UTCDateTime)
+    consumed_by_job_id: Mapped[str | None] = mapped_column(ForeignKey("jobs.id", ondelete="RESTRICT"))
+    consumed_at: Mapped[datetime | None] = mapped_column(UTCDateTime)
+    dispatched_at: Mapped[datetime | None] = mapped_column(UTCDateTime)
+    revoked_at: Mapped[datetime | None] = mapped_column(UTCDateTime)
+    revoked_reason: Mapped[str | None] = mapped_column(String(64))
+    __table_args__ = (
+        _uuid_check(),
+        CheckConstraint(f"stage IN ({_sql_values(WORKFLOW_STAGES)})", name="stage"),
+        CheckConstraint(" OR ".join(f"(stage = '{stage}' AND purpose = '{purpose}')"
+                                    for stage, purpose in STAGE_PURPOSES.items()), name="stage_purpose"),
+        CheckConstraint(f"privacy_class IN ({_sql_values(PRIVACY_CLASSES)})", name="privacy_class"),
+        CheckConstraint("max_attempts = 1", name="single_attempt"),
+        CheckConstraint(f"cost_status IN ({_sql_values(COST_STATUSES)})", name="cost_status"),
+        CheckConstraint("(cost_status = 'price_snapshot') = (price_snapshot_json IS NOT NULL) AND "
+                        "(price_snapshot_json IS NULL OR json_valid(price_snapshot_json))", name="price_snapshot"),
+        CheckConstraint(f"status IN ({_sql_values(AUTHORIZATION_STATUSES)})", name="status"),
+        CheckConstraint("(consumed_by_job_id IS NULL) = (consumed_at IS NULL)", name="consumed_pair"),
+        CheckConstraint("(status = 'dispatched') = (dispatched_at IS NOT NULL)", name="dispatched_at_consistency"),
+        CheckConstraint("(status = 'revoked') = (revoked_at IS NOT NULL AND revoked_reason IS NOT NULL) AND "
+                        "(revoked_at IS NULL) = (revoked_reason IS NULL)", name="revoked_consistency"),
+        CheckConstraint("status = 'revoked' OR (status = 'granted') = (consumed_at IS NULL)",
+                        name="consumed_consistency"),
+        CheckConstraint("expires_at > created_at", name="expiry_after_creation"),
+        _length("acknowledgement_version", 1, 64, nullable=False),
+        Index(None, "project_id", "status"),
+        Index(None, "run_id", "created_at"),
+    )
+
+
+class WorkflowStageRun(Base):
+    """One attempt at one stage, linked to exactly one job and one authorization. Its status is derived from the
+    job; the only worker-written fact is ``error_category`` (NULL to a value, once; trigger)."""
+
+    __tablename__ = "workflow_stage_runs"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    public_id: Mapped[str] = mapped_column(String(36), unique=True)
+    run_id: Mapped[int] = mapped_column(ForeignKey("workflow_runs.id", ondelete="RESTRICT"))
+    stage: Mapped[str] = mapped_column(String(16))
+    attempt: Mapped[int] = mapped_column(Integer)
+    job_id: Mapped[str] = mapped_column(ForeignKey("jobs.id", ondelete="RESTRICT"), unique=True)
+    authorization_id: Mapped[int] = mapped_column(
+        ForeignKey("ai_run_authorizations.id", ondelete="RESTRICT"), unique=True)
+    agent_spec_id: Mapped[str] = mapped_column(String(32))
+    agent_spec_version: Mapped[int] = mapped_column(Integer)
+    agent_spec_sha256: Mapped[str] = mapped_column(String(64))
+    model_provider_id: Mapped[str] = mapped_column(String(64))
+    model_id: Mapped[str] = mapped_column(String(128))
+    #: JSON object of public IDs only (snapshot, package version, plan version or script version IDs).
+    input_refs_json: Mapped[str] = mapped_column(Text)
+    #: Fact Checker only (spec §4); NULL for every other stage.
+    generate_on_blocking: Mapped[int | None] = mapped_column(Integer)
+    idempotency_key: Mapped[str | None] = mapped_column(String(128), unique=True)
+    request_sha256: Mapped[str | None] = mapped_column(String(64))
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime)
+    error_category: Mapped[str | None] = mapped_column(String(64))
+    __table_args__ = (
+        _uuid_check(),
+        CheckConstraint(f"stage IN ({_sql_values(WORKFLOW_STAGES)})", name="stage"),
+        CheckConstraint("attempt >= 1", name="attempt_positive"),
+        CheckConstraint("agent_spec_version >= 1", name="agent_spec_version_positive"),
+        _sha_check("agent_spec_sha256"),
+        CheckConstraint("json_valid(input_refs_json)", name="input_refs_json_valid"),
+        CheckConstraint("(stage = 'factcheck') = (generate_on_blocking IS NOT NULL) AND "
+                        "(generate_on_blocking IS NULL OR generate_on_blocking IN (0, 1))",
+                        name="generate_on_blocking"),
+        CheckConstraint("(idempotency_key IS NULL) = (request_sha256 IS NULL)", name="idempotency_pair"),
+        _sha_check("request_sha256", nullable=True),
+        _length("error_category", 1, 64),
+        UniqueConstraint("run_id", "stage", "attempt"),
+    )
+
+
+class WorkflowStageOutput(Base):
+    """Immutable registry of the records a stage run produced, inserted with each record (spec §3.1)."""
+
+    __tablename__ = "workflow_stage_outputs"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    public_id: Mapped[str] = mapped_column(String(36), unique=True)
+    stage_run_id: Mapped[int] = mapped_column(ForeignKey("workflow_stage_runs.id", ondelete="RESTRICT"))
+    kind: Mapped[str] = mapped_column(String(40))
+    output_public_id: Mapped[str] = mapped_column(String(36))
+    content_sha256: Mapped[str] = mapped_column(String(64))
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime)
+    __table_args__ = (
+        _uuid_check(),
+        CheckConstraint(f"kind IN ({_sql_values(WORKFLOW_OUTPUT_KINDS)})", name="kind"),
+        CheckConstraint(f"length(output_public_id) = 36 AND output_public_id GLOB '{PUBLIC_ID_GLOB}'",
+                        name="output_public_id_format"),
+        _sha_check("content_sha256"),
+        UniqueConstraint("stage_run_id", "kind"),
+    )
+
+
+class SnapshotExtraction(Base):
+    """An immutable, create-only text extraction of one raw snapshot by one extractor version (spec §10.2)."""
+
+    __tablename__ = "snapshot_extractions"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    public_id: Mapped[str] = mapped_column(String(36), unique=True)
+    snapshot_id: Mapped[int] = mapped_column(ForeignKey("source_snapshots.id", ondelete="RESTRICT"))
+    #: The raw snapshot's SHA-256 when the extraction was made.
+    snapshot_sha256: Mapped[str] = mapped_column(String(64))
+    extractor: Mapped[str] = mapped_column(String(40))
+    artifact_path: Mapped[str] = mapped_column(String(512), unique=True)
+    sha256: Mapped[str] = mapped_column(String(64))
+    size_bytes: Mapped[int] = mapped_column(Integer)
+    truncated: Mapped[int] = mapped_column(Integer)
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime)
+    __table_args__ = (
+        _uuid_check(),
+        _sha_check("snapshot_sha256"),
+        CheckConstraint(f"length(extractor) BETWEEN 3 AND 40 AND extractor GLOB '{_EXTRACTOR_GLOB}'",
+                        name="extractor_format"),
+        _safe_path(),
+        _sha_check("sha256"),
+        CheckConstraint("size_bytes >= 0", name="size_nonnegative"),
+        _bool("truncated"),
+        UniqueConstraint("snapshot_id", "extractor"),
+    )
+
+
+class Script(Base):
+    """A script identity for one content plan; its content lives in immutable versions."""
+
+    __tablename__ = "scripts"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    public_id: Mapped[str] = mapped_column(String(36), unique=True)
+    project_id: Mapped[str] = mapped_column(ForeignKey("projects.id", ondelete="RESTRICT"))
+    plan_id: Mapped[int] = mapped_column(ForeignKey("content_plans.id", ondelete="RESTRICT"))
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime)
+    __table_args__ = (_uuid_check(), Index(None, "project_id", "created_at"), Index(None, "plan_id"))
+
+
+class ScriptVersion(Base):
+    """An immutable script version. Its canonical JSON is a create-only artifact; ``content_sha256`` is its hash."""
+
+    __tablename__ = "script_versions"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    public_id: Mapped[str] = mapped_column(String(36), unique=True)
+    script_id: Mapped[int] = mapped_column(ForeignKey("scripts.id", ondelete="RESTRICT"))
+    version: Mapped[int] = mapped_column(Integer)
+    plan_version_id: Mapped[int] = mapped_column(ForeignKey("content_plan_versions.id", ondelete="RESTRICT"))
+    format: Mapped[str] = mapped_column(String(16))
+    content_sha256: Mapped[str] = mapped_column(String(64))
+    artifact_path: Mapped[str] = mapped_column(String(512), unique=True)
+    size_bytes: Mapped[int] = mapped_column(Integer)
+    word_count: Mapped[int] = mapped_column(Integer)
+    estimated_seconds: Mapped[int] = mapped_column(Integer)
+    origin: Mapped[str] = mapped_column(String(8))
+    created_by_stage_run_id: Mapped[int | None] = mapped_column(
+        ForeignKey("workflow_stage_runs.id", ondelete="RESTRICT"), unique=True)
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime)
+    __table_args__ = (
+        _uuid_check(),
+        CheckConstraint("version >= 1", name="version_positive"),
+        CheckConstraint(f"format IN ({_sql_values(PROJECT_FORMATS)})", name="format"),
+        _sha_check("content_sha256"),
+        _safe_path(),
+        CheckConstraint("size_bytes >= 1", name="size_positive"),
+        CheckConstraint("word_count >= 0 AND estimated_seconds >= 0", name="counts_nonnegative"),
+        *_origin_checks(),
+        UniqueConstraint("script_id", "version"),
+        Index(None, "plan_version_id"),
+    )
+
+
+class ScriptClaimRef(Base):
+    """An immutable reference from one scene of a script version to a claim."""
+
+    __tablename__ = "script_claim_refs"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    public_id: Mapped[str] = mapped_column(String(36), unique=True)
+    script_version_id: Mapped[int] = mapped_column(ForeignKey("script_versions.id", ondelete="RESTRICT"))
+    scene: Mapped[int] = mapped_column(Integer)
+    claim_id: Mapped[int] = mapped_column(ForeignKey("claims.id", ondelete="RESTRICT"))
+    __table_args__ = (
+        _uuid_check(),
+        CheckConstraint("scene >= 1", name="scene_positive"),
+        UniqueConstraint("script_version_id", "scene", "claim_id"),
+        Index(None, "claim_id"),
+    )
+
+
+class FactCheckReport(Base):
+    """An immutable fact-check report bound to one script version hash (spec §3.5). A stage run has at most one
+    report of each kind: ``deterministic`` (committed before any provider call) and ``agent``."""
+
+    __tablename__ = "fact_check_reports"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    public_id: Mapped[str] = mapped_column(String(36), unique=True)
+    script_version_id: Mapped[int] = mapped_column(ForeignKey("script_versions.id", ondelete="RESTRICT"))
+    kind: Mapped[str] = mapped_column(String(16))
+    script_sha256: Mapped[str] = mapped_column(String(64))
+    content_sha256: Mapped[str] = mapped_column(String(64))
+    created_by_stage_run_id: Mapped[int] = mapped_column(ForeignKey("workflow_stage_runs.id", ondelete="RESTRICT"))
+    blocking_count: Mapped[int] = mapped_column(Integer)
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime)
+    __table_args__ = (
+        _uuid_check(),
+        CheckConstraint(f"kind IN ({_sql_values(FACT_CHECK_KINDS)})", name="kind"),
+        _sha_check("script_sha256"),
+        _sha_check("content_sha256"),
+        CheckConstraint("blocking_count >= 0", name="blocking_count_nonnegative"),
+        UniqueConstraint("created_by_stage_run_id", "kind"),
+        Index(None, "script_version_id"),
+    )
+
+
+class FactCheckFinding(Base):
+    """One immutable finding of a report. Deterministic findings carry a ``code``; agent findings an assessment."""
+
+    __tablename__ = "fact_check_findings"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    public_id: Mapped[str] = mapped_column(String(36), unique=True)
+    report_id: Mapped[int] = mapped_column(ForeignKey("fact_check_reports.id", ondelete="RESTRICT"))
+    ordinal: Mapped[int] = mapped_column(Integer)
+    origin: Mapped[str] = mapped_column(String(16))
+    code: Mapped[str | None] = mapped_column(String(64))
+    scene: Mapped[int | None] = mapped_column(Integer)
+    sentence: Mapped[str | None] = mapped_column(String(2000))
+    assessment: Mapped[str | None] = mapped_column(String(16))
+    #: JSON list of claim public IDs.
+    claim_refs_json: Mapped[str] = mapped_column(Text, server_default=text("'[]'"))
+    quote: Mapped[str | None] = mapped_column(String(2000))
+    snapshot_id: Mapped[int | None] = mapped_column(ForeignKey("source_snapshots.id", ondelete="RESTRICT"))
+    extraction_id: Mapped[int | None] = mapped_column(ForeignKey("snapshot_extractions.id", ondelete="RESTRICT"))
+    note: Mapped[str | None] = mapped_column(String(1000))
+    blocking: Mapped[int] = mapped_column(Integer)
+    __table_args__ = (
+        _uuid_check(),
+        CheckConstraint("ordinal >= 1", name="ordinal_positive"),
+        CheckConstraint(f"origin IN ({_sql_values(FACT_CHECK_KINDS)})", name="origin"),
+        CheckConstraint("(origin = 'deterministic') = (code IS NOT NULL) AND "
+                        "(origin = 'agent') = (assessment IS NOT NULL)", name="origin_fields"),
+        CheckConstraint(f"assessment IS NULL OR assessment IN ({_sql_values(FINDING_ASSESSMENTS)})",
+                        name="assessment"),
+        CheckConstraint("scene IS NULL OR scene >= 1", name="scene_positive"),
+        CheckConstraint("json_valid(claim_refs_json)", name="claim_refs_json_valid"),
+        _length("code", 1, 64),
+        _length("sentence", 1, 2000),
+        _length("quote", 1, 2000),
+        _length("note", 1, 1000),
+        _bool("blocking"),
+        UniqueConstraint("report_id", "ordinal"),
+    )
 
 WORKER_STATUSES = ("running", "stopped")
 

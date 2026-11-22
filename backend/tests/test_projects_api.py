@@ -54,6 +54,7 @@ def test_create_returns_a_uuid_project_with_defaults(client):
         "id": None, "name": "GTA VI Hidden Details", "status": "active", "origin": "user",
         "default_format": "short", "default_language": "en-GB", "version": 1,
         "created_at": None, "updated_at": None, "archived_at": None,
+        "confidential": True, "cloud_opt_in_version": None, "cloud_opt_in_at": None,
     }
     detail = client.get(f"/api/v1/projects/{project['id']}").json()
     assert detail["job_count"] == 0 and detail["ai_usage_count"] == 0 and detail["name"] == project["name"]

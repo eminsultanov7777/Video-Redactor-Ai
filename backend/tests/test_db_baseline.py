@@ -36,7 +36,7 @@ def db_path(layout):
 def test_ensure_database_creates_a_new_database_at_head(layout):
     assert not layout.database_path.exists()
     assert ensure_database(layout.database_path) == head_revision()
-    assert current_revision(layout.database_path) == head_revision() == "0007"
+    assert current_revision(layout.database_path) == head_revision() == "0008"
     connection = sqlite3.connect(layout.database_path)
     assert connection.execute("SELECT count(*) FROM ai_defaults").fetchone() == (0,)
     connection.close()

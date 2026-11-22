@@ -21,8 +21,9 @@ from sqlalchemy import and_, func, or_, select
 
 from app.db.engine import Database
 from app.db.models import (
-    CLAIM_CRITICALITIES, CLAIM_DISPOSITIONS, EVIDENCE_LOCATOR_TYPES, EVIDENCE_RELATIONS, SNAPSHOT_TEXT_TYPES,
-    Approval, Claim, ClaimEvidence, Project, ResearchPackage, ResearchPackageVersion, Source, SourceSnapshot, utc_now,
+    CLAIM_CRITICALITIES, CLAIM_DISPOSITIONS, EVIDENCE_RELATIONS, RAW_LOCATOR_TYPES, SNAPSHOT_TEXT_TYPES,
+    Approval, Claim, ClaimEvidence, Project, ResearchPackage, ResearchPackageVersion, SnapshotExtraction, Source,
+    SourceSnapshot, utc_now,
 )
 from app.research.common import (
     ResearchConflictError, ResearchNotFoundError, ResearchValidationError, SnapshotIntegrityError, canonical_sha256,
@@ -34,6 +35,16 @@ from app.storage.paths import DataLayout
 MAX_CLAIMS = 200
 MAX_EVIDENCE = 20
 REVIEWER = "local_user"
+#: Locators checked against the stored bytes when cited. ``page`` and ``section`` are NOT verified: there is no PDF
+#: parser (no page count is read) and a section name has no machine-checkable anchor. They are stored as the human's
+#: citation and reported with ``locator_verified = false`` (M3.0-B audit condition; see ``locator_verified``).
+VERIFIED_LOCATOR_TYPES = frozenset({"text_quote", "char_range", "extract_quote"})
+
+
+def locator_verified(locator_type: str) -> bool:
+    """Whether a stored locator was checked against content when it was cited. ``page`` locators are only checked
+    to be a positive integer on a PDF snapshot, never against the PDF's actual page count."""
+    return locator_type in VERIFIED_LOCATOR_TYPES
 
 
 # --------------------------------------------------------------------------- inputs and views
@@ -83,6 +94,11 @@ class EvidenceView:
     locator: str
     excerpt_sha256: str | None
     snapshot_is_latest: bool
+    #: False for ``page`` and ``section`` (not verifiable against content); see :func:`locator_verified`.
+    locator_verified: bool = False
+    #: ``extract_quote`` only: the public ID and SHA-256 of the extraction the quote was verified against.
+    extraction_id: str | None = None
+    extraction_sha256: str | None = None
 
 
 @dataclass(frozen=True)
@@ -193,7 +209,13 @@ def _validate_claims(claims: list[ClaimInput]) -> list[ClaimInput]:
         for position, item in enumerate(claim.evidence, start=1):
             if item.relation not in EVIDENCE_RELATIONS:
                 raise ResearchValidationError(f"{where}.evidence[{position}].relation is not supported")
-            if item.locator_type not in EVIDENCE_LOCATOR_TYPES:
+            if item.locator_type == "extract_quote":
+                # The schema (migration 0008) stores extract_quote evidence, but its verifier is not yet accepted
+                # for production use; until it is integrated, the human route refuses it rather than store an
+                # unverified quote.
+                raise ResearchValidationError(
+                    f"{where}.evidence[{position}]: extract_quote evidence is not available yet")
+            if item.locator_type not in RAW_LOCATOR_TYPES:
                 raise ResearchValidationError(f"{where}.evidence[{position}].locator_type is not supported")
         relations = {item.relation for item in claim.evidence}
         if claim.disposition == "supported" and "supports" not in relations:
@@ -286,16 +308,19 @@ class PackageService:
         views = []
         for claim in claims:
             rows = session.execute(
-                select(ClaimEvidence, SourceSnapshot, Source)
+                select(ClaimEvidence, SourceSnapshot, Source, SnapshotExtraction.public_id)
                 .join(SourceSnapshot, SourceSnapshot.id == ClaimEvidence.snapshot_id)
                 .join(Source, Source.id == SourceSnapshot.source_id)
+                .outerjoin(SnapshotExtraction, SnapshotExtraction.id == ClaimEvidence.extraction_id)
                 .where(ClaimEvidence.claim_id == claim.id).order_by(ClaimEvidence.ordinal)).all()
             evidence = [EvidenceView(
                 id=item.public_id, snapshot_id=snapshot.public_id, source_id=source.public_id,
                 snapshot_sha256=item.snapshot_sha256, relation=item.relation, locator_type=item.locator_type,
                 locator=item.locator, excerpt_sha256=item.excerpt_sha256,
                 snapshot_is_latest=latest_snapshot_version(session, source.id) == snapshot.version,
-            ) for item, snapshot, source in rows]
+                locator_verified=locator_verified(item.locator_type), extraction_id=extraction_public_id,
+                extraction_sha256=item.extraction_sha256,
+            ) for item, snapshot, source, extraction_public_id in rows]
             views.append(ClaimView(claim.public_id, claim.ordinal, claim.statement, claim.criticality,
                                    claim.disposition, evidence, version.public_id, package.public_id))
         return views

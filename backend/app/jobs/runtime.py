@@ -125,6 +125,15 @@ class HandlerRegistry:
         return queue.enqueue(name, retry_policy=spec.retry_policy, max_attempts=spec.max_attempts,
                              payload=self.validate_payload(name, payload), **kwargs)
 
+    def enqueue_in(self, session: Any, queue: JobQueue, name: str, payload: dict[str, Any] | None = None,
+                   **kwargs: Any) -> Job:
+        """:meth:`enqueue` inside the caller's write transaction (``JobQueue.enqueue_in``); same validation."""
+        spec = self._types.get(name)
+        if spec is None:
+            raise KeyError(f"unknown job type {name}")
+        return queue.enqueue_in(session, name, retry_policy=spec.retry_policy, max_attempts=spec.max_attempts,
+                                payload=self.validate_payload(name, payload), **kwargs)
+
 
 class JobCancelled(Exception):
     """Raised inside a handler when the user cancelled the job."""

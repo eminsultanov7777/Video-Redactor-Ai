@@ -41,7 +41,10 @@ ContentType = Literal["text/plain", "text/markdown", "text/html", "application/j
 Criticality = Literal["low", "medium", "high", "critical"]
 Disposition = Literal["unresolved", "supported", "contradicted", "opinion"]
 Relation = Literal["supports", "contradicts", "context"]
+#: Accepted on input: raw locators only (extract_quote is not accepted until its verifier is integrated).
 LocatorType = Literal["text_quote", "char_range", "page", "section"]
+#: Returned on output: also extract_quote (migration 0008 schema).
+StoredLocatorType = Literal["text_quote", "char_range", "page", "section", "extract_quote"]
 ReviewState = Literal["draft", "approved", "rejected", "stale"]
 
 
@@ -206,10 +209,16 @@ class EvidenceOut(_Strict):
     source_id: str
     snapshot_sha256: str
     relation: Relation
-    locator_type: LocatorType
+    locator_type: StoredLocatorType
     locator: str
     excerpt_sha256: str | None
     snapshot_is_latest: bool
+    locator_verified: bool = Field(description=(
+        "True when the locator was checked against the cited content (text_quote, char_range, extract_quote). "
+        "False for page and section: a page number is not checked against the PDF's page count, and a section "
+        "name has no checkable anchor. Treat unverified locators as the reviewer's citation only."))
+    extraction_id: str | None
+    extraction_sha256: str | None
 
 
 class ClaimOut(_Strict):

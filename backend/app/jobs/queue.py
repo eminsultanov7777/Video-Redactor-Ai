@@ -120,24 +120,62 @@ class JobQueue:
         idempotency_key: str | None = None,
         retry_of: str | None = None,
     ) -> Job:
+        body, policy = self._validate(payload, retry_policy, max_attempts)
+        with self.database.write() as session:
+            return self._insert(session, job_type, body, policy, max_attempts=max_attempts, priority=priority,
+                                project_id=project_id, idempotency_key=idempotency_key, retry_of=retry_of)
+
+    def enqueue_in(
+        self,
+        session: Any,
+        job_type: str,
+        *,
+        retry_policy: RetryPolicy | str,
+        payload: Mapping[str, Any] | None = None,
+        max_attempts: int = 3,
+        priority: int = 100,
+        project_id: str | None = None,
+        idempotency_key: str | None = None,
+        retry_of: str | None = None,
+    ) -> Job:
+        """:meth:`enqueue` inside the caller's open write transaction (M3.1 spec §1.2).
+
+        The validation is identical. Nothing is committed here: the job row (and its log line) become visible only
+        when the caller's ``BEGIN IMMEDIATE`` transaction commits, and disappear with it if the caller rolls back, so
+        a record that must exist together with its job (a workflow stage run) can never be committed without it. The
+        row is flushed so that its ID can be referenced by a foreign key in the same transaction.
+        """
+        if session is None or not session.in_transaction():
+            raise JobStateError("enqueue_in needs an open write transaction")
+        body, policy = self._validate(payload, retry_policy, max_attempts)
+        job = self._insert(session, job_type, body, policy, max_attempts=max_attempts, priority=priority,
+                           project_id=project_id, idempotency_key=idempotency_key, retry_of=retry_of)
+        session.flush()
+        return job
+
+    def _validate(self, payload: Mapping[str, Any] | None, retry_policy: RetryPolicy | str,
+                  max_attempts: int) -> tuple[dict[str, Any], RetryPolicy]:
         body = dict(payload or {})
         _check_payload(body, self.redactor)
         policy = RetryPolicy(retry_policy)
         if max_attempts < 1:
             raise ValueError("max_attempts must be at least 1")
-        with self.database.write() as session:
-            if idempotency_key is not None:
-                existing = session.scalars(select(Job).where(Job.idempotency_key == idempotency_key)).first()
-                if existing is not None:
-                    return existing
-            job = Job(
-                id=new_job_id(), type=job_type, status=JobStatus.QUEUED.value, version=0, priority=priority,
-                project_id=project_id, payload_json=json.dumps(body, sort_keys=True), retry_policy=policy.value,
-                attempts=0, max_attempts=max_attempts, progress=0.0, cancel_requested=0,
-                idempotency_key=idempotency_key, retry_of=retry_of, created_at=self.clock(),
-            )
-            session.add(job)
-            self._log(session, job.id, LogLevel.INFO, f"queued {job_type}")
+        return body, policy
+
+    def _insert(self, session: Any, job_type: str, body: dict[str, Any], policy: RetryPolicy, *, max_attempts: int,
+                priority: int, project_id: str | None, idempotency_key: str | None, retry_of: str | None) -> Job:
+        if idempotency_key is not None:
+            existing = session.scalars(select(Job).where(Job.idempotency_key == idempotency_key)).first()
+            if existing is not None:
+                return existing
+        job = Job(
+            id=new_job_id(), type=job_type, status=JobStatus.QUEUED.value, version=0, priority=priority,
+            project_id=project_id, payload_json=json.dumps(body, sort_keys=True), retry_policy=policy.value,
+            attempts=0, max_attempts=max_attempts, progress=0.0, cancel_requested=0,
+            idempotency_key=idempotency_key, retry_of=retry_of, created_at=self.clock(),
+        )
+        session.add(job)
+        self._log(session, job.id, LogLevel.INFO, f"queued {job_type}")
         return job
 
     def retry(self, job_id: str) -> Job:

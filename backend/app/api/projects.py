@@ -92,6 +92,11 @@ class ProjectOut(_Strict):
     created_at: datetime
     updated_at: datetime
     archived_at: datetime | None
+    #: True unless the project was explicitly opted in to cloud AI processing. Not editable through PATCH; only
+    #: ``POST /projects/{id}/cloud-processing/enable`` and ``/disable`` change it.
+    confidential: bool
+    cloud_opt_in_version: str | None
+    cloud_opt_in_at: datetime | None
 
 
 class ProjectDetailOut(ProjectOut):

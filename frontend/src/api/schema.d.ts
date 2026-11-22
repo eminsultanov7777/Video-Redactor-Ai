@@ -930,14 +930,340 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/ai/cloud-processing-acknowledgement": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Cloud Processing Acknowledgement */
+        get: operations["cloud_processing_acknowledgement_api_v1_ai_cloud_processing_acknowledgement_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/projects/{project_id}/cloud-processing/enable": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Enable Cloud Processing
+         * @description Explicit opt-in with the current acknowledgement version (409 on a stale version of either).
+         */
+        post: operations["enable_cloud_processing_api_v1_projects__project_id__cloud_processing_enable_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/projects/{project_id}/cloud-processing/disable": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Disable Cloud Processing
+         * @description Back to confidential, effective immediately; revokes granted and consumed authorizations in the same
+         *     transaction. Dispatched requests are reported, never recalled.
+         */
+        post: operations["disable_cloud_processing_api_v1_projects__project_id__cloud_processing_disable_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/projects/{project_id}/workflow-runs": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** List Runs */
+        get: operations["list_runs_api_v1_projects__project_id__workflow_runs_get"];
+        put?: never;
+        /** Create Run */
+        post: operations["create_run_api_v1_projects__project_id__workflow_runs_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/workflow-runs/{run_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Get Run */
+        get: operations["get_run_api_v1_workflow_runs__run_id__get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/workflow-runs/{run_id}/abandon": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Abandon Run */
+        post: operations["abandon_run_api_v1_workflow_runs__run_id__abandon_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/workflow-runs/{run_id}/authorizations": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Create Authorization
+         * @description Fails closed (409) when workflows are disabled, the project is confidential, the acknowledgement is stale, the
+         *     run is not at this stage, or the model is not enabled and available.
+         */
+        post: operations["create_authorization_api_v1_workflow_runs__run_id__authorizations_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/workflow-runs/{run_id}/stages/research": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Start Research */
+        post: operations["start_research_api_v1_workflow_runs__run_id__stages_research_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/workflow-runs/{run_id}/stages/strategy": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Start Strategy */
+        post: operations["start_strategy_api_v1_workflow_runs__run_id__stages_strategy_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/workflow-runs/{run_id}/stages/script": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Start Script */
+        post: operations["start_script_api_v1_workflow_runs__run_id__stages_script_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/workflow-runs/{run_id}/stages/factcheck": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Start Factcheck */
+        post: operations["start_factcheck_api_v1_workflow_runs__run_id__stages_factcheck_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/workflow-stage-runs/{stage_run_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Get Stage Run */
+        get: operations["get_stage_run_api_v1_workflow_stage_runs__stage_run_id__get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/snapshot-extractions/{extraction_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Get Extraction */
+        get: operations["get_extraction_api_v1_snapshot_extractions__extraction_id__get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/scripts/{script_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Get Script */
+        get: operations["get_script_api_v1_scripts__script_id__get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/script-versions/{version_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Get Script Version */
+        get: operations["get_script_version_api_v1_script_versions__version_id__get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/fact-check-reports/{report_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Get Report */
+        get: operations["get_report_api_v1_fact_check_reports__report_id__get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
 }
 export type webhooks = Record<string, never>;
 export interface components {
     schemas: {
+        /** AcknowledgementOut */
+        AcknowledgementOut: {
+            /** Version */
+            version: string;
+            /** Text */
+            text: string;
+        };
         /** AdmissionOut */
         AdmissionOut: {
             source: components["schemas"]["SourceDetailOut"];
             snapshot: components["schemas"]["SnapshotOut"];
+        };
+        /** AgentSpecRefIn */
+        AgentSpecRefIn: {
+            /** Id */
+            id: string;
+            /** Version */
+            version: number;
+            /** Sha256 */
+            sha256: string;
+        };
+        /** AgentSpecRefOut */
+        AgentSpecRefOut: {
+            /** Id */
+            id: string;
+            /** Version */
+            version: number;
+            /** Sha256 */
+            sha256: string;
+        };
+        /** AlreadyDispatchedOut */
+        AlreadyDispatchedOut: {
+            /** Authorization Id */
+            authorization_id: string;
+            /** Stage Run Id */
+            stage_run_id: string | null;
+            /**
+             * Dispatched At
+             * Format: date-time
+             */
+            dispatched_at: string;
+            /**
+             * Provider Contact
+             * @enum {string}
+             */
+            provider_contact: "not_contacted" | "possibly_contacted" | "contacted";
         };
         /** ApiKeyIn */
         ApiKeyIn: {
@@ -970,6 +1296,90 @@ export interface components {
              * Format: date-time
              */
             decided_at: string;
+        };
+        /** AuthorizationCreatedOut */
+        AuthorizationCreatedOut: {
+            authorization: components["schemas"]["AuthorizationOut"];
+            /** Disclosure */
+            disclosure: string;
+        };
+        /** AuthorizationIn */
+        AuthorizationIn: {
+            /**
+             * Stage
+             * @enum {string}
+             */
+            stage: "research" | "strategy" | "script" | "factcheck";
+            model: components["schemas"]["WorkflowModelIn"];
+            /**
+             * Privacy Class
+             * @constant
+             */
+            privacy_class: "cloud_acknowledged";
+            /** Acknowledgement Version */
+            acknowledgement_version: string;
+        };
+        /** AuthorizationOut */
+        AuthorizationOut: {
+            /** Id */
+            id: string;
+            /** Workflow Run Id */
+            workflow_run_id: string;
+            /**
+             * Stage
+             * @enum {string}
+             */
+            stage: "research" | "strategy" | "script" | "factcheck";
+            /** Provider Id */
+            provider_id: string;
+            /** Model Id */
+            model_id: string;
+            /**
+             * Purpose
+             * @enum {string}
+             */
+            purpose: "research_package" | "content_plan" | "script_draft" | "fact_check";
+            /**
+             * Privacy Class
+             * @constant
+             */
+            privacy_class: "cloud_acknowledged";
+            /** Acknowledgement Version */
+            acknowledgement_version: string;
+            /** Max Attempts */
+            max_attempts: number;
+            /**
+             * Cost Status
+             * @enum {string}
+             */
+            cost_status: "unknown" | "price_snapshot";
+            /** Price Snapshot */
+            price_snapshot: {
+                [key: string]: unknown;
+            } | null;
+            /**
+             * Status
+             * @enum {string}
+             */
+            status: "granted" | "consumed" | "dispatched" | "revoked";
+            /**
+             * Created At
+             * Format: date-time
+             */
+            created_at: string;
+            /**
+             * Expires At
+             * Format: date-time
+             */
+            expires_at: string;
+            /** Consumed At */
+            consumed_at: string | null;
+            /** Dispatched At */
+            dispatched_at: string | null;
+            /** Revoked At */
+            revoked_at: string | null;
+            /** Revoked Reason */
+            revoked_reason: string | null;
         };
         /** ClaimIn */
         ClaimIn: {
@@ -1165,6 +1575,19 @@ export interface components {
             tools: components["schemas"]["ToolsOut"];
             worker: components["schemas"]["WorkerOut"];
         };
+        /** DisableIn */
+        DisableIn: {
+            /** Expected Version */
+            expected_version: number;
+        };
+        /** DisableOut */
+        DisableOut: {
+            project: components["schemas"]["ProjectOut"];
+            /** Revoked Authorization Ids */
+            revoked_authorization_ids: string[];
+            /** Already Dispatched */
+            already_dispatched: components["schemas"]["AlreadyDispatchedOut"][];
+        };
         /** DiskOut */
         DiskOut: {
             /** Data Root */
@@ -1177,6 +1600,13 @@ export interface components {
             access_warnings: {
                 [key: string]: string[];
             };
+        };
+        /** EnableIn */
+        EnableIn: {
+            /** Expected Version */
+            expected_version: number;
+            /** Acknowledgement Version */
+            acknowledgement_version: string;
         };
         /** EvidenceIn */
         EvidenceIn: {
@@ -1217,13 +1647,124 @@ export interface components {
              * Locator Type
              * @enum {string}
              */
-            locator_type: "text_quote" | "char_range" | "page" | "section";
+            locator_type: "text_quote" | "char_range" | "page" | "section" | "extract_quote";
             /** Locator */
             locator: string;
             /** Excerpt Sha256 */
             excerpt_sha256: string | null;
             /** Snapshot Is Latest */
             snapshot_is_latest: boolean;
+            /**
+             * Locator Verified
+             * @description True when the locator was checked against the cited content (text_quote, char_range, extract_quote). False for page and section: a page number is not checked against the PDF's page count, and a section name has no checkable anchor. Treat unverified locators as the reviewer's citation only.
+             */
+            locator_verified: boolean;
+            /** Extraction Id */
+            extraction_id: string | null;
+            /** Extraction Sha256 */
+            extraction_sha256: string | null;
+        };
+        /** ExtractionIntegrityOut */
+        ExtractionIntegrityOut: {
+            /**
+             * Status
+             * @enum {string}
+             */
+            status: "verified" | "mismatch" | "missing";
+            /**
+             * Snapshot Binding
+             * @enum {string}
+             */
+            snapshot_binding: "matches" | "mismatch";
+            /**
+             * Derivation
+             * @enum {string}
+             */
+            derivation: "verified" | "mismatch" | "not_checked";
+            /** Computed Sha256 */
+            computed_sha256: string | null;
+            /** Computed Size Bytes */
+            computed_size_bytes: number | null;
+        };
+        /** ExtractionOut */
+        ExtractionOut: {
+            /** Id */
+            id: string;
+            /** Snapshot Id */
+            snapshot_id: string;
+            /** Source Id */
+            source_id: string;
+            /** Snapshot Sha256 */
+            snapshot_sha256: string;
+            /** Extractor */
+            extractor: string;
+            /** Sha256 */
+            sha256: string;
+            /** Size Bytes */
+            size_bytes: number;
+            /** Truncated */
+            truncated: boolean;
+            /**
+             * Created At
+             * Format: date-time
+             */
+            created_at: string;
+            integrity: components["schemas"]["ExtractionIntegrityOut"];
+            /** Text */
+            text: string | null;
+        };
+        /** FactCheckStageIn */
+        FactCheckStageIn: {
+            /**
+             * Authorization Id
+             * Format: uuid
+             */
+            authorization_id: string;
+            agent_spec: components["schemas"]["AgentSpecRefIn"];
+            /** Idempotency Key */
+            idempotency_key?: string | null;
+            /**
+             * Script Version Id
+             * Format: uuid
+             */
+            script_version_id: string;
+            /**
+             * Generate On Blocking
+             * @default false
+             */
+            generate_on_blocking: boolean;
+        };
+        /** FindingOut */
+        FindingOut: {
+            /** Id */
+            id: string;
+            /** Ordinal */
+            ordinal: number;
+            /**
+             * Origin
+             * @enum {string}
+             */
+            origin: "deterministic" | "agent";
+            /** Code */
+            code: string | null;
+            /** Scene */
+            scene: number | null;
+            /** Sentence */
+            sentence: string | null;
+            /** Assessment */
+            assessment: ("supported" | "contradicted" | "unsupported" | "speculation") | null;
+            /** Claim Ids */
+            claim_ids: string[];
+            /** Quote */
+            quote: string | null;
+            /** Snapshot Id */
+            snapshot_id: string | null;
+            /** Extraction Id */
+            extraction_id: string | null;
+            /** Note */
+            note: string | null;
+            /** Blocking */
+            blocking: boolean;
         };
         /** HTTPValidationError */
         HTTPValidationError: {
@@ -1397,6 +1938,22 @@ export interface components {
             /** Key Updated At */
             key_updated_at: string | null;
         };
+        /** LedgerOut */
+        LedgerOut: {
+            /** Attempts */
+            attempts: number;
+            /** Unknown Cost Attempts */
+            unknown_cost_attempts: number;
+            /** Totals */
+            totals: components["schemas"]["LedgerTotalOut"][];
+        };
+        /** LedgerTotalOut */
+        LedgerTotalOut: {
+            /** Currency */
+            currency: string | null;
+            /** Cost Nano Units */
+            cost_nano_units: number | null;
+        };
         /** LogLineOut */
         LogLineOut: {
             /** Id */
@@ -1462,6 +2019,18 @@ export interface components {
              * @description Whether POST /api/v1/ai/models/check can check this provider's models from metadata without generation. False for OpenRouter: its availability under the enforced privacy settings cannot be verified yet.
              */
             check_supported: boolean;
+        };
+        /** OutputOut */
+        OutputOut: {
+            /**
+             * Kind
+             * @enum {string}
+             */
+            kind: "research_package_version" | "content_plan_version" | "script_version" | "fact_check_report.deterministic" | "fact_check_report.agent";
+            /** Id */
+            id: string;
+            /** Content Sha256 */
+            content_sha256: string;
         };
         /** PackageDetailOut */
         PackageDetailOut: {
@@ -1737,6 +2306,12 @@ export interface components {
             updated_at: string;
             /** Archived At */
             archived_at: string | null;
+            /** Confidential */
+            confidential: boolean;
+            /** Cloud Opt In Version */
+            cloud_opt_in_version: string | null;
+            /** Cloud Opt In At */
+            cloud_opt_in_at: string | null;
             /** Job Count */
             job_count: number;
             /** Ai Usage Count */
@@ -1786,6 +2361,12 @@ export interface components {
             updated_at: string;
             /** Archived At */
             archived_at: string | null;
+            /** Confidential */
+            confidential: boolean;
+            /** Cloud Opt In Version */
+            cloud_opt_in_version: string | null;
+            /** Cloud Opt In At */
+            cloud_opt_in_at: string | null;
         };
         /**
          * ProjectUpdateIn
@@ -1882,6 +2463,50 @@ export interface components {
             /** Enabled */
             enabled: boolean;
         };
+        /** ReportOut */
+        ReportOut: {
+            /** Id */
+            id: string;
+            /** Script Version Id */
+            script_version_id: string;
+            /**
+             * Kind
+             * @enum {string}
+             */
+            kind: "deterministic" | "agent";
+            /** Script Sha256 */
+            script_sha256: string;
+            /** Content Sha256 */
+            content_sha256: string;
+            /** Stage Run Id */
+            stage_run_id: string;
+            /** Blocking Count */
+            blocking_count: number;
+            /**
+             * Created At
+             * Format: date-time
+             */
+            created_at: string;
+            /** Valid */
+            valid: boolean;
+            /** Invalid Reasons */
+            invalid_reasons: string[];
+            /** Findings */
+            findings: components["schemas"]["FindingOut"][];
+        };
+        /** ResearchStageIn */
+        ResearchStageIn: {
+            /**
+             * Authorization Id
+             * Format: uuid
+             */
+            authorization_id: string;
+            agent_spec: components["schemas"]["AgentSpecRefIn"];
+            /** Idempotency Key */
+            idempotency_key?: string | null;
+            /** Snapshot Ids */
+            snapshot_ids: string[];
+        };
         /** ReviewOut */
         ReviewOut: {
             /**
@@ -1895,6 +2520,202 @@ export interface components {
             decided_at: string | null;
             /** Stale Reasons */
             stale_reasons: string[];
+        };
+        /** RunCreateIn */
+        RunCreateIn: {
+            /** Topic */
+            topic: string;
+            /**
+             * Format
+             * @enum {string}
+             */
+            format: "short" | "long_form";
+            /** Idempotency Key */
+            idempotency_key?: string | null;
+        };
+        /** RunDetailOut */
+        RunDetailOut: {
+            /** Id */
+            id: string;
+            /** Project Id */
+            project_id: string;
+            /** Topic */
+            topic: string;
+            /**
+             * Format
+             * @enum {string}
+             */
+            format: "short" | "long_form";
+            /** Research Package Id */
+            research_package_id: string;
+            /** Version */
+            version: number;
+            /**
+             * Created At
+             * Format: date-time
+             */
+            created_at: string;
+            /** Abandoned At */
+            abandoned_at: string | null;
+            /**
+             * State
+             * @enum {string}
+             */
+            state: "draft" | "research_running" | "awaiting_research_approval" | "ready_for_strategy" | "strategy_running" | "awaiting_plan_approval" | "ready_for_script" | "script_running" | "ready_for_factcheck" | "factcheck_running" | "awaiting_script_approval" | "script_approved" | "stage_failed" | "abandoned";
+            /** Failed Stage */
+            failed_stage: ("research" | "strategy" | "script" | "factcheck") | null;
+            /** Error Category */
+            error_category: string | null;
+            /** Stale Reasons */
+            stale_reasons: string[];
+            /** Next Allowed Stage */
+            next_allowed_stage: ("research" | "strategy" | "script" | "factcheck") | null;
+            /** Warnings */
+            warnings: string[];
+            /** Stage Runs */
+            stage_runs: components["schemas"]["StageRunOut"][];
+            ledger: components["schemas"]["LedgerOut"];
+        };
+        /** RunListOut */
+        RunListOut: {
+            /** Workflow Runs */
+            workflow_runs: components["schemas"]["RunOut"][];
+            /** Next Cursor */
+            next_cursor: string | null;
+        };
+        /** RunOut */
+        RunOut: {
+            /** Id */
+            id: string;
+            /** Project Id */
+            project_id: string;
+            /** Topic */
+            topic: string;
+            /**
+             * Format
+             * @enum {string}
+             */
+            format: "short" | "long_form";
+            /** Research Package Id */
+            research_package_id: string;
+            /** Version */
+            version: number;
+            /**
+             * Created At
+             * Format: date-time
+             */
+            created_at: string;
+            /** Abandoned At */
+            abandoned_at: string | null;
+            /**
+             * State
+             * @enum {string}
+             */
+            state: "draft" | "research_running" | "awaiting_research_approval" | "ready_for_strategy" | "strategy_running" | "awaiting_plan_approval" | "ready_for_script" | "script_running" | "ready_for_factcheck" | "factcheck_running" | "awaiting_script_approval" | "script_approved" | "stage_failed" | "abandoned";
+            /** Failed Stage */
+            failed_stage: ("research" | "strategy" | "script" | "factcheck") | null;
+            /** Error Category */
+            error_category: string | null;
+            /** Stale Reasons */
+            stale_reasons: string[];
+            /** Next Allowed Stage */
+            next_allowed_stage: ("research" | "strategy" | "script" | "factcheck") | null;
+            /** Warnings */
+            warnings: string[];
+        };
+        /** SceneOut */
+        SceneOut: {
+            /** Heading */
+            heading: string;
+            /** Narration */
+            narration: string;
+            /** On Screen Text */
+            on_screen_text: string | null;
+            /** Visual Intent */
+            visual_intent: string;
+            /** Claim Ids */
+            claim_ids: string[];
+        };
+        /** ScriptOut */
+        ScriptOut: {
+            /** Id */
+            id: string;
+            /** Project Id */
+            project_id: string;
+            /** Content Plan Id */
+            content_plan_id: string;
+            /**
+             * Created At
+             * Format: date-time
+             */
+            created_at: string;
+            /** Version Count */
+            version_count: number;
+            latest_version: components["schemas"]["ScriptVersionOut"] | null;
+        };
+        /** ScriptStageIn */
+        ScriptStageIn: {
+            /**
+             * Authorization Id
+             * Format: uuid
+             */
+            authorization_id: string;
+            agent_spec: components["schemas"]["AgentSpecRefIn"];
+            /** Idempotency Key */
+            idempotency_key?: string | null;
+            /**
+             * Plan Version Id
+             * Format: uuid
+             */
+            plan_version_id: string;
+        };
+        /** ScriptVersionOut */
+        ScriptVersionOut: {
+            /** Id */
+            id: string;
+            /** Script Id */
+            script_id: string;
+            /** Version */
+            version: number;
+            /** Content Plan Version Id */
+            content_plan_version_id: string;
+            /**
+             * Format
+             * @enum {string}
+             */
+            format: "short" | "long_form";
+            /** Content Sha256 */
+            content_sha256: string;
+            /** Size Bytes */
+            size_bytes: number;
+            /** Word Count */
+            word_count: number;
+            /** Estimated Seconds */
+            estimated_seconds: number;
+            /**
+             * Origin
+             * @enum {string}
+             */
+            origin: "human" | "agent";
+            /** Created By Stage Run Id */
+            created_by_stage_run_id: string | null;
+            /**
+             * Created At
+             * Format: date-time
+             */
+            created_at: string;
+            /** Is Latest */
+            is_latest: boolean;
+            /** Stale Reasons */
+            stale_reasons: string[];
+            /** Decision */
+            decision: ("approved" | "rejected") | null;
+            /** Title Working */
+            title_working: string | null;
+            /** Scenes */
+            scenes: components["schemas"]["SceneOut"][] | null;
+            /** Integrity */
+            integrity: ("verified" | "mismatch" | "missing") | null;
         };
         /** SessionOut */
         SessionOut: {
@@ -2155,6 +2976,62 @@ export interface components {
             /** Archived At */
             archived_at: string | null;
         };
+        /** StageRunOut */
+        StageRunOut: {
+            /** Id */
+            id: string;
+            /** Workflow Run Id */
+            workflow_run_id: string;
+            /**
+             * Stage
+             * @enum {string}
+             */
+            stage: "research" | "strategy" | "script" | "factcheck";
+            /** Attempt */
+            attempt: number;
+            /**
+             * Status
+             * @enum {string}
+             */
+            status: "running" | "succeeded" | "failed" | "cancelled" | "needs_verification";
+            /** Job Id */
+            job_id: string;
+            /** Error Category */
+            error_category: string | null;
+            agent_spec: components["schemas"]["AgentSpecRefOut"];
+            model: components["schemas"]["WorkflowModelOut"];
+            /** Input Refs */
+            input_refs: {
+                [key: string]: unknown;
+            };
+            /** Generate On Blocking */
+            generate_on_blocking: boolean | null;
+            /**
+             * Created At
+             * Format: date-time
+             */
+            created_at: string;
+            authorization: components["schemas"]["AuthorizationOut"];
+            /**
+             * Provider Contact
+             * @enum {string}
+             */
+            provider_contact: "not_contacted" | "possibly_contacted" | "contacted";
+            /** Ledger Attempt Ids */
+            ledger_attempt_ids: string[];
+            /** Outputs */
+            outputs: components["schemas"]["OutputOut"][];
+            deterministic_report: components["schemas"]["OutputOut"] | null;
+            agent_report: components["schemas"]["OutputOut"] | null;
+        };
+        /** StageStartOut */
+        StageStartOut: {
+            stage_run: components["schemas"]["StageRunOut"];
+            /** Job Id */
+            job_id: string;
+            /** Status Url */
+            status_url: string;
+        };
         /** StepOut */
         StepOut: {
             /** Name */
@@ -2172,6 +3049,24 @@ export interface components {
             started_at: string;
             /** Finished At */
             finished_at: string | null;
+        };
+        /** StrategyStageIn */
+        StrategyStageIn: {
+            /**
+             * Authorization Id
+             * Format: uuid
+             */
+            authorization_id: string;
+            agent_spec: components["schemas"]["AgentSpecRefIn"];
+            /** Idempotency Key */
+            idempotency_key?: string | null;
+            /**
+             * Package Version Id
+             * Format: uuid
+             */
+            package_version_id: string;
+            /** Brief */
+            brief?: string | null;
         };
         /** ToolsOut */
         ToolsOut: {
@@ -2291,6 +3186,20 @@ export interface components {
             online: boolean;
             /** Last Seen At */
             last_seen_at: string | null;
+        };
+        /** WorkflowModelIn */
+        WorkflowModelIn: {
+            /** Provider Id */
+            provider_id: string;
+            /** Model Id */
+            model_id: string;
+        };
+        /** WorkflowModelOut */
+        WorkflowModelOut: {
+            /** Provider Id */
+            provider_id: string;
+            /** Model Id */
+            model_id: string;
         };
     };
     responses: never;
@@ -4305,6 +5214,586 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["PlanVersionOut"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    cloud_processing_acknowledgement_api_v1_ai_cloud_processing_acknowledgement_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AcknowledgementOut"];
+                };
+            };
+        };
+    };
+    enable_cloud_processing_api_v1_projects__project_id__cloud_processing_enable_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Public UUID */
+                project_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["EnableIn"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ProjectOut"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    disable_cloud_processing_api_v1_projects__project_id__cloud_processing_disable_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Public UUID */
+                project_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["DisableIn"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DisableOut"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    list_runs_api_v1_projects__project_id__workflow_runs_get: {
+        parameters: {
+            query?: {
+                limit?: number;
+                cursor?: string | null;
+            };
+            header?: never;
+            path: {
+                /** @description Public UUID */
+                project_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RunListOut"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    create_run_api_v1_projects__project_id__workflow_runs_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Public UUID */
+                project_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["RunCreateIn"];
+            };
+        };
+        responses: {
+            /** @description Idempotent replay */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RunOut"];
+                };
+            };
+            /** @description Successful Response */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RunOut"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_run_api_v1_workflow_runs__run_id__get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Public UUID */
+                run_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RunDetailOut"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    abandon_run_api_v1_workflow_runs__run_id__abandon_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Public UUID */
+                run_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["DisableIn"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RunOut"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    create_authorization_api_v1_workflow_runs__run_id__authorizations_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Public UUID */
+                run_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["AuthorizationIn"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AuthorizationCreatedOut"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    start_research_api_v1_workflow_runs__run_id__stages_research_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Public UUID */
+                run_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ResearchStageIn"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["StageStartOut"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    start_strategy_api_v1_workflow_runs__run_id__stages_strategy_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Public UUID */
+                run_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["StrategyStageIn"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["StageStartOut"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    start_script_api_v1_workflow_runs__run_id__stages_script_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Public UUID */
+                run_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ScriptStageIn"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["StageStartOut"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    start_factcheck_api_v1_workflow_runs__run_id__stages_factcheck_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Public UUID */
+                run_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["FactCheckStageIn"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["StageStartOut"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_stage_run_api_v1_workflow_stage_runs__stage_run_id__get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Public UUID */
+                stage_run_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["StageRunOut"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_extraction_api_v1_snapshot_extractions__extraction_id__get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Public UUID */
+                extraction_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ExtractionOut"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_script_api_v1_scripts__script_id__get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Public UUID */
+                script_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ScriptOut"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_script_version_api_v1_script_versions__version_id__get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Public UUID */
+                version_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ScriptVersionOut"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_report_api_v1_fact_check_reports__report_id__get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Public UUID */
+                report_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ReportOut"];
                 };
             };
             /** @description Validation Error */
