@@ -86,7 +86,11 @@ class _Extractor(HTMLParser):
             self._flush()
 
     def handle_startendtag(self, tag: str, attrs) -> None:
-        if not self._skip_stack and tag in BLOCK_ELEMENTS:  # <br/>, <hr/>; a self-closed skipped tag has no content
+        # HTMLParser reports ``<script/>`` here, but the slash does not make a non-void
+        # HTML element empty. Keep suppression active through its matching close or EOF.
+        if tag in SKIPPED_ELEMENTS:
+            self._skip_stack.append(tag)
+        elif not self._skip_stack and tag in BLOCK_ELEMENTS:  # e.g. <br/>, <hr/>
             self._flush()
 
     def handle_endtag(self, tag: str) -> None:
