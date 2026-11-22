@@ -8,16 +8,18 @@ tests are in ``test_research_recovery.py``. No test calls a real provider or use
 from __future__ import annotations
 
 import json
+import sqlite3
 
 import pytest
 from sqlalchemy import select
 
 from app.db.models import (
-    AIRunAuthorization, Approval, Claim, ClaimEvidence, Job, JobLog, ResearchPackageVersion, WorkflowStageOutput,
+    AIRunAuthorization, Approval, Claim, ClaimEvidence, Job, JobLog, ResearchPackageVersion, SnapshotExtraction,
+    WorkflowStageOutput,
 )
 from app.research.packages import ClaimInput, EvidenceInput
 from app.workflows.runs import WorkflowService
-from tests.workflows.research_harness import claim, evidence, make_stage, output_json
+from tests.workflows.research_harness import claim, evidence, make_stage, no_write_transaction_open, output_json
 
 HTML = "<html><head><script>steal()</script></head><body><p>Tom &amp; Jerry visit Leonida.</p></body></html>"
 TEXT = "Rockstar confirmed alligators in Leonida.\nVice City returns in 2026."
@@ -52,7 +54,9 @@ def test_t_run_1_research_creates_one_capped_agent_version_and_awaits_approval(s
         claim("It is the best game.", [], criticality="low", proposed="opinion"),
     ])
     started = stage.start([text_id, html_id])
-    job = stage.run_to_end(started.job_id)
+    # Keep this probe free of unrelated SQLite writers: one worker slot means no follow-up claim, and a long
+    # heartbeat interval means the keeper cannot write while the provider adapter checks the dispatch boundary.
+    job = stage.run_to_end(started.job_id, heartbeat_seconds=3600, light_slots=1)
     assert job.status == "succeeded", job.error_redacted
 
     result = json.loads(job.result_json)
@@ -78,7 +82,9 @@ def test_t_run_1_research_creates_one_capped_agent_version_and_awaits_approval(s
     assert len(ledger) == 1 and ledger[0].purpose == "research_package" and ledger[0].outcome == "succeeded"
     assert ledger[0].job_id == job.id and ledger[0].project_id == job.project_id
     assert ledger[0].cost_nano_units is None and result["ledger_attempt_ids"] == [ledger[0].id]
-    assert stage.adapter.calls == 1 and stage.adapter.write_lock_free == [True]  # T-DSP-6
+    # T-DSP-6: no application write transaction (dispatch boundary, ledger, queue, persist) is open when the
+    # provider request starts.
+    assert stage.adapter.calls == 1 and stage.adapter.open_writes_at_request == [0]
 
     service = stage.workflows()
     run = service.get_run(stage.run_id)
@@ -95,3 +101,112 @@ def test_t_run_1_research_creates_one_capped_agent_version_and_awaits_approval(s
     assert {"code": "quote_not_verified", "claim": 1, "evidence": 2, "source_ref": "S1"} in issues
     assert {"code": "quote_missing", "claim": 2, "evidence": 2, "source_ref": "S2"} in issues
     assert sum(1 for issue in issues if issue["code"] == "disposition_capped") == 2
+
+
+def test_t_dsp_6_write_lock_probe_detects_a_real_open_transaction(stage):
+    connection = sqlite3.connect(stage.world.database.path, timeout=0)
+    try:
+        connection.execute("BEGIN IMMEDIATE")
+        assert no_write_transaction_open(stage.world.database.path) is False
+    finally:
+        connection.rollback()
+        connection.close()
+    assert no_write_transaction_open(stage.world.database.path) is True
+
+
+def test_t_dsp_6_the_tracker_detects_a_write_transaction_held_across_provider_io(stage, monkeypatch):
+    """Negative control, end to end: a write transaction deliberately held open around the provider request (after
+    the ledger insert, so nothing waits on it) is caught by the same T-DSP-6 assertion."""
+    generate = stage.adapter.generate
+
+    async def holds_a_transaction_across_io(*args, **kwargs):
+        with stage.world.database.write():
+            return await generate(*args, **kwargs)
+
+    monkeypatch.setattr(stage.adapter, "generate", holds_a_transaction_across_io)
+    stage.adapter.text = output_json()
+    started = stage.start([stage.add_source(TEXT)])
+    stage.run_to_end(started.job_id, heartbeat_seconds=3600, light_slots=1)
+    assert stage.adapter.calls == 1 and stage.adapter.open_writes_at_request == [1]
+
+
+def test_t_evidence_1_extraction_disappearing_after_provider_call_fails_as_integrity(stage, monkeypatch):
+    snapshot_id = stage.add_source(HTML, content_type="text/html", title="Fan page")
+    stage.adapter.text = output_json(claims=[claim(
+        "Tom and Jerry visit.", [evidence("S1", "Tom & Jerry visit Leonida.")],
+    )])
+    generate = stage.adapter.generate
+
+    async def remove_extraction_after_generation(*args, **kwargs):
+        response = await generate(*args, **kwargs)
+        with stage.world.database.read() as session:
+            extraction = session.scalars(select(SnapshotExtraction)).one()
+            artifact = stage.world.layout.resolve_inside(extraction.artifact_path)
+        artifact.unlink()
+        return response
+
+    monkeypatch.setattr(stage.adapter, "generate", remove_extraction_after_generation)
+    started = stage.start([snapshot_id])
+    job = stage.run_to_end(started.job_id)
+
+    assert job.status == "failed"
+    assert stage.stage_run_row(started.stage_run.id).error_category == "evidence_integrity"
+    with stage.world.database.read() as session:
+        assert session.scalars(select(ResearchPackageVersion)).all() == []
+        assert session.scalars(select(WorkflowStageOutput)).all() == []
+
+
+@pytest.mark.parametrize("window", ["validate", "persist"])
+def test_t_evidence_1_an_unreadable_extraction_artifact_fails_as_integrity(stage, monkeypatch, window):
+    """A non-missing OSError (here PermissionError) reading the extraction artifact, in the window after the provider
+    call (4-validate) or inside the persist transaction (5-persist), fails closed as ``evidence_integrity``."""
+    import pathlib
+
+    from app.workflows import stages
+
+    snapshot_id = stage.add_source(HTML, content_type="text/html", title="Fan page")
+    stage.adapter.text = output_json(claims=[claim("Tom and Jerry visit.",
+                                                   [evidence("S1", "Tom & Jerry visit Leonida.")])])
+    blocked: set[pathlib.Path] = set()
+    original_read_bytes = pathlib.Path.read_bytes
+
+    def read_bytes(self):
+        if self.resolve() in blocked:
+            raise PermissionError(13, "access denied (test)")
+        return original_read_bytes(self)
+
+    def block_the_extraction():
+        with stage.world.database.read() as session:
+            extraction = session.scalars(select(SnapshotExtraction)).one()
+        blocked.add(stage.world.layout.resolve_inside(extraction.artifact_path).resolve())
+
+    if window == "validate":
+        generate = stage.adapter.generate
+
+        async def block_after_generation(*args, **kwargs):
+            response = await generate(*args, **kwargs)
+            block_the_extraction()
+            return response
+
+        monkeypatch.setattr(stage.adapter, "generate", block_after_generation)
+    else:
+        persist = stages.persist
+
+        def block_then_persist(*args, **kwargs):
+            block_the_extraction()
+            return persist(*args, **kwargs)
+
+        monkeypatch.setattr(stages, "persist", block_then_persist)
+    monkeypatch.setattr(pathlib.Path, "read_bytes", read_bytes)
+    started = stage.start([snapshot_id])
+    job = stage.run_to_end(started.job_id)
+
+    assert job.status == "failed" and "evidence_integrity" in job.error_redacted
+    assert stage.stage_run_row(started.stage_run.id).error_category == "evidence_integrity"
+    assert stage.adapter.calls == 1
+    steps = {step.name: step.status for step in stage.world.queue().steps(started.job_id)}
+    assert steps["3-generate"] == "succeeded"
+    assert steps.get("4-validate") == ("running" if window == "validate" else "succeeded")
+    with stage.world.database.read() as session:
+        assert session.scalars(select(ResearchPackageVersion)).all() == []
+        assert session.scalars(select(WorkflowStageOutput)).all() == []

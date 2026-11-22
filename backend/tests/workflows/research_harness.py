@@ -14,6 +14,7 @@ import json
 import sqlite3
 import threading
 import time
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 
@@ -42,8 +43,35 @@ TERMINAL = ("succeeded", "failed", "cancelled", "needs_verification")
 
 # --------------------------------------------------------------------------- the mock provider
 
+class WriteTransactionTracker:
+    """T-DSP-6 instrumentation: counts the application's open ``Database.write()`` transactions on one database.
+
+    Every application write (the dispatch boundary, the ledger, the queue, persist) goes through ``Database.write``,
+    so this counts exactly the transactions the stage or the worker holds open. Unlike a SQLite lock probe it is not
+    disturbed by SQLite's own short internal locks, such as the checkpoint a read connection runs when it closes."""
+
+    def __init__(self, database) -> None:
+        self._original = database.write
+        self._lock = threading.Lock()
+        self.open = 0
+        database.write = self._write  # instance attribute: shadows the method for this Database only
+
+    @contextmanager
+    def _write(self):
+        with self._lock:
+            self.open += 1
+        try:
+            with self._original() as session:
+                yield session
+        finally:
+            with self._lock:
+                self.open -= 1
+
+
 def no_write_transaction_open(path) -> bool:
-    """True when another connection can take SQLite's write lock right now (no write transaction is open)."""
+    """True when another connection can take SQLite's write lock right now. Only a positive control for a lock held
+    by another connection: a read connection closing (WAL checkpoint) also makes it report False, so T-DSP-6 asserts
+    on :class:`WriteTransactionTracker` instead."""
     connection = sqlite3.connect(path, timeout=0)
     try:
         connection.execute("BEGIN IMMEDIATE")
@@ -69,12 +97,15 @@ class MockAdapter:
         self.release = threading.Event()
         self.calls = 0
         self.requests = []
-        self.write_lock_free: list[bool] = []
+        #: T-DSP-6: the application's open write transactions when each request starts (set by ``make_stage``).
+        self.writes: WriteTransactionTracker | None = None
+        self.open_writes_at_request: list[int] = []
 
     async def generate(self, request, model, *, credential, timeout_seconds):
         self.calls += 1
         self.requests.append(request)
-        self.write_lock_free.append(no_write_transaction_open(self.database_path))  # T-DSP-6
+        if self.writes is not None:
+            self.open_writes_at_request.append(self.writes.open)  # T-DSP-6
         self.entered.set()
         if self.block:
             await asyncio.to_thread(self.release.wait)
@@ -114,8 +145,10 @@ class Worker:
     """The real ``JobRunner`` on its own event loop in a thread. ``stop()`` shuts it down cleanly; ``kill()`` stops
     the loop abruptly, like a dead process: no pending task resumes and nothing is cleaned up."""
 
-    def __init__(self, world: World, registry: HandlerRegistry, gateway) -> None:
-        self.runner = JobRunner(world.queue(), registry, world.layout, worker_id="worker-test", heartbeat_seconds=0.05,
+    def __init__(self, world: World, registry: HandlerRegistry, gateway, *, heartbeat_seconds: float = 0.05,
+                 light_slots: int = 2) -> None:
+        self.runner = JobRunner(world.queue(), registry, world.layout, worker_id="worker-test",
+                                light_slots=light_slots, heartbeat_seconds=heartbeat_seconds,
                                 poll_seconds=0.02, recover_seconds=3600, ai_gateway=gateway)
         self.loop: asyncio.AbstractEventLoop | None = None
         self._stop: asyncio.Event | None = None
@@ -204,8 +237,9 @@ class Stage:
                                             inputs={"snapshot_ids": list(snapshot_ids)})
 
     # running ----------------------------------------------------------------
-    def worker(self) -> Worker:
-        worker = Worker(self.world, self.registry, self.gateway).start()
+    def worker(self, *, heartbeat_seconds: float = 0.05, light_slots: int = 2) -> Worker:
+        worker = Worker(self.world, self.registry, self.gateway, heartbeat_seconds=heartbeat_seconds,
+                        light_slots=light_slots).start()
         self.workers.append(worker)
         return worker
 
@@ -213,8 +247,9 @@ class Stage:
         with self.world.database.read() as session:
             return session.get(Job, job_id)
 
-    def run_to_end(self, job_id: str, timeout: float = 30.0) -> Job:
-        worker = self.worker()
+    def run_to_end(self, job_id: str, timeout: float = 30.0, *, heartbeat_seconds: float = 0.05,
+                   light_slots: int = 2) -> Job:
+        worker = self.worker(heartbeat_seconds=heartbeat_seconds, light_slots=light_slots)
         try:
             return wait_for(lambda: (job := self.job(job_id)).status in TERMINAL and job, timeout,
                             f"job {job_id} did not finish")
@@ -271,6 +306,8 @@ def make_stage(layout, *, prices: bool = False) -> Stage:
     store = InMemorySecretStore()
     store.put(reference, SecretStr(API_KEY_CANARY))
     adapter = MockAdapter(world.database.path)
+    # The worker, the queue, the gateway's ledger and the stage all share this Database: count its write transactions.
+    adapter.writes = WriteTransactionTracker(world.database)
     gateway = GateGateway(create_ai_runtime(world.database, adapters={"gemini": adapter},
                                             secret_store_factory=lambda: store).gateway)
     registry = HandlerRegistry([research_job_type(enabled=True, clock=world.clock)])
@@ -296,4 +333,4 @@ def evidence(source_ref: str, quote: str, relation: str = "supports") -> dict:
 
 
 __all__ = ["API_KEY_CANARY", "GateGateway", "MODEL_ID", "MockAdapter", "RESEARCH_SPEC", "Stage", "Worker", "claim",
-           "evidence", "make_stage", "no_write_transaction_open", "output_json", "wait_for"]
+           "evidence", "make_stage", "no_write_transaction_open", "output_json", "wait_for", "WriteTransactionTracker"]

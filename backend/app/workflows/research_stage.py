@@ -44,7 +44,7 @@ from app.research.common import (
 )
 from app.research.packages import ClaimInput, EvidenceInput, PackageService, _check_locator
 from app.research.sources import latest_snapshot_version, verified_bytes
-from app.storage.paths import DataLayout
+from app.storage.paths import DataLayout, PathOutsideDataRootError
 from app.workflows.agents.research.v1 import schema as research_v1
 from app.workflows.agentspec import AgentSpec, AgentSpecRegistry, default_registry
 from app.workflows.evidence import ExtractedEvidenceError, ExtractionRecord, verify_extract_quote
@@ -179,7 +179,10 @@ def _verified_sources(session, layout: DataLayout, stage_run: StageRunContext) -
                 SnapshotExtraction.snapshot_id == snapshot.id, SnapshotExtraction.extractor == EXTRACTOR_ID)).first()
             if extraction is None:
                 raise StageFailed("evidence_integrity")
-            integrity, data, _raw = verify_extraction(layout, extraction, snapshot)
+            try:
+                integrity, data, _raw = verify_extraction(layout, extraction, snapshot)
+            except (OSError, PathOutsideDataRootError):  # an unreadable artifact is an integrity failure
+                raise StageFailed("evidence_integrity") from None
             if not integrity.valid or data is None:
                 raise StageFailed("evidence_integrity")
             text = data.decode("utf-8")
@@ -338,7 +341,10 @@ class ResearchStage:
             version, _package = service.create_version_in(
                 session, package.public_id, topic=version_input["topic"], summary=version_input["summary"],
                 claims=claims, origin="agent", created_by_stage_run_id=stage_run.stage_run_id)
-        except (ResearchConflictError, ResearchValidationError, SnapshotIntegrityError):
+        except (ResearchConflictError, ResearchValidationError, SnapshotIntegrityError, OSError,
+                PathOutsideDataRootError):
+            # An artifact that cannot be read at persist time fails closed: the transaction rolls back, so neither
+            # the version nor its output row is written.
             raise StageFailed("evidence_integrity") from None
         return [Persisted("research_package_version", version.public_id, version.content_sha256)]
 
@@ -375,7 +381,12 @@ def _map_evidence(where: str, item: research_v1.Evidence, source: dict, verified
         return {"snapshot_id": snapshot.public_id, "relation": item.relation, "locator_type": "text_quote",
                 "locator": locator, "extraction_id": None}, ""
     # HTML: the model saw the extraction, so the quote is an ``extract_quote`` against that exact record.
-    data = (layout.resolve_inside(extraction.artifact_path)).read_bytes() if extraction is not None else b""
+    if extraction is None:
+        raise StageFailed("evidence_integrity")
+    try:
+        data = layout.resolve_inside(extraction.artifact_path).read_bytes()
+    except (OSError, PathOutsideDataRootError):
+        raise StageFailed("evidence_integrity") from None
     try:
         verified_quote = verify_extract_quote(
             raw=raw, raw_sha256=snapshot.sha256, raw_size_bytes=snapshot.size_bytes,
