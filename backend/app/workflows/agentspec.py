@@ -126,13 +126,22 @@ def framed_bytes(files: dict[str, bytes]) -> bytes:
     return b"".join(parts)
 
 
-def compute_spec_hash(directory: Path) -> str:
-    """Validate the directory and file bytes, then hash them with the exact §6.1 framing (no normalisation)."""
+def _read_validated_files(directory: Path) -> dict[str, bytes]:
+    """Read and validate each AgentSpec file once; callers hash and decode this same snapshot of bytes."""
     _version_directory_entries(directory)
     files = {name: (directory / name).read_bytes() for name in FILE_ORDER}
     for name, data in files.items():
         _check_file_bytes(name, data)
+    return files
+
+
+def _hash_files(files: dict[str, bytes]) -> str:
     return hashlib.sha256(framed_bytes(files)).hexdigest()
+
+
+def compute_spec_hash(directory: Path) -> str:
+    """Validate the directory and file bytes, then hash them with the exact §6.1 framing (no normalisation)."""
+    return _hash_files(_read_validated_files(directory))
 
 
 def load_spec(directory: Path, *, role: str | None = None, version: int | None = None) -> AgentSpec:
@@ -145,8 +154,9 @@ def load_spec(directory: Path, *, role: str | None = None, version: int | None =
         if match is None:
             raise AgentSpecError("bad_version_dir", f"{directory.name!r} is not a v<N> directory")
         version = int(match.group(1))
-    sha256 = compute_spec_hash(directory)
-    texts = {name: (directory / name).read_bytes().decode("utf-8") for name in FILE_ORDER}
+    files = _read_validated_files(directory)
+    sha256 = _hash_files(files)
+    texts = {name: files[name].decode("utf-8") for name in FILE_ORDER}
     try:
         raw = json.loads(texts["spec.json"])
     except ValueError:

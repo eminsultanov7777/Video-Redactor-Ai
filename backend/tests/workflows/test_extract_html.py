@@ -22,7 +22,15 @@ def test_golden_fixtures_are_reproduced_byte_for_byte(case):
 
 
 def test_golden_cases_cover_the_required_kinds():
-    assert {"basic", "entities", "scripts_comments", "nested_blocks", "malformed", "empty", "whitespace_only"} <= set(CASES)
+    assert {"basic", "entities", "scripts_comments", "nested_blocks", "malformed", "empty", "whitespace_only",
+            "template_mismatched_close", "noscript_mismatched_close", "nested_skipped_mismatched_close"} <= set(CASES)
+
+
+def test_mismatched_closes_never_release_suppressed_template_or_noscript_content():
+    for case in ("template_mismatched_close", "noscript_mismatched_close", "nested_skipped_mismatched_close"):
+        text = extract_html_text((GOLDEN / f"{case}.html").read_bytes()).text
+        assert "LEAK" not in text and "hidden" not in text and "nested" not in text
+        assert text == (GOLDEN / f"{case}.txt").read_text(encoding="utf-8")
 
 
 # Hand-written expectations: the golden files were produced by the extractor, these pin the intended behaviour.
@@ -82,13 +90,15 @@ def test_truncation_is_explicit_and_recorded():
     raw = ("<p>" + "a" * (MAX_CHARACTERS + 50) + "</p>").encode()
     result = extract_html_text(raw)
     assert result.truncated is True
-    assert result.text == "a" * MAX_CHARACTERS + TRUNCATION_MARKER
+    assert result.text == "a" * (MAX_CHARACTERS - len(TRUNCATION_MARKER)) + TRUNCATION_MARKER
     assert result.text.endswith("[TRUNCATED at 200000 characters]")
+    assert len(result.text) <= MAX_CHARACTERS
 
 
 def test_exactly_at_the_cap_is_not_truncated():
     result = extract_html_text(("<p>" + "b" * MAX_CHARACTERS + "</p>").encode())
     assert result.truncated is False and len(result.text) == MAX_CHARACTERS
+    assert len(result.text) <= MAX_CHARACTERS
 
 
 def test_output_is_deterministic_and_hash_matches_bytes():

@@ -60,13 +60,14 @@ class PromptInputTooLargeError(PromptRenderError):
 
 
 class PromptTooManyMessagesError(PromptRenderError):
-    """``422 too_many_messages``: the source set would need more than ``MAX_MESSAGES`` messages."""
+    """``422 too_many_messages``: the source set exceeds ``MAX_MESSAGES`` messages."""
 
     code = "too_many_messages"
 
-    def __init__(self, actual: int, limit: int) -> None:
-        super().__init__(f"the prompt would need {actual} messages (limit {limit})")
-        self.actual, self.limit = actual, limit
+    def __init__(self, minimum: int, limit: int) -> None:
+        super().__init__(f"the prompt would need at least {minimum} messages (limit {limit})")
+        # Exact total is intentionally not computed: bounded work stops at the first excess message.
+        self.actual, self.limit = minimum, limit
 
 
 class PromptTemplateError(PromptRenderError):
@@ -121,15 +122,13 @@ def new_nonce() -> str:
     return secrets.token_hex(NONCE_HEX_LENGTH // 2)
 
 
-def chunk_boundaries(text: str, limit: int = CHUNK_CHARS) -> list[tuple[int, int]]:
-    """``[(start, end), ...]`` covering ``text`` exactly. Each span is at most ``limit`` characters and cut at the last
-    blank line, else newline, else whitespace, else hard cut. A separator stays with the earlier chunk. Indices are
-    Python code-point indices, so no code point is ever split. An empty text is one empty chunk."""
+def _iter_chunk_boundaries(text: str, limit: int = CHUNK_CHARS):
+    """Yield exact source spans. Consumers may stop early without building an unbounded span list."""
     if limit < 2:
         raise ValueError("limit must be at least 2")
     if len(text) <= limit:
-        return [(0, len(text))]
-    spans: list[tuple[int, int]] = []
+        yield (0, len(text))
+        return
     start = 0
     while len(text) - start > limit:
         window = text[start:start + limit]
@@ -148,10 +147,14 @@ def chunk_boundaries(text: str, limit: int = CHUNK_CHARS) -> list[tuple[int, int
                     break
         if cut is None:
             cut = limit
-        spans.append((start, start + cut))
+        yield (start, start + cut)
         start += cut
-    spans.append((start, len(text)))
-    return spans
+    yield (start, len(text))
+
+
+def chunk_boundaries(text: str, limit: int = CHUNK_CHARS) -> list[tuple[int, int]]:
+    """Return all exact spans; bounded rendering uses the iterator and stops at its message budget."""
+    return list(_iter_chunk_boundaries(text, limit))
 
 
 def render_task(template: str, values: dict[str, str]) -> str:
@@ -208,16 +211,23 @@ def render_prompt(spec: SpecLike, values: dict[str, str], sources: list[PromptSo
     if len(task) > MAX_MESSAGE_CHARACTERS:
         raise PromptInputTooLargeError("task_message", len(task), MAX_MESSAGE_CHARACTERS)
 
-    spans = [chunk_boundaries(source.text) for source in sources]
-    message_count = 2 + sum(len(source_spans) for source_spans in spans)
-    if message_count > MAX_MESSAGES:  # checked before building any chunk string
-        raise PromptTooManyMessagesError(message_count, MAX_MESSAGES)
+    # Count spans lazily and stop as soon as one more source message would exceed the
+    # gateway cap. This bounds both work and temporary span storage for hostile/oversized inputs.
+    parts_per_source: list[int] = []
+    source_message_count = 0
+    for source in sources:
+        parts = 0
+        for _span in _iter_chunk_boundaries(source.text):
+            parts += 1
+            source_message_count += 1
+            if source_message_count + 2 > MAX_MESSAGES:
+                raise PromptTooManyMessagesError(source_message_count + 2, MAX_MESSAGES)
+        parts_per_source.append(parts)
 
     messages = [RenderedMessage("system", spec.system_prompt), RenderedMessage("user", task)]
     chunks: list[SourceChunk] = []
-    for source, source_spans in zip(sources, spans):
-        parts = len(source_spans)
-        for part, (start, end) in enumerate(source_spans, start=1):
+    for source, parts in zip(sources, parts_per_source):
+        for part, (start, end) in enumerate(_iter_chunk_boundaries(source.text), start=1):
             opening, closing = _markers(source, part, parts, nonce)
             content = f"{opening}\n{source.text[start:end]}\n{closing}"
             if len(content) > MAX_MESSAGE_CHARACTERS:  # only reachable through oversized marker metadata
