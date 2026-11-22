@@ -22,6 +22,7 @@ from app.jobs.states import RetryPolicy
 from app.research.common import ResearchConflictError, ResearchValidationError
 from app.research.sources import SnapshotInput, SourceInput
 from app.workflows import authorizations as auth
+from app.workflows.agentspec import default_registry
 from app.workflows.authorizations import AuthorizationService, WorkflowsDisabledError
 from app.workflows.cloud import ACKNOWLEDGEMENT_VERSION, CONFIDENTIAL_MESSAGE
 from app.workflows.runs import WorkflowService
@@ -29,7 +30,8 @@ from app.workflows.scripts import FindingInput, ScriptService, persist_fact_chec
 from app.workflows.state import OUTPUT_KIND_RANK, sort_outputs
 from tests.workflows.helpers import MODEL_ID, insert_stage_run, make_world
 
-SPEC = {"id": "research", "version": 1, "sha256": "c" * 64}
+#: The current, code-resident Research AgentSpec: a stage start must name it with its exact hash (M3.1-C).
+SPEC = dict(default_registry().latest("research").ref)
 
 
 @pytest.fixture

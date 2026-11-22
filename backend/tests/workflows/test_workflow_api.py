@@ -157,10 +157,14 @@ def test_authorization_and_stage_start_return_409_while_disabled(client):
     assert client.app.state.registry.get("ai.workflow.research") is None  # no workflow job type registered
 
 
-def test_with_the_flag_on_stage_start_is_still_refused_without_handlers(enabled_client):
+def test_with_the_flag_on_only_research_has_a_handler_and_a_stale_agent_spec_is_refused(enabled_client):
     client = enabled_client
     assert client.app.state.settings.enable_ai_workflows is True
-    assert client.app.state.registry.get("ai.workflow.research") is None
+    research = client.app.state.registry.get("ai.workflow.research")
+    assert research is not None and research.retry_policy == "verify" and research.max_attempts == 1
+    assert research.heavy is False and research.user_startable is False
+    for stage in ("strategy", "script", "factcheck"):  # M3.1-D
+        assert client.app.state.registry.get(f"ai.workflow.{stage}") is None
     project = _project(client)
     snapshot = _source(client, project["id"])
     run = _run(client, project["id"])
@@ -176,7 +180,11 @@ def test_with_the_flag_on_stage_start_is_still_refused_without_handlers(enabled_
     assert "does not prevent billing" in created.json()["disclosure"]
     start = client.post(f"/api/v1/workflow-runs/{run['id']}/stages/research",
                         json=_stage_body(snapshot["id"], authorization["id"]))
-    assert start.status_code == 409 and "stage handler not available" in start.json()["detail"]
+    assert start.status_code == 409 and "agent_spec" in start.json()["detail"]  # "c" * 64 is not the current hash
+    strategy = client.post(f"/api/v1/workflow-runs/{run['id']}/stages/strategy", json={
+        "authorization_id": authorization["id"], "package_version_id": str(uuid.uuid4()),
+        "agent_spec": {"id": "strategy", "version": 1, "sha256": "c" * 64}})
+    assert strategy.status_code == 409 and "stage handler not available" in strategy.json()["detail"]
     assert _count(client, "jobs") == 0 and _count(client, "workflow_stage_runs") == 0
 
 

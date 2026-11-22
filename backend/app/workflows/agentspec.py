@@ -19,6 +19,7 @@ Hash (spec §6.1)::
 
 from __future__ import annotations
 
+import functools
 import hashlib
 import json
 import re
@@ -237,5 +238,11 @@ class AgentSpecRegistry:
         return spec
 
 
+@functools.cache
+def default_registry() -> AgentSpecRegistry:
+    """The application's code-resident AgentSpecs, loaded strictly once per process (read-only at runtime)."""
+    return AgentSpecRegistry.load(DEFAULT_ROOT)
+
+
 __all__ = ["AgentSpec", "AgentSpecError", "AgentSpecRegistry", "FILE_ORDER", "FRAMING_HEADER", "compute_spec_hash",
-           "framed_bytes", "load_spec"]
+           "default_registry", "framed_bytes", "load_spec"]

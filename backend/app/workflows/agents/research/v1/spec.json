@@ -1,0 +1,1 @@
+{"id": "research", "version": 1, "purpose": "research_package", "output_schema": "research.v1", "max_output_tokens": 16384, "temperature": 0.2, "timeout_seconds": 300, "max_input_bytes": 120000, "required_capabilities": ["text_generation", "json_output"]}

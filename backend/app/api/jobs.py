@@ -148,8 +148,14 @@ def _job_out(request: Request, job: Job) -> JobOut:
     return _job_outs(request, [job])[0]
 
 
-def step_out(step: JobStep) -> StepOut:
-    return StepOut(name=step.name, status=step.status, output_path=step.output_path, size_bytes=step.size_bytes,
+#: Job types whose step artifacts are private (M3.1 spec §7: the API never exposes workflow artifact paths; their
+#: hashes are reported by ``GET /api/v1/workflow-stage-runs/{id}``).
+PRIVATE_ARTIFACT_TYPE_PREFIX = "ai.workflow."
+
+
+def step_out(step: JobStep, *, job_type: str = "") -> StepOut:
+    output_path = None if job_type.startswith(PRIVATE_ARTIFACT_TYPE_PREFIX) else step.output_path
+    return StepOut(name=step.name, status=step.status, output_path=output_path, size_bytes=step.size_bytes,
                    started_at=step.started_at, finished_at=step.finished_at)
 
 
@@ -208,7 +214,8 @@ def create_job(request: Request, body: JobCreateIn) -> JobOut:
 def get_job(request: Request, job_id: str) -> JobDetailOut:
     queue = _queue(request)
     job = _get(queue, job_id)
-    return JobDetailOut(**_job_out(request, job).model_dump(), steps=[step_out(step) for step in queue.steps(job_id)])
+    return JobDetailOut(**_job_out(request, job).model_dump(),
+                        steps=[step_out(step, job_type=job.type) for step in queue.steps(job_id)])
 
 
 @router.get("/jobs/{job_id}/logs", response_model=LogPageOut)

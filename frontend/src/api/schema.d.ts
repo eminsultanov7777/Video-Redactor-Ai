@@ -1146,6 +1146,27 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/agent-specs": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * List Agent Specs
+         * @description Read-only: the code-resident AgentSpecs a stage start must name (``{id, version, sha256}``). Never the prompt
+         *     templates, the system prompts or any file path.
+         */
+        get: operations["list_agent_specs_api_v1_agent_specs_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/snapshot-extractions/{extraction_id}": {
         parameters: {
             query?: never;
@@ -1229,6 +1250,24 @@ export interface components {
         AdmissionOut: {
             source: components["schemas"]["SourceDetailOut"];
             snapshot: components["schemas"]["SnapshotOut"];
+        };
+        /** AgentSpecListOut */
+        AgentSpecListOut: {
+            /** Agent Specs */
+            agent_specs: components["schemas"]["AgentSpecOut"][];
+        };
+        /** AgentSpecOut */
+        AgentSpecOut: {
+            /** Id */
+            id: string;
+            /** Version */
+            version: number;
+            /** Sha256 */
+            sha256: string;
+            /** Purpose */
+            purpose: string;
+            /** Output Schema */
+            output_schema: string;
         };
         /** AgentSpecRefIn */
         AgentSpecRefIn: {
@@ -3026,6 +3065,10 @@ export interface components {
             provider_contact: "not_contacted" | "possibly_contacted" | "contacted";
             /** Ledger Attempt Ids */
             ledger_attempt_ids: string[];
+            /** Input Sha256 */
+            input_sha256: string | null;
+            /** Validated Output Sha256 */
+            validated_output_sha256: string | null;
             /** Outputs */
             outputs: components["schemas"]["OutputOut"][];
             deterministic_report: components["schemas"]["OutputOut"] | null;
@@ -5682,6 +5725,26 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    list_agent_specs_api_v1_agent_specs_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AgentSpecListOut"];
                 };
             };
         };

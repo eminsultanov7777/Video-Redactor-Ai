@@ -4,14 +4,14 @@
 * Every read uses ``Database.read()`` and only computes: the run state (``derive_run_state``), stage-run statuses
   (from the joined job), ``provider_contact`` and the ledger summary. Nothing is written, enqueued or repaired.
 * ``start_stage`` is the single writer of a stage run. It is refused with ``409`` while ``STUDIO_ENABLE_AI_WORKFLOWS``
-  is off, and with ``409 stage handler not available`` while the stage's job type is not registered, which is always
-  the case in M3.1-A (no handlers exist). Behind those checks, one ``BEGIN IMMEDIATE`` transaction derives the run
-  state, checks the gate, input freshness and the authorization, then inserts the job with
-  ``JobQueue.enqueue_in`` and the stage run that links it, so neither can be committed without the other.
-
-Deferred to the Research stage batch: checking ``agent_spec`` against the AgentSpec registry (only
-its format is validated here) and the stage-start dry render (``422 input_too_large``). Both run before the job is
-inserted once integrated; until then no stage can start because no handler is registered.
+  is off, and with ``409 stage handler not available`` while the stage's job type is not registered (in M3.1-C only
+  ``ai.workflow.research`` exists, and only while the flag is on). The ``agent_spec`` must name the stage's current
+  AgentSpec with its exact hash (spec §6, otherwise ``409``). For the Research stage the prompt is then rendered as a
+  read-only dry run with the placeholder nonce (spec §10.1 step 5): an oversized request is refused with ``422
+  input_too_large`` or ``422 too_many_messages`` before any authorization is touched or any job is queued. Behind
+  those checks, one ``BEGIN IMMEDIATE`` transaction derives the run state, checks the gate, input freshness and the
+  authorization, then inserts the job with ``JobQueue.enqueue_in`` and the stage run that links it, so neither can be
+  committed without the other.
 """
 
 from __future__ import annotations
@@ -33,15 +33,19 @@ from app.db.models import (
 from app.jobs.queue import JobQueue
 from app.jobs.runtime import HandlerRegistry
 from app.research.common import (
-    ResearchConflictError, ResearchNotFoundError, ResearchValidationError, canonical_sha256, clean_text,
-    new_public_id, reject_credentials,
+    ResearchConflictError, ResearchNotFoundError, ResearchValidationError, SnapshotIntegrityError, canonical_sha256,
+    clean_text, new_public_id, reject_credentials,
 )
 from app.research.packages import package_version_review
 from app.research.plans import plan_version_review
 from app.research.sources import latest_snapshot_version
 from app.storage.paths import DataLayout
+from app.workflows.agentspec import AgentSpec, AgentSpecError, AgentSpecRegistry, default_registry
 from app.workflows.authorizations import AuthorizationView, authorization_view, require_enabled
 from app.workflows.cloud import CONFIDENTIAL_MESSAGE, cloud_allowed, provider_contact
+from app.workflows.extract_html import ExtractionError
+from app.workflows.render import PromptInputTooLargeError, PromptRenderError, PromptTooManyMessagesError
+from app.workflows.stages import STAGE_STEPS, step_hashes
 from app.workflows.state import (
     RunState, derive_run_state, derived_error_category, script_version_review, sort_outputs, stage_run_status,
 )
@@ -81,6 +85,9 @@ class StageRunView:
     authorization: AuthorizationView
     provider_contact: str
     ledger_attempt_ids: list[str]
+    #: Recorded hashes of ``input.json`` and ``output.json`` (job steps); never the files or their paths.
+    input_sha256: str | None
+    validated_output_sha256: str | None
     outputs: list[OutputView]
     deterministic_report: OutputView | None
     agent_report: OutputView | None
@@ -146,6 +153,7 @@ def stage_run_view(session, stage_run: WorkflowStageRun) -> StageRunView:
     by_kind = {output.kind: output for output in outputs}
     is_factcheck = stage_run.stage == "factcheck"
     ledger = list(session.scalars(select(AIUsage.id).where(AIUsage.job_id == job.id).order_by(AIUsage.requested_at)))
+    input_sha256, output_sha256 = step_hashes(session, job.id, STAGE_STEPS)
     return StageRunView(
         id=stage_run.public_id, workflow_run_id=run.public_id, stage=stage_run.stage, attempt=stage_run.attempt,
         status=status, job_id=job.id, error_category=derived_error_category(stage_run, status),
@@ -155,7 +163,8 @@ def stage_run_view(session, stage_run: WorkflowStageRun) -> StageRunView:
         input_refs=json.loads(stage_run.input_refs_json),
         generate_on_blocking=None if stage_run.generate_on_blocking is None else bool(stage_run.generate_on_blocking),
         created_at=stage_run.created_at, authorization=authorization_view(authorization, run.public_id),
-        provider_contact=provider_contact(session, job.id), ledger_attempt_ids=ledger, outputs=outputs,
+        provider_contact=provider_contact(session, job.id), ledger_attempt_ids=ledger, input_sha256=input_sha256,
+        validated_output_sha256=output_sha256, outputs=outputs,
         deterministic_report=by_kind.get("fact_check_report.deterministic") if is_factcheck else None,
         agent_report=by_kind.get("fact_check_report.agent") if is_factcheck else None)
 
@@ -178,12 +187,14 @@ def ledger_summary(session, run: WorkflowRun) -> LedgerSummary:
 class WorkflowService:
     def __init__(self, database: Database, layout: DataLayout, *, enabled: bool, queue: JobQueue | None = None,
                  registry: HandlerRegistry | None = None, clock: Callable[[], datetime] = utc_now,
-                 id_factory: Callable[[], str] = new_public_id) -> None:
+                 id_factory: Callable[[], str] = new_public_id,
+                 agent_specs: Callable[[], AgentSpecRegistry] = default_registry) -> None:
         self.database = database
         self.layout = layout
         self.enabled = enabled
         self.queue = queue
         self.registry = registry
+        self.agent_specs = agent_specs
         self.clock = clock
         self.id_factory = id_factory
 
@@ -305,6 +316,9 @@ class WorkflowService:
         _check_agent_spec(agent_spec)
         if (stage == "factcheck") != (generate_on_blocking is not None):
             raise ResearchValidationError("generate_on_blocking applies to the factcheck stage only")
+        spec = self._current_spec(stage, agent_spec)
+        if stage == "research":
+            self._dry_render_research(run_public_id, inputs, spec, idempotency_key)
         digest = None if idempotency_key is None else canonical_sha256(
             {"run": run_public_id, "stage": stage, "authorization": authorization_id, "agent_spec": agent_spec,
              "inputs": inputs, "generate_on_blocking": generate_on_blocking})
@@ -354,6 +368,51 @@ class WorkflowService:
             session.flush()
             return StartResult(stage_run_view(session, row), job.id, True)
 
+    def _current_spec(self, stage: str, agent_spec: dict) -> AgentSpec:
+        """Spec §6: a stage start must name the stage's current AgentSpec version and its exact hash."""
+        try:
+            registry = self.agent_specs()
+            spec = registry.resolve(agent_spec["id"], agent_spec["version"], agent_spec["sha256"])
+            current = registry.latest(stage)
+        except AgentSpecError:
+            raise ResearchConflictError("agent_spec does not name a current AgentSpec with its exact hash") from None
+        if spec.id != stage or spec.version != current.version:
+            raise ResearchConflictError(f"agent_spec must be the current {stage} AgentSpec (version {current.version})")
+        return spec
+
+    def _dry_render_research(self, run_public_id: str, inputs: dict, spec: AgentSpec,
+                             idempotency_key: str | None) -> None:
+        """Spec §10.1 step 5, read-only: refuse an oversized prompt before any authorization or job is touched."""
+        from app.workflows.research_stage import SourceProblem, dry_render
+
+        with self.database.read() as session:
+            if idempotency_key is not None and session.scalar(
+                    select(WorkflowStageRun.id).where(WorkflowStageRun.idempotency_key == idempotency_key)):
+                return  # a replay: the write transaction returns (or refuses) the existing stage run
+            run, project, _package = self._run(session, run_public_id)
+            snapshot_ids = inputs.get("snapshot_ids") if set(inputs) == {"snapshot_ids"} else None
+            try:
+                dry_render(session, self.layout, project_id=project.id, topic=run.topic,
+                           snapshot_ids=snapshot_ids, spec=spec)  # type: ignore[arg-type]
+            except SourceProblem as problem:
+                if problem.code in ("restricted", "not_latest"):
+                    raise ResearchConflictError(str(problem)) from None
+                raise ResearchValidationError(str(problem)) from None
+            except SnapshotIntegrityError:
+                raise ResearchConflictError("a source snapshot fails its integrity check") from None
+            except (ExtractionError, UnicodeDecodeError):
+                raise ResearchValidationError("input_invalid: a source cannot be read as UTF-8 text") from None
+            except PromptTooManyMessagesError as error:
+                raise ResearchValidationError(
+                    f"too_many_messages: the sources need at least {error.actual} messages (limit {error.limit}); "
+                    "choose fewer or smaller sources") from None
+            except PromptInputTooLargeError as error:
+                raise ResearchValidationError(
+                    f"input_too_large ({error.actual} > {error.limit} for {error.what}); "
+                    "choose fewer or smaller sources") from None
+            except PromptRenderError:
+                raise ResearchValidationError("input_invalid: the prompt cannot be rendered") from None
+
     @staticmethod
     def _usable_authorization(session, authorization_id: str, run: WorkflowRun, project: Project, stage: str,
                               now: datetime) -> AIRunAuthorization:
@@ -375,7 +434,7 @@ class WorkflowService:
 
 
 def _check_agent_spec(agent_spec: dict) -> None:
-    """Format only. The registry check (current version and hash, spec §6) is deferred to the Research stage batch."""
+    """The ``{id, version, sha256}`` format; :meth:`WorkflowService._current_spec` then checks the registry."""
     if not isinstance(agent_spec, dict) or set(agent_spec) != {"id", "version", "sha256"} \
             or not isinstance(agent_spec["id"], str) or not _SPEC_ID.match(agent_spec["id"]) \
             or not isinstance(agent_spec["version"], int) or isinstance(agent_spec["version"], bool) \

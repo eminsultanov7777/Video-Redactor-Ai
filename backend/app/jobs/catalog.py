@@ -60,6 +60,12 @@ DEMO_TYPES = tuple(
 def default_registry(settings: Settings) -> HandlerRegistry:
     """Job types available to the worker and, where marked user-startable, to the API."""
     registry = HandlerRegistry([SYSTEM_BACKUP, AI_PROVIDER_TEST, AI_MODEL_CHECK])
+    if settings.enable_ai_workflows:
+        # M3.1 workflow stages (spec §2): not even registered while the flag is off, so the worker cannot run them
+        # and the stage-start route refuses them. Only the Research stage exists in M3.1-C.
+        from app.workflows.research_stage import research_job_type
+
+        registry.register(research_job_type(enabled=True))
     if settings.enable_credential_cleanup:
         # Destructive: not even registered (so the worker cannot run it) unless explicitly enabled.
         registry.register(AI_CREDENTIAL_CLEANUP)

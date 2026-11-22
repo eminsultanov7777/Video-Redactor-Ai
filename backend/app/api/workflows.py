@@ -2,11 +2,11 @@
 
 Strict bodies, public UUIDs only: no internal key, job internals beyond the public job ID, filesystem path, prompt
 or model output ever leaves these routes. Every ``GET`` is read-only. The authorization and stage-start routes return
-``409`` while ``STUDIO_ENABLE_AI_WORKFLOWS`` is off; with it on, stage starts still return ``409`` because no stage
-handler exists in M3.1-A. Nothing here calls an AI provider.
+``409`` while ``STUDIO_ENABLE_AI_WORKFLOWS`` is off. With it on, only the Research stage has a handler (M3.1-C); the
+other stage starts return ``409 stage handler not available``. Nothing here calls an AI provider: a started stage runs
+in the worker.
 
-Not part of this batch: ``GET /agent-specs`` (Research stage batch) and the script-version approve/reject routes
-(M3.1-D).
+Not part of this batch: the script-version approve/reject routes (M3.1-D).
 """
 
 from __future__ import annotations
@@ -29,6 +29,7 @@ from app.api.research import (
 from app.research.common import (
     ResearchConflictError, ResearchNotFoundError, ResearchValidationError, SnapshotIntegrityError,
 )
+from app.workflows.agentspec import default_registry as default_agent_specs
 from app.workflows.authorizations import AuthorizationService
 from app.workflows.cloud import ACKNOWLEDGEMENT_TEXT, ACKNOWLEDGEMENT_VERSION, CloudProcessingService
 from app.workflows.extractions import ExtractionService
@@ -122,6 +123,18 @@ class AgentSpecRefOut(_Strict):
     sha256: str
 
 
+class AgentSpecOut(_Strict):
+    id: str
+    version: int
+    sha256: str
+    purpose: str
+    output_schema: str
+
+
+class AgentSpecListOut(_Strict):
+    agent_specs: list[AgentSpecOut]
+
+
 class WorkflowModelIn(_Strict):
     provider_id: _ProviderId
     model_id: _ModelId
@@ -187,6 +200,9 @@ class StageRunOut(_Strict):
     authorization: AuthorizationOut
     provider_contact: ProviderContact
     ledger_attempt_ids: list[str]
+    #: SHA-256 of the stage's input bundle and of its validated output (never the files, their paths or content).
+    input_sha256: str | None
+    validated_output_sha256: str | None
     #: ``workflow_stage_outputs`` in OUTPUT_KIND_RANK order (never alphabetical).
     outputs: list[OutputOut]
     deterministic_report: OutputOut | None
@@ -479,6 +495,15 @@ def get_stage_run(request: Request, stage_run_id: _Id):
     return _out(StageRunOut, _call(_workflows(request).get_stage_run, str(stage_run_id)))
 
 
+@router.get("/agent-specs", response_model=AgentSpecListOut)
+def list_agent_specs() -> AgentSpecListOut:
+    """Read-only: the code-resident AgentSpecs a stage start must name (``{id, version, sha256}``). Never the prompt
+    templates, the system prompts or any file path."""
+    return AgentSpecListOut(agent_specs=[
+        AgentSpecOut(id=spec.id, version=spec.version, sha256=spec.sha256, purpose=spec.purpose,
+                     output_schema=spec.output_schema) for spec in default_agent_specs().all()])
+
+
 # --------------------------------------------------------------------------- records
 
 @router.get("/snapshot-extractions/{extraction_id}", response_model=ExtractionOut)
@@ -508,7 +533,8 @@ def get_report(request: Request, report_id: _Id):
 
 # --------------------------------------------------------------------------- validation errors
 
-_PREFIXES = ("/api/v1/ai/cloud-processing-acknowledgement", "/api/v1/workflow-runs", "/api/v1/workflow-stage-runs",
+_PREFIXES = ("/api/v1/ai/cloud-processing-acknowledgement", "/api/v1/agent-specs", "/api/v1/workflow-runs",
+             "/api/v1/workflow-stage-runs",
              "/api/v1/snapshot-extractions", "/api/v1/scripts", "/api/v1/script-versions",
              "/api/v1/fact-check-reports")
 _PROJECT_CHILDREN = ("/workflow-runs", "/cloud-processing/")

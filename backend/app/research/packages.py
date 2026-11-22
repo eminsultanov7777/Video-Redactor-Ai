@@ -456,79 +456,92 @@ class PackageService:
 
     def create_version(self, package_public_id: str, *, topic: str, summary: str | None,
                        claims: list[ClaimInput]) -> VersionView:
+        with self.database.write() as session:
+            version, package = self.create_version_in(session, package_public_id, topic=topic, summary=summary,
+                                                      claims=claims)
+            return self._full(session, version, package)
+
+    def create_version_in(self, session, package_public_id: str, *, topic: str, summary: str | None,
+                          claims: list[ClaimInput], origin: str = "human",
+                          created_by_stage_run_id: int | None = None) -> tuple[ResearchPackageVersion, ResearchPackage]:
+        """Validate and insert one version in the caller's write transaction. The M3.1 Research stage calls this with
+        ``origin = "agent"`` and its stage run, so the version and its ``workflow_stage_outputs`` row commit together
+        (spec §3.2, §4). Every check of :meth:`create_version` applies unchanged."""
+        if origin not in ("human", "agent") or (origin == "agent") != (created_by_stage_run_id is not None):
+            raise ResearchValidationError("an agent version needs its stage run, and only an agent version has one")
         topic = clean_text("topic", topic, required=True, maximum=500)  # type: ignore[assignment]
         summary = clean_text("summary", summary, required=False, maximum=20000, multiline=True)
         reject_credentials({"topic": topic, "summary": summary})
         clean_claims = _validate_claims(claims)
         now = self.clock()
-        with self.database.write() as session:
-            package, project = self._package(session, package_public_id)
-            if project.status != "active":
-                raise ResearchConflictError("an archived project cannot record new package versions")
-            # Resolve and verify every cited snapshot once: same project, intact file.
-            cited: dict[str, tuple[SourceSnapshot, Source, bytes]] = {}
-            for claim in clean_claims:
-                for item in claim.evidence:
-                    if item.snapshot_id in cited:
-                        continue
-                    found = session.execute(
-                        select(SourceSnapshot, Source).join(Source, Source.id == SourceSnapshot.source_id)
-                        .where(SourceSnapshot.public_id == item.snapshot_id)).first()
-                    if found is None or found[1].project_id != project.id:
-                        raise ResearchValidationError("evidence cites a snapshot that does not exist in this project")
-                    try:
-                        data = verified_bytes(self.layout, found[0])
-                    except SnapshotIntegrityError:
-                        raise ResearchConflictError("evidence cites a snapshot that fails its integrity check") from None
-                    cited[item.snapshot_id] = (found[0], found[1], data)
-            prepared = []
-            for index, claim in enumerate(clean_claims, start=1):
-                items = []
-                for position, item in enumerate(claim.evidence, start=1):
-                    snapshot, _source, data = cited[item.snapshot_id]
-                    where = f"claims[{index}].evidence[{position}]"
-                    extraction = None
-                    if item.locator_type == "extract_quote":
-                        extraction = session.scalars(select(SnapshotExtraction).where(
-                            SnapshotExtraction.public_id == item.extraction_id)).first()
-                        locator, excerpt = _check_extract_locator(where, item, snapshot, data, extraction,
-                                                                  self.layout)
-                    else:
-                        locator, excerpt = _check_locator(where, item, snapshot, data)
-                    items.append((item, snapshot, locator, excerpt, extraction))
-                prepared.append((claim, items))
-            number = (session.scalar(select(func.max(ResearchPackageVersion.version))
-                                     .where(ResearchPackageVersion.package_id == package.id)) or 0) + 1
-            canonical = {
-                "kind": "research_package_version", "package_id": package.public_id, "version": number,
-                "topic": topic, "summary": summary,
-                "claims": [{"ordinal": index, "statement": claim.statement, "criticality": claim.criticality,
-                            "disposition": claim.disposition,
-                            "evidence": [_canonical_evidence(item, snapshot, locator, excerpt, extraction)
-                                         for item, snapshot, locator, excerpt, extraction in items]}
-                           for index, (claim, items) in enumerate(prepared, start=1)],
-            }
-            version = ResearchPackageVersion(public_id=self.id_factory(), package_id=package.id, version=number,
-                                             topic=topic, summary=summary, content_sha256=canonical_sha256(canonical),
-                                             created_at=now)
-            session.add(version)
+        package, project = self._package(session, package_public_id)
+        if project.status != "active":
+            raise ResearchConflictError("an archived project cannot record new package versions")
+        # Resolve and verify every cited snapshot once: same project, intact file.
+        cited: dict[str, tuple[SourceSnapshot, Source, bytes]] = {}
+        for claim in clean_claims:
+            for item in claim.evidence:
+                if item.snapshot_id in cited:
+                    continue
+                found = session.execute(
+                    select(SourceSnapshot, Source).join(Source, Source.id == SourceSnapshot.source_id)
+                    .where(SourceSnapshot.public_id == item.snapshot_id)).first()
+                if found is None or found[1].project_id != project.id:
+                    raise ResearchValidationError("evidence cites a snapshot that does not exist in this project")
+                try:
+                    data = verified_bytes(self.layout, found[0])
+                except SnapshotIntegrityError:
+                    raise ResearchConflictError("evidence cites a snapshot that fails its integrity check") from None
+                cited[item.snapshot_id] = (found[0], found[1], data)
+        prepared = []
+        for index, claim in enumerate(clean_claims, start=1):
+            items = []
+            for position, item in enumerate(claim.evidence, start=1):
+                snapshot, _source, data = cited[item.snapshot_id]
+                where = f"claims[{index}].evidence[{position}]"
+                extraction = None
+                if item.locator_type == "extract_quote":
+                    extraction = session.scalars(select(SnapshotExtraction).where(
+                        SnapshotExtraction.public_id == item.extraction_id)).first()
+                    locator, excerpt = _check_extract_locator(where, item, snapshot, data, extraction,
+                                                              self.layout)
+                else:
+                    locator, excerpt = _check_locator(where, item, snapshot, data)
+                items.append((item, snapshot, locator, excerpt, extraction))
+            prepared.append((claim, items))
+        number = (session.scalar(select(func.max(ResearchPackageVersion.version))
+                                 .where(ResearchPackageVersion.package_id == package.id)) or 0) + 1
+        canonical = {
+            "kind": "research_package_version", "package_id": package.public_id, "version": number,
+            "topic": topic, "summary": summary,
+            "claims": [{"ordinal": index, "statement": claim.statement, "criticality": claim.criticality,
+                        "disposition": claim.disposition,
+                        "evidence": [_canonical_evidence(item, snapshot, locator, excerpt, extraction)
+                                     for item, snapshot, locator, excerpt, extraction in items]}
+                       for index, (claim, items) in enumerate(prepared, start=1)],
+        }
+        version = ResearchPackageVersion(public_id=self.id_factory(), package_id=package.id, version=number,
+                                         topic=topic, summary=summary, content_sha256=canonical_sha256(canonical),
+                                         created_at=now, origin=origin,
+                                         created_by_stage_run_id=created_by_stage_run_id)
+        session.add(version)
+        session.flush()
+        for index, (claim, items) in enumerate(prepared, start=1):
+            claim_row = Claim(public_id=self.id_factory(), package_version_id=version.id, ordinal=index,
+                              statement=claim.statement, criticality=claim.criticality,
+                              disposition=claim.disposition)
+            session.add(claim_row)
             session.flush()
-            for index, (claim, items) in enumerate(prepared, start=1):
-                claim_row = Claim(public_id=self.id_factory(), package_version_id=version.id, ordinal=index,
-                                  statement=claim.statement, criticality=claim.criticality,
-                                  disposition=claim.disposition)
-                session.add(claim_row)
-                session.flush()
-                for position, (item, snapshot, locator, excerpt, extraction) in enumerate(items, start=1):
-                    session.add(ClaimEvidence(public_id=self.id_factory(), claim_id=claim_row.id,
-                                              snapshot_id=snapshot.id, ordinal=position, relation=item.relation,
-                                              locator_type=item.locator_type, locator=locator,
-                                              excerpt_sha256=excerpt, snapshot_sha256=snapshot.sha256,
-                                              extraction_id=extraction.id if extraction is not None else None,
-                                              extraction_sha256=extraction.sha256 if extraction is not None
-                                              else None))
-            session.flush()
-            return self._full(session, version, package)
+            for position, (item, snapshot, locator, excerpt, extraction) in enumerate(items, start=1):
+                session.add(ClaimEvidence(public_id=self.id_factory(), claim_id=claim_row.id,
+                                          snapshot_id=snapshot.id, ordinal=position, relation=item.relation,
+                                          locator_type=item.locator_type, locator=locator,
+                                          excerpt_sha256=excerpt, snapshot_sha256=snapshot.sha256,
+                                          extraction_id=extraction.id if extraction is not None else None,
+                                          extraction_sha256=extraction.sha256 if extraction is not None
+                                          else None))
+        session.flush()
+        return version, package
 
     def list_versions(self, package_public_id: str, *, limit: int = 50,
                       before_version: int | None = None) -> tuple[list[VersionSummaryView], int | None]:
