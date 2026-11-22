@@ -22,6 +22,7 @@ from app.research.common import (
     ResearchConflictError, ResearchNotFoundError, ResearchValidationError, canonical_sha256, clean_text,
     new_public_id, reject_credentials,
 )
+from app.storage.paths import DataLayout
 from app.research.packages import (
     REVIEWER, ApprovalView, PackageService, ReviewView, approval_view, approvals_for, package_version_review,
     resolve_state,
@@ -60,13 +61,13 @@ class PlanDetailView(PlanView):
     latest_version: PlanVersionView | None
 
 
-def plan_version_review(session, version: ContentPlanVersion) -> ReviewView:
+def plan_version_review(session, version: ContentPlanVersion, layout: DataLayout) -> ReviewView:
     latest = session.scalar(select(func.max(ContentPlanVersion.version))
                             .where(ContentPlanVersion.plan_id == version.plan_id)) or version.version
     is_latest = version.version == latest
     reasons: list[str] = [] if is_latest else ["newer plan version exists"]
     package_version = session.get(ResearchPackageVersion, version.package_version_id)
-    package_review = package_version_review(session, package_version)
+    package_review = package_version_review(session, package_version, layout)
     if package_review.state != "approved":
         reasons.append(f"research package version {package_version.public_id} is no longer approved "
                        f"({package_review.state})")
@@ -76,9 +77,10 @@ def plan_version_review(session, version: ContentPlanVersion) -> ReviewView:
 
 
 class PlanService:
-    def __init__(self, database: Database, *, clock: Callable[[], datetime] = utc_now,
+    def __init__(self, database: Database, layout: DataLayout, *, clock: Callable[[], datetime] = utc_now,
                  id_factory: Callable[[], str] = new_public_id) -> None:
         self.database = database
+        self.layout = layout
         self.clock = clock
         self.id_factory = id_factory
 
@@ -108,7 +110,7 @@ class PlanService:
             research_package_version_id=package_version.public_id, format=version.format, angle=version.angle,
             hook=version.hook, audience_promise=version.audience_promise, outline=version.outline,
             content_sha256=version.content_sha256, created_at=version.created_at,
-            review=plan_version_review(session, version),
+            review=plan_version_review(session, version, self.layout),
             approvals=[approval_view(row) for row in approvals_for(session, plan_version_id=version.id)])
 
     def _plan_view(self, session, plan: ContentPlan, project: Project) -> PlanView:
@@ -183,7 +185,7 @@ class PlanService:
             package_version, _package, package_project = PackageService.version_row(session, research_package_version_id)
             if package_project.id != project.id:
                 raise ResearchValidationError("research_package_version_id belongs to another project")
-            package_review = package_version_review(session, package_version)
+            package_review = package_version_review(session, package_version, self.layout)
             if package_review.state != "approved":
                 raise ResearchConflictError(
                     f"a content plan needs an approved, current research package version (it is {package_review.state})")
@@ -231,7 +233,7 @@ class PlanService:
             if expected_sha256 != version.content_sha256:
                 raise ResearchConflictError("expected_sha256 does not match this version's content_sha256")
             if decision == "approved":
-                review = plan_version_review(session, version)
+                review = plan_version_review(session, version, self.layout)
                 if review.stale_reasons:
                     raise ResearchConflictError("this plan version cannot be approved: " + "; ".join(review.stale_reasons))
             session.add(Approval(public_id=self.id_factory(), package_version_id=None, plan_version_id=version.id,

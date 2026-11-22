@@ -21,10 +21,12 @@ from sqlalchemy import and_, func, or_, select
 
 from app.db.engine import Database
 from app.db.models import (
-    CLAIM_CRITICALITIES, CLAIM_DISPOSITIONS, EVIDENCE_RELATIONS, RAW_LOCATOR_TYPES, SNAPSHOT_TEXT_TYPES,
+    CLAIM_CRITICALITIES, CLAIM_DISPOSITIONS, EVIDENCE_LOCATOR_TYPES, EVIDENCE_RELATIONS, SNAPSHOT_TEXT_TYPES,
     Approval, Claim, ClaimEvidence, Project, ResearchPackage, ResearchPackageVersion, SnapshotExtraction, Source,
     SourceSnapshot, utc_now,
 )
+from app.workflows.evidence import ExtractedEvidenceError, ExtractionRecord, verify_extract_quote
+from app.workflows.extractions import read_extraction, verify_extraction
 from app.research.common import (
     ResearchConflictError, ResearchNotFoundError, ResearchValidationError, SnapshotIntegrityError, canonical_sha256,
     clean_text, new_public_id, reject_credentials,
@@ -55,6 +57,8 @@ class EvidenceInput:
     relation: str
     locator_type: str
     locator: str
+    #: ``extract_quote`` only: the public ID of the extraction (of ``snapshot_id``) the quote occurs in.
+    extraction_id: str | None = None
 
 
 @dataclass(frozen=True)
@@ -171,7 +175,9 @@ def resolve_state(last: Approval | None, reasons: list[str]) -> str:
     return "draft"
 
 
-def package_version_review(session, version: ResearchPackageVersion) -> ReviewView:
+def package_version_review(session, version: ResearchPackageVersion, layout: DataLayout) -> ReviewView:
+    """Review state on read. ``layout`` is required: extracted evidence is re-verified against its files (spec §10.3),
+    so a version citing an extraction that fails any integrity check is stale and cannot be approved."""
     latest = session.scalar(select(func.max(ResearchPackageVersion.version))
                             .where(ResearchPackageVersion.package_id == version.package_id)) or version.version
     is_latest = version.version == latest
@@ -186,12 +192,36 @@ def package_version_review(session, version: ResearchPackageVersion) -> ReviewVi
     for public_id, snapshot_version, source_id in sorted(cited):
         if latest_snapshot_version(session, source_id) > snapshot_version:
             reasons.append(f"cited snapshot {public_id} was superseded by a newer capture of its source")
+    extracted = session.execute(
+        select(SnapshotExtraction, SourceSnapshot, ClaimEvidence.extraction_sha256)
+        .join(ClaimEvidence, ClaimEvidence.extraction_id == SnapshotExtraction.id)
+        .join(SourceSnapshot, SourceSnapshot.id == SnapshotExtraction.snapshot_id)
+        .join(Claim, Claim.id == ClaimEvidence.claim_id)
+        .where(Claim.package_version_id == version.id)
+        .distinct()
+    ).all()
+    for extraction, snapshot, cited_sha256 in sorted(extracted, key=lambda row: row[0].public_id):
+        integrity, _data, _raw = verify_extraction(layout, extraction, snapshot)
+        if not integrity.valid or cited_sha256 != extraction.sha256:
+            reasons.append(f"extraction {extraction.public_id} failed integrity")
     history = approvals_for(session, package_version_id=version.id)
     last = history[-1] if history else None
     return ReviewView(resolve_state(last, reasons), is_latest, last.decided_at if last else None, reasons)
 
 
 # --------------------------------------------------------------------------- validation
+
+def _canonical_evidence(item: EvidenceInput, snapshot: SourceSnapshot, locator: str, excerpt: str | None,
+                        extraction: SnapshotExtraction | None) -> dict:
+    """The M3.0-B canonical evidence object. Raw evidence is byte-identical to M3.0-B; ``extract_quote`` adds exactly
+    ``extractor`` and ``extraction_sha256`` (spec §10.3)."""
+    value = {"snapshot_id": snapshot.public_id, "snapshot_sha256": snapshot.sha256, "relation": item.relation,
+             "locator_type": item.locator_type, "locator": locator, "excerpt_sha256": excerpt}
+    if extraction is not None:
+        value["extractor"] = extraction.extractor
+        value["extraction_sha256"] = extraction.sha256
+    return value
+
 
 def _validate_claims(claims: list[ClaimInput]) -> list[ClaimInput]:
     if len(claims) > MAX_CLAIMS:
@@ -209,14 +239,12 @@ def _validate_claims(claims: list[ClaimInput]) -> list[ClaimInput]:
         for position, item in enumerate(claim.evidence, start=1):
             if item.relation not in EVIDENCE_RELATIONS:
                 raise ResearchValidationError(f"{where}.evidence[{position}].relation is not supported")
-            if item.locator_type == "extract_quote":
-                # The schema (migration 0008) stores extract_quote evidence, but its verifier is not yet accepted
-                # for production use; until it is integrated, the human route refuses it rather than store an
-                # unverified quote.
-                raise ResearchValidationError(
-                    f"{where}.evidence[{position}]: extract_quote evidence is not available yet")
-            if item.locator_type not in RAW_LOCATOR_TYPES:
+            if item.locator_type not in EVIDENCE_LOCATOR_TYPES:
                 raise ResearchValidationError(f"{where}.evidence[{position}].locator_type is not supported")
+            if (item.locator_type == "extract_quote") != (item.extraction_id is not None):
+                raise ResearchValidationError(
+                    f"{where}.evidence[{position}]: extraction_id is required for extract_quote and only allowed "
+                    "there")
         relations = {item.relation for item in claim.evidence}
         if claim.disposition == "supported" and "supports" not in relations:
             raise ResearchValidationError(f"{where} is supported but cites no supporting evidence")
@@ -263,6 +291,38 @@ def _check_locator(where: str, item: EvidenceInput, snapshot: SourceSnapshot, da
         raise ResearchValidationError(f"{where}.locator must be at most 200 characters")
     clean_text(f"{where}.locator", locator, required=True, maximum=200)
     return locator, None
+
+
+_EXTRACTION_INTEGRITY_CODES = frozenset({"raw_integrity", "unsupported_extractor", "extractor_mismatch",
+                                         "wrong_snapshot", "extraction_integrity", "derivation_mismatch"})
+
+
+def _check_extract_locator(where: str, item: EvidenceInput, snapshot: SourceSnapshot, raw: bytes,
+                           extraction: SnapshotExtraction | None, layout: DataLayout) -> tuple[str, str]:
+    """Validate an ``extract_quote`` locator (spec §10.3); the raw-evidence :func:`_check_locator` is unchanged and
+    never used for it. Passes only when the extraction exists, belongs to the cited snapshot, is bound to its current
+    raw hash, verifies against its record, re-derives byte for byte from the verified raw bytes, and contains the
+    quote exactly. Returns ``(locator, excerpt_sha256)``."""
+    if extraction is None:
+        raise ResearchValidationError(f"{where}: the extraction does not exist")
+    if extraction.snapshot_id != snapshot.id:
+        raise ResearchValidationError(f"{where}: the extraction belongs to a different snapshot")
+    data = read_extraction(layout, extraction)
+    if data is None:
+        raise ResearchConflictError(f"{where}: the cited extraction is missing; it failed its integrity check")
+    try:
+        verified = verify_extract_quote(
+            raw=raw, raw_sha256=snapshot.sha256, raw_size_bytes=snapshot.size_bytes,
+            raw_content_type=snapshot.content_type, extraction=data,
+            record=ExtractionRecord(extractor=extraction.extractor, snapshot_sha256=extraction.snapshot_sha256,
+                                    sha256=extraction.sha256, size_bytes=extraction.size_bytes),
+            quote=item.locator)
+    except ExtractedEvidenceError as exc:
+        if exc.code in _EXTRACTION_INTEGRITY_CODES:
+            raise ResearchConflictError(f"{where}: the cited extraction failed its integrity check ({exc.code})") \
+                from None
+        raise ResearchValidationError(f"{where}: {exc}") from None
+    return verified.locator, verified.excerpt_sha256
 
 
 class PackageService:
@@ -333,7 +393,7 @@ class PackageService:
             id=version.public_id, package_id=package.public_id, version=version.version, topic=version.topic,
             content_sha256=version.content_sha256, claim_count=counts[0] or 0,
             unresolved_critical_count=int(counts[1] or 0), created_at=version.created_at,
-            review=package_version_review(session, version))
+            review=package_version_review(session, version, self.layout))
 
     def _full(self, session, version: ResearchPackageVersion, package: ResearchPackage) -> VersionView:
         return VersionView(**vars(self._summary(session, version, package)), summary=version.summary,
@@ -426,8 +486,16 @@ class PackageService:
                 items = []
                 for position, item in enumerate(claim.evidence, start=1):
                     snapshot, _source, data = cited[item.snapshot_id]
-                    locator, excerpt = _check_locator(f"claims[{index}].evidence[{position}]", item, snapshot, data)
-                    items.append((item, snapshot, locator, excerpt))
+                    where = f"claims[{index}].evidence[{position}]"
+                    extraction = None
+                    if item.locator_type == "extract_quote":
+                        extraction = session.scalars(select(SnapshotExtraction).where(
+                            SnapshotExtraction.public_id == item.extraction_id)).first()
+                        locator, excerpt = _check_extract_locator(where, item, snapshot, data, extraction,
+                                                                  self.layout)
+                    else:
+                        locator, excerpt = _check_locator(where, item, snapshot, data)
+                    items.append((item, snapshot, locator, excerpt, extraction))
                 prepared.append((claim, items))
             number = (session.scalar(select(func.max(ResearchPackageVersion.version))
                                      .where(ResearchPackageVersion.package_id == package.id)) or 0) + 1
@@ -436,10 +504,8 @@ class PackageService:
                 "topic": topic, "summary": summary,
                 "claims": [{"ordinal": index, "statement": claim.statement, "criticality": claim.criticality,
                             "disposition": claim.disposition,
-                            "evidence": [{"snapshot_id": snapshot.public_id, "snapshot_sha256": snapshot.sha256,
-                                          "relation": item.relation, "locator_type": item.locator_type,
-                                          "locator": locator, "excerpt_sha256": excerpt}
-                                         for item, snapshot, locator, excerpt in items]}
+                            "evidence": [_canonical_evidence(item, snapshot, locator, excerpt, extraction)
+                                         for item, snapshot, locator, excerpt, extraction in items]}
                            for index, (claim, items) in enumerate(prepared, start=1)],
             }
             version = ResearchPackageVersion(public_id=self.id_factory(), package_id=package.id, version=number,
@@ -453,11 +519,14 @@ class PackageService:
                                   disposition=claim.disposition)
                 session.add(claim_row)
                 session.flush()
-                for position, (item, snapshot, locator, excerpt) in enumerate(items, start=1):
+                for position, (item, snapshot, locator, excerpt, extraction) in enumerate(items, start=1):
                     session.add(ClaimEvidence(public_id=self.id_factory(), claim_id=claim_row.id,
                                               snapshot_id=snapshot.id, ordinal=position, relation=item.relation,
                                               locator_type=item.locator_type, locator=locator,
-                                              excerpt_sha256=excerpt, snapshot_sha256=snapshot.sha256))
+                                              excerpt_sha256=excerpt, snapshot_sha256=snapshot.sha256,
+                                              extraction_id=extraction.id if extraction is not None else None,
+                                              extraction_sha256=extraction.sha256 if extraction is not None
+                                              else None))
             session.flush()
             return self._full(session, version, package)
 
@@ -507,7 +576,7 @@ class PackageService:
             if expected_sha256 != version.content_sha256:
                 raise ResearchConflictError("expected_sha256 does not match this version's content_sha256")
             if decision == "approved":
-                review = package_version_review(session, version)
+                review = package_version_review(session, version, self.layout)
                 if not review.is_latest:
                     raise ResearchConflictError("only the latest package version can be approved")
                 if any(not reason.startswith("newer") for reason in review.stale_reasons):

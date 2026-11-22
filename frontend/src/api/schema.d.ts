@@ -1624,9 +1624,11 @@ export interface components {
              * Locator Type
              * @enum {string}
              */
-            locator_type: "text_quote" | "char_range" | "page" | "section";
+            locator_type: "text_quote" | "char_range" | "page" | "section" | "extract_quote";
             /** Locator */
             locator: string;
+            /** Extraction Id */
+            extraction_id?: string | null;
         };
         /** EvidenceOut */
         EvidenceOut: {
@@ -1676,6 +1678,11 @@ export interface components {
              * @enum {string}
              */
             snapshot_binding: "matches" | "mismatch";
+            /**
+             * Raw Snapshot
+             * @enum {string}
+             */
+            raw_snapshot: "verified" | "mismatch" | "missing";
             /**
              * Derivation
              * @enum {string}

@@ -5,7 +5,8 @@ or model output ever leaves these routes. Every ``GET`` is read-only. The author
 ``409`` while ``STUDIO_ENABLE_AI_WORKFLOWS`` is off; with it on, stage starts still return ``409`` because no stage
 handler exists in M3.1-A. Nothing here calls an AI provider.
 
-Deferred (M3.1-B integration, audit open): ``GET /agent-specs`` and the script-version approve/reject routes (M3.1-D).
+Not part of this batch: ``GET /agent-specs`` (Research stage batch) and the script-version approve/reject routes
+(M3.1-D).
 """
 
 from __future__ import annotations
@@ -245,9 +246,14 @@ class FactCheckStageIn(_StageIn):
 
 
 class ExtractionIntegrityOut(_Strict):
+    #: The extraction artifact against its recorded SHA-256 and size.
     status: Literal["verified", "mismatch", "missing"]
+    #: The recorded raw snapshot hash against the snapshot's current hash.
     snapshot_binding: Literal["matches", "mismatch"]
-    #: ``not_checked`` until the extractor integration (deferred until the M3.1-B audit findings are fixed).
+    #: The raw snapshot file against its recorded SHA-256 and size.
+    raw_snapshot: Literal["verified", "mismatch", "missing"]
+    #: Re-running the recorded extractor on the verified raw bytes reproduces the recorded SHA-256 and size;
+    #: ``not_checked`` only when the raw snapshot itself does not verify.
     derivation: Literal["verified", "mismatch", "not_checked"]
     computed_sha256: str | None
     computed_size_bytes: int | None
@@ -264,7 +270,7 @@ class ExtractionOut(_Strict):
     truncated: bool
     created_at: datetime
     integrity: ExtractionIntegrityOut
-    #: Untrusted extracted text (plain text, never HTML); null unless the artifact verifies.
+    #: Untrusted extracted text (plain text, never HTML); null unless every integrity fact verifies.
     text: str | None
 
 
@@ -344,12 +350,12 @@ def _settings(request: Request):
 
 def _workflows(request: Request) -> WorkflowService:
     state = request.app.state
-    return WorkflowService(state.database, enabled=_settings(request).enable_ai_workflows, queue=state.queue,
+    return WorkflowService(state.database, state.layout, enabled=_settings(request).enable_ai_workflows, queue=state.queue,
                            registry=state.registry)
 
 
 def _authorizations(request: Request) -> AuthorizationService:
-    return AuthorizationService(request.app.state.database, enabled=_settings(request).enable_ai_workflows)
+    return AuthorizationService(request.app.state.database, request.app.state.layout, enabled=_settings(request).enable_ai_workflows)
 
 
 def _call(function, *args, **kwargs):

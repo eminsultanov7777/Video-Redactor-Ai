@@ -22,7 +22,7 @@ start even with the flag on (`409 stage handler not available`). No provider is 
   * `cloud.py`: enable and disable, `provider_contact`;
   * `authorizations.py`: fail-closed creation, plus the `consume` and `dispatch` compare-and-set transitions for the
     M3.1-C worker;
-  * `extractions.py`: persistence only;
+  * `extractions.py`: extraction derivation, persistence and verification;
   * `scripts.py`: script versions and fact-check reports, persisted in the caller's transaction and idempotent.
 * **`JobQueue.enqueue_in(session, …)`** and `HandlerRegistry.enqueue_in`: the same validation as `enqueue`, run
   inside the caller's transaction.
@@ -57,21 +57,30 @@ read, and a section name has no checkable anchor. Evidence responses carry `loca
 4. **Fact-check findings use `code` (deterministic) or `assessment` (agent).** The finding table separates the two
    kinds with a CHECK constraint.
 
-## Deferred integration points (waiting for the M3.1-B audit fixes)
+## Extraction and evidence integration (`feature/m3-1-extraction-evidence`)
 
-* **Extractor and re-derivation:**
-  * `ExtractionService.record` stores bytes handed to it, and nothing calls `extract_html`;
-  * `ExtractionIntegrity.derivation` is always `not_checked`.
-* **`extract_quote` evidence:**
-  * the human version route refuses it with `422 extract_quote evidence is not available yet`;
-  * `_check_extract_locator` (which uses `evidence.verify_extract_quote`), the canonical-hash keys `extractor` and
-    `extraction_sha256`, and the `extraction <id> failed integrity` stale reason are still to come.
-* **AgentSpec registry:**
-  * stage start validates only the format of `agent_spec`;
-  * the current-version and hash check (409) is still to come;
-  * `GET /agent-specs` is not exposed.
-* **Stage-start dry render** (`422 input_too_large` / `too_many_messages`). It has to run before the job is
-  inserted, inside `WorkflowService.start_stage`.
+* `ExtractionService.extract` runs `html-text/1` on the verified raw bytes and records the exact output, create-only.
+  Callers no longer supply extraction bytes. An existing record is reused only after full verification and is never
+  replaced.
+* `verify_extraction` reports four facts:
+  * the artifact against its record;
+  * the record's binding to the snapshot hash;
+  * the raw snapshot's integrity;
+  * the derivation: the recorded extractor, re-run on the verified raw bytes, reproduces the recorded SHA-256, size
+    and truncation flag.
+
+  `GET /snapshot-extractions/{id}` serves the text only when all four verify.
+* The human version route accepts `extract_quote` with `extraction_id`, checked by `_check_extract_locator` (which uses
+  `verify_extract_quote`); `_check_locator` is unchanged. For `extract_quote` only, the canonical evidence object adds
+  `extractor` and `extraction_sha256`.
+* Package review re-verifies every cited extraction. A failure reports `extraction <id> failed integrity` and blocks
+  approval. Every review path (plans, scripts, run state, authorizations, stage start) now requires the data layout,
+  so none can skip the check.
+* No public route creates an extraction; the Research stage (next batch) will create them.
+
+## Still deferred (Research stage batch)
+
+* The AgentSpec registry check at stage start, `GET /agent-specs`, and the stage-start dry render.
 
 ## Later batches (not part of M3.1-A)
 
