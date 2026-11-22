@@ -9,7 +9,7 @@
   state, checks the gate, input freshness and the authorization, then inserts the job with
   ``JobQueue.enqueue_in`` and the stage run that links it, so neither can be committed without the other.
 
-Deferred to the M3.1-B integration (its audit is open): checking ``agent_spec`` against the AgentSpec registry (only
+Deferred to the Research stage batch: checking ``agent_spec`` against the AgentSpec registry (only
 its format is validated here) and the stage-start dry render (``422 input_too_large``). Both run before the job is
 inserted once integrated; until then no stage can start because no handler is registered.
 """
@@ -39,6 +39,7 @@ from app.research.common import (
 from app.research.packages import package_version_review
 from app.research.plans import plan_version_review
 from app.research.sources import latest_snapshot_version
+from app.storage.paths import DataLayout
 from app.workflows.authorizations import AuthorizationView, authorization_view, require_enabled
 from app.workflows.cloud import CONFIDENTIAL_MESSAGE, cloud_allowed, provider_contact
 from app.workflows.state import (
@@ -175,10 +176,11 @@ def ledger_summary(session, run: WorkflowRun) -> LedgerSummary:
 # --------------------------------------------------------------------------- service
 
 class WorkflowService:
-    def __init__(self, database: Database, *, enabled: bool, queue: JobQueue | None = None,
+    def __init__(self, database: Database, layout: DataLayout, *, enabled: bool, queue: JobQueue | None = None,
                  registry: HandlerRegistry | None = None, clock: Callable[[], datetime] = utc_now,
                  id_factory: Callable[[], str] = new_public_id) -> None:
         self.database = database
+        self.layout = layout
         self.enabled = enabled
         self.queue = queue
         self.registry = registry
@@ -221,7 +223,7 @@ class WorkflowService:
                     if existing.request_sha256 != digest:
                         raise ResearchConflictError("this idempotency key was already used for a different run")
                     run, project, package = self._run(session, existing.public_id)
-                    return _run_view(run, project, package, derive_run_state(session, run)), False
+                    return _run_view(run, project, package, derive_run_state(session, run, self.layout)), False
             project = self._project(session, project_public_id)
             if project.status != "active":
                 raise ResearchConflictError("workflow runs cannot be created in an archived project")
@@ -234,7 +236,7 @@ class WorkflowService:
                               idempotency_key=idempotency_key, request_sha256=digest)
             session.add(run)
             session.flush()
-            return _run_view(run, project, package, derive_run_state(session, run)), True
+            return _run_view(run, project, package, derive_run_state(session, run, self.layout)), True
 
     def list_runs(self, project_public_id: str, *, limit: int = 50,
                   after: tuple[datetime, str] | None = None) -> tuple[list[RunView], tuple[datetime, str] | None]:
@@ -252,7 +254,7 @@ class WorkflowService:
             rows = session.execute(query).all()
             more = len(rows) > limit
             rows = rows[:limit]
-            views = [_run_view(run, project, package, derive_run_state(session, run)) for run, package in rows]
+            views = [_run_view(run, project, package, derive_run_state(session, run, self.layout)) for run, package in rows]
             return views, ((rows[-1][0].created_at, rows[-1][0].public_id) if more else None)
 
     def get_run(self, run_public_id: str) -> RunDetailView:
@@ -260,7 +262,7 @@ class WorkflowService:
             run, project, package = self._run(session, run_public_id)
             stage_runs = list(session.scalars(select(WorkflowStageRun).where(WorkflowStageRun.run_id == run.id)
                                               .order_by(WorkflowStageRun.id)))
-            return RunDetailView(**vars(_run_view(run, project, package, derive_run_state(session, run))),
+            return RunDetailView(**vars(_run_view(run, project, package, derive_run_state(session, run, self.layout))),
                                  stage_runs=[stage_run_view(session, row) for row in stage_runs],
                                  ledger=ledger_summary(session, run))
 
@@ -287,7 +289,7 @@ class WorkflowService:
                             .execution_options(synchronize_session=False))
             session.expire(run)
             run = session.get(WorkflowRun, run.id)
-            return _run_view(run, project, package, derive_run_state(session, run))
+            return _run_view(run, project, package, derive_run_state(session, run, self.layout))
 
     # ------------------------------------------------------------------ stage start
 
@@ -318,7 +320,7 @@ class WorkflowService:
             run, project, _package = self._run(session, run_public_id)
             if project.status != "active":
                 raise ResearchConflictError("the project is archived")
-            state = derive_run_state(session, run)
+            state = derive_run_state(session, run, self.layout)
             if state.state.endswith("_running"):
                 raise ResearchConflictError("a stage is already running for this workflow run")
             if state.next_allowed_stage != stage:
@@ -326,7 +328,7 @@ class WorkflowService:
                     f"the workflow run is {state.state}; the {stage} stage cannot start now"
                     + (": " + "; ".join(state.stale_reasons) if state.stale_reasons else ""))
             authorization = self._usable_authorization(session, authorization_id, run, project, stage, now)
-            input_refs = _validate_inputs(session, run, project, stage, inputs)
+            input_refs = _validate_inputs(session, run, project, stage, inputs, self.layout)
             attempt = (session.scalar(select(func.max(WorkflowStageRun.attempt))
                                       .where(WorkflowStageRun.run_id == run.id, WorkflowStageRun.stage == stage))
                        or 0) + 1
@@ -373,7 +375,7 @@ class WorkflowService:
 
 
 def _check_agent_spec(agent_spec: dict) -> None:
-    """Format only. The registry check (current version and hash, spec §6) is deferred to the M3.1-B integration."""
+    """Format only. The registry check (current version and hash, spec §6) is deferred to the Research stage batch."""
     if not isinstance(agent_spec, dict) or set(agent_spec) != {"id", "version", "sha256"} \
             or not isinstance(agent_spec["id"], str) or not _SPEC_ID.match(agent_spec["id"]) \
             or not isinstance(agent_spec["version"], int) or isinstance(agent_spec["version"], bool) \
@@ -382,7 +384,8 @@ def _check_agent_spec(agent_spec: dict) -> None:
         raise ResearchValidationError("agent_spec must be {id, version, sha256}")
 
 
-def _validate_inputs(session, run: WorkflowRun, project: Project, stage: str, inputs: dict) -> dict:
+def _validate_inputs(session, run: WorkflowRun, project: Project, stage: str, inputs: dict,
+                     layout: DataLayout) -> dict:
     """Resolve the stage's inputs to public IDs and check their freshness (spec §3, §9)."""
     if stage == "research":
         snapshot_ids = inputs.get("snapshot_ids")
@@ -409,7 +412,7 @@ def _validate_inputs(session, run: WorkflowRun, project: Project, stage: str, in
                                   .where(ResearchPackageVersion.public_id == inputs["package_version_id"])).first()
         if version is None or version.package_id != run.research_package_id:
             raise ResearchValidationError("the package version does not belong to this workflow run")
-        review = package_version_review(session, version)
+        review = package_version_review(session, version, layout)
         if review.state != "approved":
             raise ResearchConflictError(f"the package version is {review.state}: " + "; ".join(review.stale_reasons))
         brief = clean_text("brief", inputs.get("brief"), required=False, maximum=2000, multiline=True)
@@ -424,7 +427,7 @@ def _validate_inputs(session, run: WorkflowRun, project: Project, stage: str, in
         plan = session.get(ContentPlan, version.plan_id) if version else None
         if version is None or package_version.package_id != run.research_package_id or plan.project_id != project.id:
             raise ResearchValidationError("the plan version does not belong to this workflow run")
-        review = plan_version_review(session, version)
+        review = plan_version_review(session, version, layout)
         if review.state != "approved":
             raise ResearchConflictError(f"the plan version is {review.state}: " + "; ".join(review.stale_reasons))
         return {"plan_version_id": version.public_id}
@@ -436,7 +439,7 @@ def _validate_inputs(session, run: WorkflowRun, project: Project, stage: str, in
     package_version = session.get(ResearchPackageVersion, plan_version.package_version_id) if plan_version else None
     if version is None or package_version.package_id != run.research_package_id:
         raise ResearchValidationError("the script version does not belong to this workflow run")
-    review = script_version_review(session, version)
+    review = script_version_review(session, version, layout)
     if review.reasons:
         raise ResearchConflictError("the script version is stale: " + "; ".join(review.reasons))
     return {"script_version_id": version.public_id}

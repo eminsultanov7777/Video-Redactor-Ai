@@ -25,6 +25,7 @@ from app.db.models import (
     PRIVACY_CLASSES, STAGE_PURPOSES, AIModel, AIProvider, AIRunAuthorization, Project, WorkflowRun, utc_now,
 )
 from app.research.common import ResearchConflictError, ResearchNotFoundError, ResearchValidationError, new_public_id
+from app.storage.paths import DataLayout
 from app.workflows.cloud import ACKNOWLEDGEMENT_VERSION, CONFIDENTIAL_MESSAGE, cloud_allowed
 from app.workflows.state import derive_run_state
 
@@ -86,9 +87,10 @@ def require_enabled(enabled: bool) -> None:
 
 
 class AuthorizationService:
-    def __init__(self, database: Database, *, enabled: bool, clock: Callable[[], datetime] = utc_now,
-                 id_factory: Callable[[], str] = new_public_id) -> None:
+    def __init__(self, database: Database, layout: DataLayout, *, enabled: bool,
+                 clock: Callable[[], datetime] = utc_now, id_factory: Callable[[], str] = new_public_id) -> None:
         self.database = database
+        self.layout = layout
         self.enabled = enabled
         self.clock = clock
         self.id_factory = id_factory
@@ -114,7 +116,7 @@ class AuthorizationService:
             if acknowledgement_version != ACKNOWLEDGEMENT_VERSION or \
                     project.cloud_opt_in_version != ACKNOWLEDGEMENT_VERSION:
                 raise ResearchConflictError("the cloud-processing acknowledgement is not the current version")
-            state = derive_run_state(session, run)
+            state = derive_run_state(session, run, self.layout)
             if state.next_allowed_stage != stage:
                 raise ResearchConflictError(
                     f"the workflow run is {state.state}; the {stage} stage cannot be authorized now"

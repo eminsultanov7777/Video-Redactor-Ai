@@ -24,14 +24,12 @@ from app.research.sources import SnapshotInput, SourceInput
 from app.workflows import authorizations as auth
 from app.workflows.authorizations import AuthorizationService, WorkflowsDisabledError
 from app.workflows.cloud import ACKNOWLEDGEMENT_VERSION, CONFIDENTIAL_MESSAGE
-from app.workflows.extractions import ExtractionService
 from app.workflows.runs import WorkflowService
 from app.workflows.scripts import FindingInput, ScriptService, persist_fact_check_report
 from app.workflows.state import OUTPUT_KIND_RANK, sort_outputs
 from tests.workflows.helpers import MODEL_ID, insert_stage_run, make_world
 
 SPEC = {"id": "research", "version": 1, "sha256": "c" * 64}
-HTML = "<html><body><p>Tom &amp; Jerry visit <b>Vice City</b>.</p></body></html>"
 
 
 @pytest.fixture
@@ -42,7 +40,7 @@ def world(layout):
 
 
 def _service(world, *, enabled=False, registry=None):
-    return WorkflowService(world.database, enabled=enabled, queue=world.queue(), registry=registry, clock=world.clock)
+    return WorkflowService(world.database, world.layout, enabled=enabled, queue=world.queue(), registry=registry, clock=world.clock)
 
 
 def _run(world, **kwargs):
@@ -57,7 +55,7 @@ def _state(world, run_id):
 def _authorize(world, run_id, stage="research", **kwargs):
     values = {"stage": stage, "provider_id": "gemini", "model_id": MODEL_ID, "privacy_class": "cloud_acknowledged",
               "acknowledgement_version": ACKNOWLEDGEMENT_VERSION, **kwargs}
-    return AuthorizationService(world.database, enabled=True, clock=world.clock).create(run_id, **values)
+    return AuthorizationService(world.database, world.layout, enabled=True, clock=world.clock).create(run_id, **values)
 
 
 def _count(world, model) -> int:
@@ -137,7 +135,7 @@ def test_t_conf_4_an_inconsistent_row_fails_closed(world):
 def test_authorization_routes_are_disabled_by_default(world):
     run = _run(world)
     with pytest.raises(WorkflowsDisabledError, match="disabled"):
-        AuthorizationService(world.database, enabled=False).create(
+        AuthorizationService(world.database, world.layout, enabled=False).create(
             run.id, stage="research", provider_id="gemini", model_id=MODEL_ID, privacy_class="cloud_acknowledged",
             acknowledgement_version=ACKNOWLEDGEMENT_VERSION)
 
@@ -508,71 +506,7 @@ def test_agent_spec_reference_format_is_validated(world):
                                 inputs={"snapshot_ids": [world.snapshot_id]})
 
 
-# --------------------------------------------------------------------------- extraction persistence
-
-def _html_snapshot(world) -> str:
-    return world.sources().admit(world.project_id, SourceInput(
-        kind="text", title="Page", source_category="official", rights_status="public_reference"),
-        SnapshotInput(content_type="text/html", text=HTML)).snapshot.id
-
-
-def test_extraction_records_are_create_only_hashed_bound_and_reused(world):
-    snapshot_id = _html_snapshot(world)
-    service = ExtractionService(world.database, world.layout, clock=world.clock)
-    data = "Tom & Jerry visit Vice City.".encode()
-    first = service.record(snapshot_id, extractor="html-text/1", data=data, truncated=False)
-    assert first.created and first.extraction.sha256 == hashlib.sha256(data).hexdigest()
-    assert first.extraction.size_bytes == len(data)
-    again = service.record(snapshot_id, extractor="html-text/1", data=data, truncated=False)
-    assert not again.created and again.extraction.id == first.extraction.id
-    with pytest.raises(ResearchConflictError, match="never replaced"):
-        service.record(snapshot_id, extractor="html-text/1", data=b"different", truncated=False)
-    second_version = service.record(snapshot_id, extractor="html-text/2", data=b"other", truncated=True)
-    assert second_version.created and second_version.extraction.id != first.extraction.id
-    detail = service.get(first.extraction.id)
-    assert detail.integrity.status == "verified" and detail.integrity.snapshot_binding == "matches"
-    assert detail.integrity.derivation == "not_checked" and detail.text == "Tom & Jerry visit Vice City."
-    files = sorted((world.layout.root / "projects").rglob("*.txt"))
-    assert [path.name for path in files if "extractions" in path.parts] == sorted(
-        [f"{snapshot_id}.html-text-1.txt", f"{snapshot_id}.html-text-2.txt"])
-
-
-def test_tampered_or_missing_extraction_is_reported_and_never_served(world):
-    snapshot_id = _html_snapshot(world)
-    service = ExtractionService(world.database, world.layout, clock=world.clock)
-    record = service.record(snapshot_id, extractor="html-text/1", data=b"text", truncated=False).extraction
-    (path,) = [p for p in (world.layout.root / "projects").rglob("*.txt") if "extractions" in p.parts]
-    path.write_bytes(b"tampered")
-    detail = service.get(record.id)
-    assert detail.integrity.status == "mismatch" and detail.text is None
-    with pytest.raises(ResearchConflictError, match="integrity"):
-        service.record(snapshot_id, extractor="html-text/1", data=b"text", truncated=False)
-    path.unlink()
-    assert service.get(record.id).integrity.status == "missing"
-
-
-@pytest.mark.parametrize(("kwargs", "error"), [
-    ({"extractor": "HTML/1"}, ResearchValidationError),
-    ({"extractor": "html-text"}, ResearchValidationError),
-    ({"data": b"\xff\xfe"}, ResearchValidationError),
-])
-def test_extraction_input_is_validated(world, kwargs, error):
-    snapshot_id = _html_snapshot(world)
-    values = {"extractor": "html-text/1", "data": b"ok", "truncated": False, **kwargs}
-    with pytest.raises(error):
-        ExtractionService(world.database, world.layout).record(snapshot_id, **values)
-
-
-def test_extractions_are_only_for_intact_html_snapshots(world):
-    service = ExtractionService(world.database, world.layout)
-    with pytest.raises(ResearchValidationError, match="text/html"):
-        service.record(world.snapshot_id, extractor="html-text/1", data=b"x", truncated=False)
-    snapshot_id = _html_snapshot(world)
-    (raw,) = [p for p in (world.layout.root / "projects").rglob("*.html")]
-    raw.write_bytes(b"<p>changed</p>")
-    with pytest.raises(ResearchConflictError, match="integrity"):
-        service.record(snapshot_id, extractor="html-text/1", data=b"x", truncated=False)
-    assert not [p for p in (world.layout.root / "projects").rglob("*.txt") if "extractions" in p.parts]
+# Extraction derivation, persistence and verification: tests/workflows/test_extraction_evidence.py
 
 
 # --------------------------------------------------------------------------- scripts and reports

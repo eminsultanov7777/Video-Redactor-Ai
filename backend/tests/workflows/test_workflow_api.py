@@ -294,22 +294,12 @@ def test_responses_carry_public_uuids_only_and_no_paths(enabled_client):
     assert str(internal_stage_run) not in {detail["stage_runs"][0]["id"]}
 
 
-def test_extraction_read_route_reports_integrity_and_hides_paths(client):
-    from app.workflows.extractions import ExtractionService
-
-    project = _project(client)
-    snapshot = _source(client, project["id"], content_type="text/html", text="<p>Tom &amp; Jerry</p>")
-    service = ExtractionService(client.app.state.database, client.app.state.layout)
-    record = service.record(snapshot["id"], extractor="html-text/1", data=b"Tom & Jerry", truncated=False)
-    body = client.get(f"/api/v1/snapshot-extractions/{record.extraction.id}").json()
-    assert body["integrity"] == {"status": "verified", "snapshot_binding": "matches", "derivation": "not_checked",
-                                 "computed_sha256": record.extraction.sha256, "computed_size_bytes": 11}
-    assert body["text"] == "Tom & Jerry" and "artifact_path" not in body and "projects/" not in json.dumps(body)
+# GET /snapshot-extractions/{id}: tests/workflows/test_extraction_evidence.py
 
 
 # --------------------------------------------------------------------------- evidence locators
 
-def test_page_locators_are_reported_unverified_and_extract_quote_is_not_accepted_yet(client):
+def test_page_locators_are_reported_unverified(client):
     project = _project(client)
     text_snapshot = _source(client, project["id"])
     pdf_snapshot = _source(client, project["id"], content_type="application/pdf", text=None,
@@ -327,11 +317,6 @@ def test_page_locators_are_reported_unverified_and_extract_quote_is_not_accepted
     assert [(item["locator_type"], item["locator_verified"]) for item in evidence] == [
         ("text_quote", True), ("page", False), ("section", False)]
     assert all(item["extraction_id"] is None and item["extraction_sha256"] is None for item in evidence)
-    extract = [{"statement": "x", "criticality": "low", "disposition": "unresolved", "evidence": [
-        {"snapshot_id": text_snapshot["id"], "relation": "context", "locator_type": "extract_quote",
-         "locator": "alligators"}]}]
-    refused = client.post(f"/api/v1/research-packages/{package['id']}/versions", json={"topic": "T", "claims": extract})
-    assert refused.status_code == 422
 
 
 # --------------------------------------------------------------------------- request-body size limit

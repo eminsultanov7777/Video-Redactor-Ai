@@ -19,6 +19,7 @@ from app.db.models import (
 )
 from app.research.packages import package_version_review
 from app.research.plans import plan_version_review
+from app.storage.paths import DataLayout
 
 STAGE_ORDER = ("research", "strategy", "script", "factcheck")
 OUTPUT_KIND_RANK = {"research_package_version": 0, "content_plan_version": 0, "script_version": 0,
@@ -80,13 +81,13 @@ def _latest(session, model, column, value):
     return session.scalars(select(model).where(column == value).order_by(model.version.desc()).limit(1)).first()
 
 
-def _chain_state(session, run: WorkflowRun) -> RunState:
+def _chain_state(session, run: WorkflowRun, layout: DataLayout) -> RunState:
     """Where the run stands from its products and gates alone, ignoring in-flight or failed stage runs."""
     package_version = _latest(session, ResearchPackageVersion, ResearchPackageVersion.package_id,
                               run.research_package_id)
     if package_version is None:
         return RunState("draft", next_allowed_stage="research")
-    review = package_version_review(session, package_version)
+    review = package_version_review(session, package_version, layout)
     if review.state == "draft":
         return RunState("awaiting_research_approval")
     if review.state != "approved":  # rejected or stale: back to research
@@ -98,7 +99,7 @@ def _chain_state(session, run: WorkflowRun) -> RunState:
         .order_by(ContentPlanVersion.created_at.desc(), ContentPlanVersion.id.desc()).limit(1)).first()
     if plan_version is None:
         return RunState("ready_for_strategy", next_allowed_stage="strategy")
-    plan_review = plan_version_review(session, plan_version)
+    plan_review = plan_version_review(session, plan_version, layout)
     if plan_review.state == "draft":
         return RunState("awaiting_plan_approval")
     if plan_review.state != "approved":
@@ -110,7 +111,7 @@ def _chain_state(session, run: WorkflowRun) -> RunState:
         .order_by(ScriptVersion.created_at.desc(), ScriptVersion.id.desc()).limit(1)).first()
     if script_version is None:
         return RunState("ready_for_script", next_allowed_stage="script")
-    script_review = script_version_review(session, script_version)
+    script_review = script_version_review(session, script_version, layout)
     if script_review.reasons:
         return RunState("ready_for_script", stale_reasons=script_review.reasons, next_allowed_stage="script")
     if script_review.last_decision == "rejected":
@@ -130,13 +131,13 @@ class ScriptReview:
     last_decision: str | None
 
 
-def script_version_review(session, version: ScriptVersion) -> ScriptReview:
+def script_version_review(session, version: ScriptVersion, layout: DataLayout) -> ScriptReview:
     """Spec §9: stale when its plan version is no longer effectively approved, or a newer script version exists."""
     latest = session.scalar(select(func.max(ScriptVersion.version))
                             .where(ScriptVersion.script_id == version.script_id)) or version.version
     reasons = [] if version.version == latest else ["newer script version exists"]
     plan_version = session.get(ContentPlanVersion, version.plan_version_id)
-    plan_review = plan_version_review(session, plan_version)
+    plan_review = plan_version_review(session, plan_version, layout)
     if plan_review.state != "approved":
         reasons.append(f"content plan version {plan_version.public_id} is no longer approved ({plan_review.state})")
     last = session.scalars(select(Approval).where(Approval.script_version_id == version.id)
@@ -155,10 +156,10 @@ def complete_fact_check(session, version: ScriptVersion) -> int | None:
     return next((stage_run_id for stage_run_id, count in rows if count == 2), None)
 
 
-def derive_run_state(session, run: WorkflowRun) -> RunState:
+def derive_run_state(session, run: WorkflowRun, layout: DataLayout) -> RunState:
     if run.abandoned_at is not None:
         return RunState("abandoned")
-    chain = _chain_state(session, run)
+    chain = _chain_state(session, run, layout)
     last = session.execute(
         select(WorkflowStageRun, Job).join(Job, Job.id == WorkflowStageRun.job_id)
         .where(WorkflowStageRun.run_id == run.id).order_by(WorkflowStageRun.id.desc()).limit(1)).first()

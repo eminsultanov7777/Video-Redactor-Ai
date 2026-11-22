@@ -23,7 +23,7 @@ def world(layout):
 def run(world):
     from app.workflows.runs import WorkflowService
 
-    view, _ = WorkflowService(world.database, enabled=False, clock=world.clock).create_run(
+    view, _ = WorkflowService(world.database, world.layout, enabled=False, clock=world.clock).create_run(
         world.project_id, topic="Alligators", format="short")
     return view
 

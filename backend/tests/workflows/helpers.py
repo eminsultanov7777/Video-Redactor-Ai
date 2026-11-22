@@ -54,7 +54,7 @@ class World:
         return PackageService(self.database, self.layout, clock=self.clock)
 
     def plans(self) -> PlanService:
-        return PlanService(self.database, clock=self.clock)
+        return PlanService(self.database, self.layout, clock=self.clock)
 
     def cloud(self) -> CloudProcessingService:
         return CloudProcessingService(self.database, clock=self.clock)

@@ -184,7 +184,7 @@ def persist_script_version(session, layout: DataLayout, written: list[Path], *, 
                                    .where(ScriptVersion.created_by_stage_run_id == stage_run.id)).first()
         if existing is not None:
             return existing  # idempotent persist step
-    review = plan_version_review(session, plan_version)
+    review = plan_version_review(session, plan_version, layout)
     if review.state != "approved":
         raise ResearchConflictError("a script needs an effectively approved content plan version")
     title, scenes = _scene_texts(content)
@@ -317,7 +317,7 @@ class ScriptService:
         script = session.get(Script, row.script_id)
         plan_version = session.get(ContentPlanVersion, row.plan_version_id)
         stage_run = session.get(WorkflowStageRun, row.created_by_stage_run_id) if row.created_by_stage_run_id else None
-        review = script_version_review(session, row)
+        review = script_version_review(session, row, self.layout)
         extra: dict = {}
         if detail:
             try:
@@ -397,13 +397,14 @@ class ScriptService:
             if found is None:
                 raise ResearchNotFoundError("fact-check report not found")
             report, version, stage_run = found
-            return report_view(session, report, version, stage_run)
+            return report_view(session, report, version, stage_run, self.layout)
 
 
-def report_view(session, report: FactCheckReport, version: ScriptVersion, stage_run: WorkflowStageRun) -> ReportView:
+def report_view(session, report: FactCheckReport, version: ScriptVersion, stage_run: WorkflowStageRun,
+                layout: DataLayout) -> ReportView:
     from app.research.sources import latest_snapshot_version
 
-    reasons = list(script_version_review(session, version).reasons)
+    reasons = list(script_version_review(session, version, layout).reasons)
     if report.script_sha256 != version.content_sha256:  # pragma: no cover - versions are immutable
         reasons.append("the report is not bound to the script's content hash")
     rows = list(session.scalars(select(FactCheckFinding).where(FactCheckFinding.report_id == report.id)

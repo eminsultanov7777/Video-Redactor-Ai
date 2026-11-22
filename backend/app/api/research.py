@@ -41,10 +41,9 @@ ContentType = Literal["text/plain", "text/markdown", "text/html", "application/j
 Criticality = Literal["low", "medium", "high", "critical"]
 Disposition = Literal["unresolved", "supported", "contradicted", "opinion"]
 Relation = Literal["supports", "contradicts", "context"]
-#: Accepted on input: raw locators only (extract_quote is not accepted until its verifier is integrated).
-LocatorType = Literal["text_quote", "char_range", "page", "section"]
-#: Returned on output: also extract_quote (migration 0008 schema).
-StoredLocatorType = Literal["text_quote", "char_range", "page", "section", "extract_quote"]
+#: Raw locators (checked against the raw snapshot) and extract_quote (checked against a verified extraction).
+LocatorType = Literal["text_quote", "char_range", "page", "section", "extract_quote"]
+StoredLocatorType = LocatorType
 ReviewState = Literal["draft", "approved", "rejected", "stale"]
 
 
@@ -163,6 +162,8 @@ class EvidenceIn(_Strict):
     relation: Relation
     locator_type: LocatorType
     locator: str = Field(min_length=1, max_length=2000)
+    #: Required for ``extract_quote`` (the extraction of ``snapshot_id`` the quote occurs in); refused otherwise.
+    extraction_id: uuid.UUID | None = None
 
 
 class ClaimIn(_Strict):
@@ -338,7 +339,7 @@ def _packages(request: Request) -> PackageService:
 
 
 def _plans(request: Request) -> PlanService:
-    return PlanService(request.app.state.database)
+    return PlanService(request.app.state.database, request.app.state.layout)
 
 
 def _call(function, *args, **kwargs):
@@ -492,7 +493,9 @@ def get_package(request: Request, package_id: _Id):
 def create_package_version(request: Request, package_id: _Id, body: PackageVersionIn):
     claims = [ClaimInput(statement=claim.statement, criticality=claim.criticality, disposition=claim.disposition,
                          evidence=[EvidenceInput(snapshot_id=str(item.snapshot_id), relation=item.relation,
-                                                 locator_type=item.locator_type, locator=item.locator)
+                                                 locator_type=item.locator_type, locator=item.locator,
+                                                 extraction_id=str(item.extraction_id) if item.extraction_id
+                                                 else None)
                                    for item in claim.evidence])
               for claim in body.claims]
     return _out(PackageVersionOut, _call(_packages(request).create_version, str(package_id), topic=body.topic,
