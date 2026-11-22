@@ -789,6 +789,10 @@ bytes):
 ### 10.2 Deterministic extraction (new, versioned, prerequisite B9)
 
 * **Extractor `html-text/1`** uses only `html.parser` from the standard library (no new dependency):
+  * The supported and pinned runtime is CPython 3.13.14. Extraction refuses to generate new data under any other
+    implementation or patch version, because standard-library parser behavior is part of the immutable derivation.
+    The project pin is declared in `backend/.python-version` and `backend/pyproject.toml`, and checked by
+    `scripts/check.ps1`.
   * it removes `script`, `style`, `noscript`, `template`, `iframe` and comment content, and drops attributes;
   * it decodes entities, normalises whitespace runs within a block to one space, separates block elements with
     `"\n\n"`, and strips leading and trailing whitespace;
@@ -796,6 +800,9 @@ bytes):
     characters]"`, and the extraction record stores `truncated = 1`. Truncation is visible and recorded, never
     silent.
   * Its output is a pure function of the raw bytes and the extractor version. A golden test checks this.
+  * **Controlled runtime upgrade:** select an exact CPython patch version; run every extractor golden fixture;
+    verify stored extraction re-derivation against existing artifacts; only after both checks pass update the runtime
+    pin and this procedure's documented version. Existing derivations must never be silently rewritten.
 * **Other types are sent as raw text, unchanged:** `text/plain`, `text/markdown` and `application/json` (JSON is
   **not** pretty-printed, so raw-snapshot `text_quote` validation stays exact). PDF and images are **not sent** in
   M3.1 (there is no extractor), and a source set containing one returns `422 unsupported_source_type`.

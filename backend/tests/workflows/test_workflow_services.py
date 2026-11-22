@@ -546,15 +546,15 @@ def test_fact_check_reports_are_idempotent_per_stage_run_and_kind(world):
         version = session.scalars(select(ScriptVersion)).one()
         stage_run = session.get(WorkflowStageRun, stage_run_id)
         with pytest.raises(ResearchConflictError, match="deterministic report must be persisted"):
-            persist_fact_check_report(session, script_version=version, kind="agent", stage_run=stage_run,
+            persist_fact_check_report(session, world.layout, script_version=version, kind="agent", stage_run=stage_run,
                                       findings=[FindingInput(assessment="supported")], now=world.clock())
         deterministic = persist_fact_check_report(
-            session, script_version=version, kind="deterministic", stage_run=stage_run,
+            session, world.layout, script_version=version, kind="deterministic", stage_run=stage_run,
             findings=[FindingInput(code="snapshot_not_latest", blocking=True)], now=world.clock())
-        again = persist_fact_check_report(session, script_version=version, kind="deterministic", stage_run=stage_run,
+        again = persist_fact_check_report(session, world.layout, script_version=version, kind="deterministic", stage_run=stage_run,
                                           findings=[], now=world.clock())
         assert again.id == deterministic.id and deterministic.blocking_count == 1
-        persist_fact_check_report(session, script_version=version, kind="agent", stage_run=stage_run,
+        persist_fact_check_report(session, world.layout, script_version=version, kind="agent", stage_run=stage_run,
                                   findings=[FindingInput(assessment="contradicted", scene=1,
                                                          sentence="Alligators appear.",
                                                          claim_ids=package_version["claims"])], now=world.clock())

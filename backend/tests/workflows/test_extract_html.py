@@ -146,5 +146,13 @@ def test_non_utf8_input_is_refused():
         extract_html_text(b"caf\xe9")
 
 
+def test_extraction_is_refused_on_an_unpinned_python_patch(monkeypatch):
+    from app.workflows import extract_html
+
+    monkeypatch.setattr(extract_html, "unsupported_python_message", lambda: "Unsupported Python 3.13.15")
+    with pytest.raises(ExtractionError, match="extraction is disabled"):
+        extract_html_text(b"<p>must not be generated</p>")
+
+
 def test_the_registry_of_extractors_is_versioned():
     assert EXTRACTORS == {"html-text/1": extract_html_text}
