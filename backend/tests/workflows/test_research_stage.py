@@ -210,3 +210,51 @@ def test_t_evidence_1_an_unreadable_extraction_artifact_fails_as_integrity(stage
     with stage.world.database.read() as session:
         assert session.scalars(select(ResearchPackageVersion)).all() == []
         assert session.scalars(select(WorkflowStageOutput)).all() == []
+
+
+@pytest.mark.parametrize("window", ["existing_record", "after_extract"])
+def test_t_evidence_1_an_unreadable_extraction_at_assembly_fails_as_integrity(stage, monkeypatch, window):
+    """2-assemble: a PermissionError reading the extraction artifact fails closed as ``evidence_integrity`` before
+    any provider call, both when a recorded extraction is re-verified by ``ExtractionService.extract`` and when the
+    freshly recorded one is verified afterwards."""
+    import pathlib
+
+    from app.workflows.extractions import ExtractionService
+
+    snapshot_id = stage.add_source(HTML, content_type="text/html", title="Fan page")
+    blocked: set[pathlib.Path] = set()
+    original_read_bytes = pathlib.Path.read_bytes
+
+    def read_bytes(self):
+        if self.resolve() in blocked:
+            raise PermissionError(13, "access denied (test)")
+        return original_read_bytes(self)
+
+    def block_the_extraction():
+        with stage.world.database.read() as session:
+            extraction = session.scalars(select(SnapshotExtraction)).one()
+        blocked.add(stage.world.layout.resolve_inside(extraction.artifact_path).resolve())
+
+    if window == "existing_record":
+        ExtractionService(stage.world.database, stage.world.layout).extract(snapshot_id)  # recorded by an earlier run
+        block_the_extraction()
+    else:
+        extract = ExtractionService.extract
+
+        def extract_then_block(self, *args, **kwargs):
+            result = extract(self, *args, **kwargs)
+            block_the_extraction()
+            return result
+
+        monkeypatch.setattr(ExtractionService, "extract", extract_then_block)
+    monkeypatch.setattr(pathlib.Path, "read_bytes", read_bytes)
+    started = stage.start([snapshot_id])
+    job = stage.run_to_end(started.job_id)
+
+    assert job.status == "failed" and "evidence_integrity" in job.error_redacted
+    assert stage.stage_run_row(started.stage_run.id).error_category == "evidence_integrity"
+    assert stage.adapter.calls == 0 and stage.ledger() == []
+    with stage.world.database.read() as session:
+        assert session.scalars(select(AIRunAuthorization.status)).all() == ["consumed"]  # never dispatched
+        assert session.scalars(select(ResearchPackageVersion)).all() == []
+        assert session.scalars(select(WorkflowStageOutput)).all() == []

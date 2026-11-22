@@ -218,7 +218,9 @@ class ResearchStage:
         for snapshot_public_id in html:  # recorded once per snapshot and extractor, then reused (spec §10.2)
             try:
                 extractions.extract(snapshot_public_id)
-            except (ResearchConflictError, SnapshotIntegrityError):
+            except (ResearchConflictError, SnapshotIntegrityError, OSError, PathOutsideDataRootError):
+                # Includes an existing extraction (or its raw snapshot) that cannot be read while it is re-verified,
+                # and an artifact that cannot be written: no verified text exists, so the stage fails closed.
                 raise StageFailed("evidence_integrity") from None
             except ResearchValidationError:
                 raise StageFailed("input_invalid") from None
