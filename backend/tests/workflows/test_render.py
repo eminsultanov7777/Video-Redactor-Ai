@@ -11,6 +11,7 @@ import pytest
 from app.ai.contracts import MAX_MESSAGE_CHARACTERS, MAX_MESSAGES, MAX_PROMPT_BYTES, GenerationRequest, ModelReference
 from app.workflows.agentspec import load_spec
 from app.workflows.extract_html import extract_html_text
+from app.workflows import render as render_module
 from app.workflows.render import (
     CHUNK_CHARS, DRY_RUN_NONCE, PromptInputTooLargeError, PromptRenderError, PromptSource, PromptSourceError,
     PromptTemplateError, PromptTooManyMessagesError, chunk_boundaries, dry_run, new_nonce, render_prompt, render_task,
@@ -101,11 +102,24 @@ def test_the_stricter_agentspec_byte_limit_applies():
     assert caught.value.limit == 1_000
 
 
-def test_t_lim_4_too_many_messages_is_refused_before_building():
-    sources = [_source(f"S{i}", "m" * 30_001) for i in range(1, 33)]  # 2 chunks each: 2 + 64 = 66 messages
+def test_t_lim_4_too_many_messages_are_refused_as_soon_as_the_limit_is_exceeded(monkeypatch):
+    original = render_module._iter_chunk_boundaries
+    generated = 0
+
+    def counted(text, limit=CHUNK_CHARS):
+        nonlocal generated
+        for span in original(text, limit):
+            generated += 1
+            yield span
+
+    monkeypatch.setattr(render_module, "_iter_chunk_boundaries", counted)
+    source = _source("S1", "m" * (CHUNK_CHARS * 100))
     with pytest.raises(PromptTooManyMessagesError) as caught:
-        render_prompt(_Spec(), {"topic": "t"}, sources, nonce=NONCE)
-    assert (caught.value.code, caught.value.actual, caught.value.limit) == ("too_many_messages", 66, MAX_MESSAGES)
+        render_prompt(_Spec(), {"topic": "t"}, [source], nonce=NONCE)
+    assert (caught.value.code, caught.value.actual, caught.value.limit) == (
+        "too_many_messages", MAX_MESSAGES + 1, MAX_MESSAGES)
+    # Two messages are reserved for system/task; only the first over-limit source span is inspected.
+    assert generated == MAX_MESSAGES - 1
 
 
 def test_t_lim_4_an_oversized_task_message_is_refused_and_never_split():

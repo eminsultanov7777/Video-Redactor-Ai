@@ -73,6 +73,30 @@ def test_load_spec_reads_identity_limits_and_prompts():
     assert spec.user_template == (EXAMPLE / "user.md.j2").read_text(encoding="utf-8")
 
 
+def test_load_spec_hash_and_prompts_use_the_same_single_read_snapshot(spec_root, monkeypatch):
+    directory = _version_dir(spec_root)
+    system_path = directory / "system.md"
+    original_read_bytes = Path.read_bytes
+    reads = {}
+    original_prompt = original_read_bytes(system_path)
+    replacement = b"changed after the first read\n"
+
+    def replace_after_read(path):
+        data = original_read_bytes(path)
+        if path.parent == directory:
+            reads[path.name] = reads.get(path.name, 0) + 1
+            if path == system_path:
+                path.write_bytes(replacement)
+        return data
+
+    monkeypatch.setattr(Path, "read_bytes", replace_after_read)
+    spec = load_spec(directory)
+    assert reads == {name: 1 for name in FILE_ORDER}
+    assert spec.sha256 == EXAMPLE_SHA256
+    assert spec.system_prompt == original_prompt.decode("utf-8")
+    assert original_read_bytes(system_path) == replacement
+
+
 def test_registry_resolves_exact_references_only(spec_root):
     registry = AgentSpecRegistry.load(spec_root)
     assert registry.resolve("example", 1, EXAMPLE_SHA256).sha256 == EXAMPLE_SHA256

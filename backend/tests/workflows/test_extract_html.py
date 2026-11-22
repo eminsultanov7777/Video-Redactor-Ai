@@ -22,7 +22,47 @@ def test_golden_fixtures_are_reproduced_byte_for_byte(case):
 
 
 def test_golden_cases_cover_the_required_kinds():
-    assert {"basic", "entities", "scripts_comments", "nested_blocks", "malformed", "empty", "whitespace_only"} <= set(CASES)
+    assert {"basic", "entities", "scripts_comments", "nested_blocks", "malformed", "empty", "whitespace_only",
+            "template_mismatched_close", "noscript_mismatched_close", "nested_skipped_mismatched_close",
+            "selfclosing_skipped_matching", "selfclosing_skipped_nested", "selfclosing_skipped_in_block",
+            *(f"selfclosing_{tag}_unclosed" for tag in ("script", "template", "iframe", "noscript", "style"))} \
+        <= set(CASES)
+
+
+def test_mismatched_closes_never_release_suppressed_template_or_noscript_content():
+    for case in ("template_mismatched_close", "noscript_mismatched_close", "nested_skipped_mismatched_close"):
+        text = extract_html_text((GOLDEN / f"{case}.html").read_bytes()).text
+        assert "LEAK" not in text and "hidden" not in text and "nested" not in text
+        assert text == (GOLDEN / f"{case}.txt").read_text(encoding="utf-8")
+
+
+@pytest.mark.parametrize("tag", ("script", "template", "iframe", "noscript", "style"))
+def test_self_closing_skipped_elements_suppress_through_matching_close_or_eof(tag):
+    unclosed = extract_html_text((GOLDEN / f"selfclosing_{tag}_unclosed.html").read_bytes()).text
+    assert unclosed == (GOLDEN / f"selfclosing_{tag}_unclosed.txt").read_text(encoding="utf-8") == ""
+    assert "PAYLOAD" not in unclosed
+
+
+def test_self_closing_skipped_elements_keep_suppression_until_their_matching_close():
+    result = extract_html_text((GOLDEN / "selfclosing_skipped_matching.html").read_bytes()).text
+    assert result == (GOLDEN / "selfclosing_skipped_matching.txt").read_text(encoding="utf-8")
+    assert "PAYLOAD" not in result and result == "after"
+
+
+def test_nested_self_closing_skipped_elements_remain_suppressed():
+    result = extract_html_text((GOLDEN / "selfclosing_skipped_nested.html").read_bytes()).text
+    assert result == (GOLDEN / "selfclosing_skipped_nested.txt").read_text(encoding="utf-8") == "after"
+    assert "PAYLOAD" not in result
+
+
+def test_self_closing_skipped_element_inside_visible_block_does_not_leak():
+    result = extract_html_text((GOLDEN / "selfclosing_skipped_in_block.html").read_bytes()).text
+    assert result == (GOLDEN / "selfclosing_skipped_in_block.txt").read_text(encoding="utf-8") == "a\n\nafter"
+    assert "PAYLOAD" not in result
+
+
+def test_self_closing_void_blocks_remain_empty_block_elements():
+    assert extract_html_text(b"<p>a<br/>b<hr/>c</p>").text == "a\n\nb\n\nc"
 
 
 # Hand-written expectations: the golden files were produced by the extractor, these pin the intended behaviour.
@@ -82,13 +122,15 @@ def test_truncation_is_explicit_and_recorded():
     raw = ("<p>" + "a" * (MAX_CHARACTERS + 50) + "</p>").encode()
     result = extract_html_text(raw)
     assert result.truncated is True
-    assert result.text == "a" * MAX_CHARACTERS + TRUNCATION_MARKER
+    assert result.text == "a" * (MAX_CHARACTERS - len(TRUNCATION_MARKER)) + TRUNCATION_MARKER
     assert result.text.endswith("[TRUNCATED at 200000 characters]")
+    assert len(result.text) <= MAX_CHARACTERS
 
 
 def test_exactly_at_the_cap_is_not_truncated():
     result = extract_html_text(("<p>" + "b" * MAX_CHARACTERS + "</p>").encode())
     assert result.truncated is False and len(result.text) == MAX_CHARACTERS
+    assert len(result.text) <= MAX_CHARACTERS
 
 
 def test_output_is_deterministic_and_hash_matches_bytes():

@@ -63,7 +63,9 @@ class ExtractionResult:
 class _Extractor(HTMLParser):
     def __init__(self) -> None:
         super().__init__(convert_charrefs=True)
-        self._skip_depth = 0
+        # Keep the actual skipped-tag nesting. A shared depth counter lets a mismatched close
+        # (for example </iframe> inside <template>) release hidden content prematurely.
+        self._skip_stack: list[str] = []
         self._buffer: list[str] = []
         self.blocks: list[str] = []
 
@@ -74,24 +76,35 @@ class _Extractor(HTMLParser):
             self.blocks.append(text)
 
     def handle_starttag(self, tag: str, attrs) -> None:  # attrs are deliberately ignored
+        if self._skip_stack:
+            if tag in SKIPPED_ELEMENTS:
+                self._skip_stack.append(tag)
+            return
         if tag in SKIPPED_ELEMENTS:
-            self._skip_depth += 1
-        elif not self._skip_depth and tag in BLOCK_ELEMENTS:
+            self._skip_stack.append(tag)
+        elif tag in BLOCK_ELEMENTS:
             self._flush()
 
     def handle_startendtag(self, tag: str, attrs) -> None:
-        if not self._skip_depth and tag in BLOCK_ELEMENTS:  # <br/>, <hr/>; a self-closed skipped tag has no content
+        # HTMLParser reports ``<script/>`` here, but the slash does not make a non-void
+        # HTML element empty. Keep suppression active through its matching close or EOF.
+        if tag in SKIPPED_ELEMENTS:
+            self._skip_stack.append(tag)
+        elif not self._skip_stack and tag in BLOCK_ELEMENTS:  # e.g. <br/>, <hr/>
             self._flush()
 
     def handle_endtag(self, tag: str) -> None:
-        if tag in SKIPPED_ELEMENTS:
-            if self._skip_depth:
-                self._skip_depth -= 1
-        elif not self._skip_depth and tag in BLOCK_ELEMENTS:
+        if self._skip_stack:
+            # Ignore mismatched closes while suppressed. Only the matching top element can
+            # reduce the stack; malformed nesting therefore remains hidden until safely closed or EOF.
+            if tag == self._skip_stack[-1]:
+                self._skip_stack.pop()
+            return
+        if tag in BLOCK_ELEMENTS:
             self._flush()
 
     def handle_data(self, data: str) -> None:
-        if not self._skip_depth:
+        if not self._skip_stack:
             self._buffer.append(data)
 
     # Comments, declarations, processing instructions and unknown declarations are dropped (base no-ops).
@@ -112,7 +125,8 @@ def extract_html_text(raw: bytes) -> ExtractionResult:
     parser.feed(source)
     text = parser.finish()
     if len(text) > MAX_CHARACTERS:
-        return ExtractionResult(EXTRACTOR_ID, text[:MAX_CHARACTERS] + TRUNCATION_MARKER, True)
+        visible_characters = MAX_CHARACTERS - len(TRUNCATION_MARKER)
+        return ExtractionResult(EXTRACTOR_ID, text[:visible_characters] + TRUNCATION_MARKER, True)
     return ExtractionResult(EXTRACTOR_ID, text, False)
 
 
